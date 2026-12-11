@@ -1687,11 +1687,27 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
     }
     fn inside_shape(
         &mut self,
-        _state: horizon_world::registry::BlockStateId,
-        _at: horizon_core::position::BlockPos,
+        state: horizon_world::registry::BlockStateId,
+        at: horizon_core::position::BlockPos,
     ) -> crate::block_contact::InsideShape {
         // `getEntityInsideCollisionShape` is the whole block for every block a
-        // mob meets, as the mob's own walk always treated it.
+        // mob meets, as the mob's own walk always treated it, except a lava
+        // cauldron: `LavaCauldronBlock.FILLED_SHAPE`, swept along the move
+        // (`Entity.checkInsideBlocks`), as the player's walk already does.
+        let is_lava_cauldron = self
+            .w
+            .registry
+            .state(state)
+            .is_some_and(|definition| definition.name == "minecraft:lava_cauldron");
+        if is_lava_cauldron {
+            let offset = Vec3::new(f64::from(at.x), f64::from(at.y), f64::from(at.z));
+            return crate::block_contact::InsideShape::Boxes(
+                crate::entities::lava_cauldron_filled_shape()
+                    .moved(offset)
+                    .boxes()
+                    .to_vec(),
+            );
+        }
         crate::block_contact::InsideShape::Full
     }
     fn entity_inside(
@@ -1752,6 +1768,31 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
             self.m.extinguish_fire();
         }
         match self.w.block_name(x, y, z) {
+            // LavaCauldronBlock.entityInside: CLEAR_FREEZE, then
+            // LAVA_IGNITE and lavaHurt (4, as in lava). The sweep reaches
+            // here only through its filled shape, but the start-box cells
+            // seeded in effects_from_blocks arrive ungated, so the arm
+            // checks the same previous-to-position sweep the walk sweeps:
+            // a mob that fell into the cauldron this tick, or stands in it,
+            // meets the filled shape; one on top of it does not.
+            "minecraft:lava_cauldron" => {
+                let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+                let boxes = crate::entities::lava_cauldron_filled_shape()
+                    .moved(offset)
+                    .boxes()
+                    .to_vec();
+                if self
+                    .m
+                    .bounds_at(self.m.previous)
+                    .collided_along_vector(self.m.position.subtract(self.m.previous), &boxes)
+                {
+                    self.m.ticks_frozen = 0;
+                    if !self.m.kind.flags.fire_immune {
+                        self.m.ignite_for_ticks(300);
+                        self.m.damage(self.level, 4.0, Damage::of(DamageKind::Lava));
+                    }
+                }
+            }
             "minecraft:cactus" => {
                 self.m
                     .damage(self.level, 1.0, Damage::of(DamageKind::Cactus));
@@ -6790,6 +6831,42 @@ mod burn_and_rose_tests {
             base_tick(&mut m, w, level, &mut events);
             assert_eq!(m.health, start - 4.0, "one lava hit");
             assert_eq!(m.fire_ticks, 300, "ignited to the full time");
+        });
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// `LavaCauldronBlock.entityInside` on the move itself (#21770): a
+    /// chicken that falls into the cauldron this tick is ignited and hurt
+    /// by the inside walk, while one standing on top of it is not.
+    #[test]
+    #[ignore = "daily"]
+    fn a_chicken_falling_into_a_lava_cauldron_burns() {
+        let build = build_with("minecraft:lava_cauldron");
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let chicken = |at: Vec3| {
+                let kind = Arc::new(types.types["minecraft:chicken"].clone());
+                let mut m = Mob::new(1, kind, at, 0.0);
+                register(&mut m);
+                m
+            };
+            // Falling in: the tick's move ends standing in the lava.
+            let mut falling = chicken(Vec3::new(0.5, 66.0, 0.5));
+            falling.position = Vec3::new(0.5, 64.25, 0.5);
+            let mut events = Vec::new();
+            let start = falling.health;
+            effects_from_blocks(&mut falling, w, level, &mut events);
+            assert_eq!(falling.health, start - 4.0, "one lava hit on landing in");
+            assert_eq!(falling.fire_ticks, 300, "ignited to the full time");
+            // On top: the filled shape's inflated top is the chicken's
+            // centre height, so no contact.
+            let mut on_top = chicken(Vec3::new(0.5, 65.0, 0.5));
+            let top_start = on_top.health;
+            let mut events = Vec::new();
+            effects_from_blocks(&mut on_top, w, level, &mut events);
+            assert_eq!(on_top.health, top_start, "unhurt on top");
+            assert_eq!(on_top.fire_ticks, 0, "not ignited on top");
         });
         assert!(ran, "the vanilla test resources must be available");
     }

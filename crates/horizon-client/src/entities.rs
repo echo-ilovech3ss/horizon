@@ -847,16 +847,46 @@ impl ItemEntity {
     }
 }
 
-/// `LavaCauldronBlock.getEntityInsideCollisionShape`: the cauldron's solid
-/// shape plus its contents (12 pixels wide, from 4 through 15 pixels high).
-/// In particular, the rim and feet count too, but air above the contents does not.
+/// `LavaCauldronBlock.FILLED_SHAPE`: `AbstractCauldronBlock.SHAPE` or the
+/// contents column (12 pixels wide, from 4 through 15 pixels high). In
+/// particular, the rim and feet count too, but air above the contents does not.
+pub(crate) fn lava_cauldron_filled_shape() -> &'static VoxelShape {
+    use horizon_core::geometry::ShapeOp;
+    static SHAPE: std::sync::OnceLock<VoxelShape> = std::sync::OnceLock::new();
+    SHAPE.get_or_init(|| {
+        let cuboid = |x0, y0, z0, x1, y1, z1| {
+            VoxelShape::from_box(Aabb::new(
+                Vec3::new(x0 / 16.0, y0 / 16.0, z0 / 16.0),
+                Vec3::new(x1 / 16.0, y1 / 16.0, z1 / 16.0),
+            ))
+            .expect("valid cauldron box")
+        };
+        let mut solid = VoxelShape::block();
+        // AbstractCauldronBlock.SHAPE: the openings under its feet
+        // and its hollow centre are cut out of the unit block.
+        for hole in [
+            cuboid(0.0, 0.0, 4.0, 16.0, 3.0, 12.0),
+            cuboid(4.0, 0.0, 0.0, 12.0, 3.0, 16.0),
+            cuboid(2.0, 0.0, 2.0, 14.0, 3.0, 14.0),
+            cuboid(2.0, 4.0, 2.0, 14.0, 16.0, 14.0),
+        ] {
+            solid = solid
+                .join(&hole, ShapeOp::ONLY_FIRST)
+                .expect("valid cauldron cutout");
+        }
+        solid
+            .join(&cuboid(2.0, 4.0, 2.0, 14.0, 15.0, 14.0), ShapeOp::OR)
+            .expect("valid filled cauldron")
+    })
+}
+
+/// `LavaCauldronBlock.getEntityInsideCollisionShape` contacts for a box at
+/// rest: how many lava cauldrons the box's centre sweep (no movement) meets.
 pub(crate) fn lava_cauldron_contacts(
     world: &World,
     registry: &horizon_world::registry::BlockRegistry,
     bounds: Aabb,
 ) -> usize {
-    use horizon_core::geometry::ShapeOp;
-    static SHAPE: std::sync::OnceLock<VoxelShape> = std::sync::OnceLock::new();
     let epsilon = f64::from(1e-5_f32);
     let mut contacts = 0;
     let candidates = bounds.deflate(Vec3::new(epsilon, epsilon, epsilon));
@@ -871,31 +901,7 @@ pub(crate) fn lava_cauldron_contacts(
                 {
                     continue;
                 }
-                let shape = SHAPE.get_or_init(|| {
-                    let cuboid = |x0, y0, z0, x1, y1, z1| {
-                        VoxelShape::from_box(Aabb::new(
-                            Vec3::new(x0 / 16.0, y0 / 16.0, z0 / 16.0),
-                            Vec3::new(x1 / 16.0, y1 / 16.0, z1 / 16.0),
-                        ))
-                        .expect("valid cauldron box")
-                    };
-                    let mut solid = VoxelShape::block();
-                    // AbstractCauldronBlock.SHAPE: the openings under its feet
-                    // and its hollow centre are cut out of the unit block.
-                    for hole in [
-                        cuboid(0.0, 0.0, 4.0, 16.0, 3.0, 12.0),
-                        cuboid(4.0, 0.0, 0.0, 12.0, 3.0, 16.0),
-                        cuboid(2.0, 0.0, 2.0, 14.0, 3.0, 14.0),
-                        cuboid(2.0, 4.0, 2.0, 14.0, 16.0, 14.0),
-                    ] {
-                        solid = solid
-                            .join(&hole, ShapeOp::ONLY_FIRST)
-                            .expect("valid cauldron cutout");
-                    }
-                    solid
-                        .join(&cuboid(2.0, 4.0, 2.0, 14.0, 15.0, 14.0), ShapeOp::OR)
-                        .expect("valid filled cauldron")
-                });
+                let shape = lava_cauldron_filled_shape();
                 let local = bounds.move_by(Vec3::new(-f64::from(x), -f64::from(y), -f64::from(z)));
                 // Only block enumeration uses the deflated box. The actual
                 // shape contact follows Entity.collidedWithShapeMovingFrom.
@@ -6473,5 +6479,98 @@ mod orb_lava_shape_tests {
             }),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod lava_cauldron_probe_tests {
+    use super::*;
+    use horizon_core::nbt::{Compound, JavaString, Tag};
+
+    fn probe_registry() -> horizon_world::registry::BlockRegistry {
+        let state = |name: &str| {
+            let mut map = Compound::new();
+            map.insert(JavaString::from("id"), Tag::String(name.into()));
+            Tag::Compound(map)
+        };
+        horizon_world::registry::BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+            (
+                "states",
+                Tag::List(
+                    [
+                        state("minecraft:air"),
+                        state("minecraft:stone"),
+                        state("minecraft:lava_cauldron"),
+                    ]
+                    .into(),
+                ),
+            ),
+            (
+                "defaults",
+                Tag::compound([
+                    ("minecraft:air", Tag::Int(0)),
+                    ("minecraft:stone", Tag::Int(1)),
+                    ("minecraft:lava_cauldron", Tag::Int(2)),
+                ]),
+            ),
+        ]))
+        .unwrap()
+    }
+
+    fn probe_world(registry: &horizon_world::registry::BlockRegistry) -> World {
+        let mut world = World::new(registry.default_state("minecraft:air").unwrap(), 3);
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+        );
+        world
+            .set(
+                0,
+                64,
+                0,
+                registry.default_state("minecraft:lava_cauldron").unwrap(),
+            )
+            .unwrap();
+        world
+    }
+
+    fn entity_box(center_x: f64, feet_y: f64, center_z: f64, w: f64, h: f64) -> Aabb {
+        Aabb::new(
+            Vec3::new(center_x - w / 2.0, feet_y, center_z - w / 2.0),
+            Vec3::new(center_x + w / 2.0, feet_y + h, center_z + w / 2.0),
+        )
+    }
+
+    #[test]
+    fn probe_chicken_positions() {
+        let registry = probe_registry();
+        let world = probe_world(&registry);
+        let chicken = |cx: f64, fy: f64, cz: f64| entity_box(cx, fy, cz, 0.3, 0.7);
+        let cases = [
+            ("golem inside feet64", entity_box(0.5, 64.0, 0.5, 1.4, 2.7)),
+            ("chicken inside feet64.25", chicken(0.5, 64.25, 0.5)),
+            ("chicken inside feet64.0", chicken(0.5, 64.0, 0.5)),
+            ("chicken on top feet65", chicken(0.5, 65.0, 0.5)),
+            ("chicken above feet65.5", chicken(0.5, 65.5, 0.5)),
+            (
+                "chicken side east touching cx1.15",
+                chicken(1.15, 64.0, 0.5),
+            ),
+            ("chicken side east overlap cx1.14", chicken(1.14, 64.0, 0.5)),
+            ("chicken side east cx1.20", chicken(1.20, 64.0, 0.5)),
+            (
+                "chicken side west touching cx-0.15",
+                chicken(-0.15, 64.0, 0.5),
+            ),
+            ("item inside", entity_box(0.5, 64.5, 0.5, 0.25, 0.25)),
+        ];
+        for (name, bounds) in cases {
+            eprintln!(
+                "PROBE {name}: contacts={} bounds={:?}",
+                lava_cauldron_contacts(&world, &registry, bounds),
+                bounds
+            );
+        }
     }
 }
