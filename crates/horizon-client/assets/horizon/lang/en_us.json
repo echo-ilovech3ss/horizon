@@ -14,7 +14,6 @@
   "horizon.options.controller": "Controller",
   "horizon.options.three_d_skin_layers": "3D Skin Layers",
   "horizon.options.macos_shift_hotbar_scroll_fix": "Fix macOS Shift hotbar scroll",
-  "horizon.options.macos_shift_hotbar_scroll_fix.tooltip": "On macOS, holding Shift turns a wheel scroll into a horizontal one, which vanilla reads backwards for the hotbar (MC-266429). Turn this on to make Shift plus the wheel change slots in the direction you scrolled. Off by default, the scroll stays vanilla's.",
   "horizon.options.better_grass": "Better Grass",
   "horizon.options.better_grass.auto": "Pack default",
   "horizon.options.better_grass.tooltip": "Continues top textures onto block sides. Pack default uses Fancy only if a resource pack defines Better Grass.",
