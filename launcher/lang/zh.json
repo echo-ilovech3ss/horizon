@@ -1911,5 +1911,8 @@
   "Autumn Forest": "秋日森林",
   "Cherry Blossom": "樱花",
   "Midnight Aurora": "午夜极光",
-  "Overworld": "主世界"
+  "Overworld": "主世界",
+  "its package doesn't list the game code it touches": "其软件包未列出所涉及的游戏代码",
+  "{mod}'s package doesn't list the game code it touches, so it works on {made_for} only.": "{mod} 的软件包未列出所涉及的游戏代码，因此仅适用于 {made_for}。",
+  "{mod}'s package doesn't list the game code it touches, so it works on {made_for} only. Its author can rebuild it with the current mod tools.": "{mod} 的软件包未列出所涉及的游戏代码，因此仅适用于 {made_for}。作者可以使用当前的模组工具重新构建它。"
 }
