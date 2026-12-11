@@ -383,6 +383,7 @@ struct GameLevel<'w> {
     facts: &'w BlockFacts,
     collision: &'w BlockCollisionRegistry<'w>,
     events: &'w mut Vec<LevelEvent>,
+    queued_explosions: &'w mut Vec<QueuedExplosion>,
     dimension: LevelDimension,
     darken: i32,
     /// The environment of the level's dimension (`SUN_ANGLE`).
@@ -917,6 +918,19 @@ struct QueuedLevelEvent {
     pos: [i32; 3],
     data: i32,
     source: Option<horizon_world::level::LevelEventPlayer>,
+}
+
+/// A blast a level write queued (`LevelWriteHost::explode`): it goes off as
+/// `LevelRef::explode` would set it off when the write's level events play
+/// (`process_level_events`), in the order queued.
+struct QueuedExplosion {
+    level: mod_api::LevelRef,
+    source: Option<mod_api::EntityRef>,
+    center: [f64; 3],
+    radius: f32,
+    fire: bool,
+    interaction: mod_api::ExplosionInteraction,
+    settings: mod_api::ExplosionSettings,
 }
 
 /// Physical and scaled GUI dimensions last reported by `window_resize`.
@@ -1578,6 +1592,9 @@ struct Game<'a> {
     tickets: horizon_client::ticket_levels::ChunkTickets,
     random_tick_sections: horizon_client::random_tick_sections::RandomTickSections,
     level_events: Vec<LevelEvent>,
+    /// Blasts level writes queued (`LevelWriteHost::explode`), in the order queued. They
+    /// go off when `process_level_events` plays the writes' events.
+    queued_explosions: Vec<QueuedExplosion>,
     /// Falling models by state and selected-model address list; cleared on pack/atlas replacement.
     falling_vertices: RefCell<HashMap<BlockStateId, Vec<(Vec<usize>, Vec<Vertex>)>>>,
     falling: horizon_client::join_seq::JoinList<FallingBlock, false>,
@@ -3166,6 +3183,7 @@ impl Game<'_> {
             facts: self.res.facts(),
             collision: self.collision,
             events: &mut self.level_events,
+            queued_explosions: &mut self.queued_explosions,
             dimension,
             darken,
             environment,
@@ -3544,6 +3562,24 @@ impl Game<'_> {
     }
     /// Side effects reported by the behaviour library, in vanilla order.
     fn process_level_events(&mut self) -> Result<()> {
+        // Blasts a level write queued go off first, as `LevelRef::explode` sets them off
+        // now that the write is done: the blocks they break queue their own level events
+        // below. A blast queued by one of these blasts' writes runs after it, in order.
+        // One refused here (a stale source, refused settings) explodes nothing.
+        while !self.queued_explosions.is_empty() {
+            let queued = std::mem::take(&mut self.queued_explosions);
+            for blast in queued {
+                let _ = self.level_explode(
+                    blast.level,
+                    blast.source,
+                    blast.center,
+                    blast.radius,
+                    blast.fire,
+                    blast.interaction,
+                    blast.settings,
+                );
+            }
+        }
         let events = std::mem::take(&mut self.level_events);
         self.lan_record_events(&events);
         dispense_fixture::record_events(&events);
@@ -11810,6 +11846,7 @@ impl<'a> Game<'a> {
             tickets: Default::default(),
             random_tick_sections: Default::default(),
             level_events: Vec::new(),
+            queued_explosions: Vec::new(),
             falling_vertices: Default::default(),
             falling: Default::default(),
             transient_blocks: Default::default(),

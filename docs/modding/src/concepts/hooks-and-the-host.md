@@ -187,7 +187,8 @@ announces the bound defaults; it does not rebind those defaults.
 mod draws come in vanilla's order. `LevelTicksHost` adds scheduling through
 `schedule_block_tick` and `schedule_fluid_tick`, while
 `LevelWriteHost` adds random access, `set_block`, `set_block_property`, `play_sound` and
-`send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events).
+`send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events)
+and `explode` (a queued `Level.explode`, going off when the write's events play).
 Outside a write, a `LevelRef` plays level events, and their global form for every player on the server
 ([Playing level events](../how-to/world/level-events.md)).
 `set_block(pos, state, flags)` is `Level.setBlock` on a whole state, as `LevelRef::set_block` takes it: it
