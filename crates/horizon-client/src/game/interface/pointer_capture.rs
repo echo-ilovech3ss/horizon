@@ -349,6 +349,7 @@ impl Game<'_> {
         if self.title.is_some()
             || self.screen != Screen::Playing
             || self.screen_over_playing()
+            || self.remote_screen_up()
             || !self.keyboard_mouse
             || !(self.player.is_some() || self.studio.flying())
         {

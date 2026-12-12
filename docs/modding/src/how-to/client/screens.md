@@ -84,13 +84,15 @@ if self.freecam_active {
 let held = host.mouse_grabbed();
 ```
 
-`set_mouse_grabbed(grabbed)` returns whether the pointer is grabbed after the call. A grab and a
-release both put the game's cursor at the window's centre, hidden while grabbed and visible while
-free, as vanilla's do. Releasing also ends a grabbing mod screen's grab and cancels the regrab
+`set_mouse_grabbed(grabbed)` returns whether the pointer is grabbed after the call. A call that
+changes the grab state puts the game's cursor at the window's centre, hidden while grabbed and
+visible while free, as vanilla's grab and release do; a call that leaves the state as it was
+doesn't move the cursor. Releasing also ends a grabbing mod screen's grab and cancels the regrab
 owed when the window gets its focus back, so a mod that keeps the pointer free keeps it free
-across a focus loss. Grabbing is refused while a screen is open or the title is up (a mod's own
+across a focus loss. A new grab is refused while a screen is open or the title is up (a mod's own
 screen keeps `mod_screen_grab_pointer` for its grab), for a splitscreen player without the mouse,
-and with no player. A grab asked for while the window is unfocused returns `false` and is asked
+and with no player. A pointer already grabbed, such as a mod screen's, stays grabbed and the call
+returns `true`, so `true` doesn't mean no screen is open. A grab asked for while the window is unfocused returns `false` and is asked
 again when the focus returns, unless a release came first.
 
 A mod that wants the pointer to stay free whenever the game would take it cancels the grab at its
