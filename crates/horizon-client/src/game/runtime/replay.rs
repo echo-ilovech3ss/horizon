@@ -1051,6 +1051,7 @@ impl Game<'_> {
         self.camera_type = horizon_client::camera::CameraType::FirstPerson;
         self.title = None;
         self.screen = Screen::Playing;
+        self.audio.resume();
         self.capture(false);
         self.dragging = false;
         // After the resets: a screen the snapshot opens (a workstation's) stays open.

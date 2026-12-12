@@ -992,7 +992,12 @@ impl Game<'_> {
         let sweep = self.sweep_before_hit("minecraft:armor_stand", crit);
         let hurt = self.hit_armor_stand(i, |g, area, id| {
             let knockback = if admitted {
-                g.extra_knockback("minecraft:armor_stand", scale).0
+                g.extra_knockback(
+                    "minecraft:armor_stand",
+                    Some([at.x, at.y, at.z]),
+                    scale,
+                )
+                .0
             } else {
                 0.0
             };
@@ -1215,6 +1220,10 @@ impl Game<'_> {
         self.entity_event_by(event, at, by);
     }
     pub(super) fn tick_armor_stands(&mut self) -> Result<()> {
+        // `LivingEntity.getDefaultGravity` reads the gravity attribute: a
+        // stand whose saved gravity no map holds yet builds its map before
+        // any stand falls, so its first tick already reads it.
+        self.build_stand_gravity_maps();
         let mut dead = Vec::new();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
@@ -1756,8 +1765,10 @@ impl Game<'_> {
                     this: horizon_world::loot::LootEntity {
                         on_fire: stand.fire_ticks > 0,
                         baby: false,
+                        position: Some([stand.position.x, stand.position.y, stand.position.z]),
                         ..horizon_world::loot::LootEntity::new("minecraft:armor_stand")
                     },
+                    origin: Some([stand.position.x, stand.position.y, stand.position.z]),
                     ..Default::default()
                 };
                 match loot.random_sequence(table) {
@@ -1987,6 +1998,12 @@ impl Game<'_> {
             this: Some("minecraft:armor_stand"),
             attacker: attacker.as_deref(),
             direct_attacker: attacker.as_deref(),
+            // `Enchantment.damageContext`: ORIGIN is the stand's position.
+            origin: Some([
+                self.armor_stands[i].position.x,
+                self.armor_stands[i].position.y,
+                self.armor_stands[i].position.z,
+            ]),
             ..Default::default()
         };
         let ench = &self.res.stations().enchantments;

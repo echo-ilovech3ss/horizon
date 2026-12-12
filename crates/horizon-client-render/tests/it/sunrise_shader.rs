@@ -148,8 +148,9 @@ fn sunrise_sectors_match_reference_on_real_gpu() {
 #[test]
 fn native_pack_sky_keeps_sunrise_helpers_private() {
     use wgsl_prefix::{TERRAIN, prefixed, section};
-    // Use the same shared helper, complete terrain sections and prefixer as native_sky.rs.
-    let sky = prefixed(
+    // Use the same shared helper, complete terrain sections, prefixer and world warp functions as
+    // native_sky.rs.
+    let sky = horizon_client_render::gfx::world_warp::with_warp(&prefixed(
         &[
             wgsl_prefix::HDR_LIGHT,
             section(TERRAIN, "struct Globals {", "@group(0) @binding(1)"),
@@ -158,7 +159,7 @@ fn native_pack_sky_keeps_sunrise_helpers_private() {
         ]
         .concat(),
         "horizon_sky_",
-    );
+    ));
     for name in [
         "sunrise_weight",
         "sunrise_weight_full",
@@ -181,9 +182,10 @@ fn native_pack_sky_keeps_sunrise_helpers_private() {
 
 #[test]
 fn complete_terrain_shader_still_validates_for_fallback_sky() {
-    let module =
-        naga::front::wgsl::parse_str(&(wgsl_prefix::HDR_LIGHT.to_owned() + wgsl_prefix::TERRAIN))
-            .unwrap();
+    let module = naga::front::wgsl::parse_str(&horizon_client_render::gfx::world_warp::with_warp(
+        &(wgsl_prefix::HDR_LIGHT.to_owned() + wgsl_prefix::TERRAIN),
+    ))
+    .unwrap();
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::all(),

@@ -27,6 +27,47 @@ mod camera_type_tests {
     use mod_platform::testing::with_mods;
     use std::sync::{Arc, Mutex};
 
+    struct Detached;
+    #[mod_api::__subscriptions]
+    impl Hooks for Detached {
+        fn camera_detached(
+            &self,
+            _: &dyn ClientHost,
+            _: &mut mod_api::CameraDetachedEvent,
+        ) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    /// A client mod can report the camera as detached while leaving first-person placement intact.
+    #[test]
+    #[ignore = "daily"]
+    fn a_client_mod_can_mark_the_first_person_camera_detached() {
+        use horizon_client::motion::PlayerMotion;
+        use horizon_core::geometry::Vec3;
+
+        let mut vanilla_position = [0.0; 3];
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.title = None;
+            game.camera_view(1.0).unwrap();
+            assert!(!game.view.detached);
+            vanilla_position = game.view.position;
+        });
+
+        let mods: mod_api::Mods = vec![ModEntry::new("detached", Box::new(Detached))].into();
+        with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+                game.title = None;
+                game.camera_view(1.0).unwrap();
+                assert!(game.view.detached);
+                assert!(game.own_body_in_view());
+                assert_eq!(game.view.position, vanilla_position);
+            });
+        });
+    }
+
     /// Skips the front view: F5 goes first person, behind, first person.
     struct NoFront(Arc<Mutex<Vec<(CameraType, CameraType)>>>);
     #[mod_api::__subscriptions]

@@ -1,11 +1,11 @@
-Squid.hurtServer	inline	crates/horizon-client/src/mobs.rs::Mob::damage_with_player_context	after shared parent damage, require last living attacker for true; retain health loss and existing ink guard
+Squid.hurtServer	inline	crates/horizon-client/src/mobs.rs::Mob::hurt_server	after shared parent damage, ink (aquatic::spawn_ink) only with a last living attacker, and false without one
 GlowSquid.aiStep	port	crates/horizon-client/src/mobs/aquatic.rs::glow_squid_ai_step
 GlowSquid.checkGlowSquidSpawnRules	port	crates/horizon-client/src/mobs/spawn_rules.rs::check_spawn_rules	S::GlowSquid arm: 33 blocks below sea level, dark, in water
-GlowSquid.hurtServer	inline	crates/horizon-client/src/mobs.rs::Mob::damage_with_player_context	inherited Squid acceptance is returned after parent health effects; existing dim guard calls aquatic::hurt_server
+GlowSquid.hurtServer	inline	crates/horizon-client/src/mobs.rs::Mob::hurt_server	Squid's ink and return rule in Mob::hurt_server; aquatic::hurt_server sets dark ticks to 100 under the same last-attacker gate
 WolfSoundVariants	skip:data		registry bootstrap of the wolf sound sets; sounds are in species.rs and finalize.rs
 AbstractDragonPhaseInstance.getTurnSpeed	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_dragon	0.7 / dist / rot turn for every phase but Landing; only applied while a fly target is set
 DragonChargePlayerPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Charging arm: 10-tick countdown once close; gap: minor: no collision re-target
-DragonDeathPhase.doClientTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_dragon_death	gap: player: the phase's explosion puff every 10 ticks through the whole dying flight is missing; only the tickDeath bursts at 180 to 200 are drawn
+DragonDeathPhase.doClientTick	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::remote_dragon_phase_tick	Dying arm puffs an explosion emitter every 10 ticks at the dragon plus (rand-0.5)*8, +2, (rand-0.5)*8 on a remote client; gap: the integrated tick_dragon_death in game/mobs/dragon/death.rs draws only the tickDeath bursts at 180-200, so the single-player dying-flight puff is missing
 DragonDeathPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Dying arm sets health 1 or 0; gap: minor: egg found with the leaves-excluded heightmap, vanilla uses MOTION_BLOCKING
 DragonHoldingPatternPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Holding arm; gap: minor: horizontal and vertical collision re-target not tracked (always false)
 DragonHoldingPatternPhase.findNewTarget	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Holding arm: landing roll, strafe pick by egg distance, ring path
@@ -15,12 +15,12 @@ DragonHoldingPatternPhase.strafePlayer	inline	crates/horizon-client/src/game/mob
 DragonLandingApproachPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	LandingApproach arm; gap: minor: no collision re-target
 DragonLandingApproachPhase.findNewTarget	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	LandingApproach arm: path to the node by the nearest enemy to the egg, last node is the podium
 DragonLandingApproachPhase.navigateToNextPathNode	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::next_target
-DragonLandingPhase.doClientTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::breath_puffs	the fan of dragon breath at the head: eight a tick along getHeadLookVector(1) plus the dragon's motion; every client (single player on its server thread included) breathes it in remote_dragon_phase_tick
+DragonLandingPhase.doClientTick	port	crates/horizon-client/src/game/mobs/dragon.rs::breath_puffs	the fan of dragon breath at the head: eight a tick along getHeadLookVector(1) plus the dragon's motion; every client (single player on its server thread included) breathes it in remote_dragon_phase_tick
 DragonLandingPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Landing arm: sets flame count 0 and goes to Scanning on reaching the podium
 DragonLandingPhase.getTurnSpeed	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_dragon	Landing turn min(rot,40)/rot, the one turn formula that differs from the default
 DragonSittingAttackingPhase.doClientTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	gap: player: the growl is played once at the start of the 40 ticks; vanilla replays it on every client tick
 DragonSittingAttackingPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Attacking arm: 40 ticks then Flaming
-DragonSittingFlamingPhase.doClientTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::breath_puffs	on flame ticks 2, 4, 6 and 8: eight starts, each six puffs down the look line; every client breathes it in remote_dragon_phase_tick
+DragonSittingFlamingPhase.doClientTick	port	crates/horizon-client/src/game/mobs/dragon.rs::breath_puffs	on flame ticks 2, 4, 6 and 8: eight starts, each six puffs down the look line; every client breathes it in remote_dragon_phase_tick
 DragonSittingFlamingPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Flaming arm: the flame cloud at tick 10, 200 ticks, flame count 4 leads to Takeoff
 DragonSittingScanningPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Scanning arm; gap: minor: turns every tick, vanilla skips the turn while the target is within 10 degrees of the facing
 DragonTakeoffPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Takeoff arm: first tick finds a new target, later ticks go to Holding once 10 blocks from the podium
@@ -33,7 +33,7 @@ Mannequin.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::Ba
 Mannequin.applyImplicitComponent	missing		minor: the profile from a spawning item is not applied; Horizon has no mannequin item, only summon with a profile tag
 Mannequin.defineSynchedData	inline	crates/horizon-client/src/game/network/remote_mob_data.rs::apply	slots 17 to 19: the profile, DATA_IMMOVABLE and DATA_DESCRIPTION are all read now
 Mannequin.get	skip:other		data-component getter for the PROFILE component; the profile is Mob.profile, read directly
-Mannequin.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_from_nbt	profile, immovable and description load here; validated lowercase pose now feeds extra.avatar_pose for existing live dimensions and eye anchoring. Saved pose default/invalid getter normalization and the remaining schema are separate.
+Mannequin.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	Mannequin branch reads profile, validated pose, main_hand, hidden_layers, immovable, hide_description and description
 Mannequin.updateDescription	port	crates/horizon-client/src/mobs.rs::MannequinDescription::component	the description component: the default `entity.minecraft.mannequin.label`, none when hidden, or the server's own (the text drawn under the name tag)
 Giant.createAttributes	skip:data		attributes come from entity-types.json
 ShootWhenStuck.checkExtraStartConditions	inline	crates/horizon-client/src/mobs/breeze.rs::register
@@ -55,7 +55,7 @@ PiglinBrute.hurtServer	inline	crates/horizon-client/src/mobs/piglin.rs::piglin_h
 PiglinBrute.wantsToPickUp	port	crates/horizon-client/src/mobs/equip.rs::wants_to_pick_up
 PiglinBruteAi.createIdleLookBehaviors	inline	crates/horizon-client/src/mobs/piglin.rs::register_brute	gap: minor: looks at players only (LookAtPlayer); no look at piglins, random look or do-nothing pause
 PiglinBruteAi.createIdleMovementBehaviors	inline	crates/horizon-client/src/mobs/piglin.rs::register_brute	the walk back to the home memory is `BruteStrollHome` (`StrollToPoi(HOME, 0.6F, 2, 100)`); gap: minor: no visits to piglins (`InteractWith`) and no `StrollAroundPoi`, and the goal yields within ten blocks of home where vanilla re-targets it every 80 ticks
-PiglinBruteAi.findNearestValidAttackTarget	inline	crates/horizon-client/src/mobs/piglin.rs::register_brute	gap: minor: targets nearest player or wither skeleton through the target goals; no anger memory first
+PiglinBruteAi.findNearestValidAttackTarget	inline	crates/horizon-client/src/mobs/piglin.rs::register_brute	gap: minor: the anger-first order is the AngryTarget goal, then the brute_player_gate/brute_nemesis_gate target goals; a target already held is not switched when a higher branch appears, as StopAttackingIfTargetInvalid re-deriving does
 PiglinBruteAi.initCoreActivity	inline	crates/horizon-client/src/mobs/piglin.rs::register_brute	gap: minor: no door opening and no stop-anger-when-target-dead rule; panic-free float only
 PiglinBruteAi.initFightActivity	inline	crates/horizon-client/src/mobs/piglin.rs::register_brute	melee goal at priority 2; attacks as the MeleeAttack goal does
 PiglinBruteAi.initIdleActivity	inline	crates/horizon-client/src/mobs/piglin.rs::register_brute	idle behaviour as goals: stroll, look at player, targets
@@ -63,7 +63,7 @@ PiglinBruteAi.initMemories	port	crates/horizon-client/src/mobs/finalize.rs::Ctx:
 PiglinBruteAi.isNearestValidAttackTarget	missing		minor: the brute never drops a target for a nearer one; target goals keep theirs until it dies or is lost
 PiglinBruteAi.maybePlayActivitySound	port	crates/horizon-client/src/mobs/piglin.rs::maybe_play_brute_sound	the level random is drawn every tick and the angry grunt plays under 0.0125 while the brute is fighting
 PiglinBruteAi.playActivitySound	port	crates/horizon-client/src/mobs/piglin.rs::play_brute_sound	entity.piglin_brute.angry when the fight activity starts
-PiglinBruteAi.setAngerTarget	missing		minor: no 600-tick anger memory; the target goals keep the target instead
+PiglinBruteAi.setAngerTarget	port	crates/horizon-client/src/mobs/piglin.rs::set_anger_target	600-tick ANGRY_AT shared with piglins, without the hoglin hunt wait (a brute never hunts)
 PiglinBruteAi.updateActivity	inline	crates/horizon-client/src/mobs/piglin.rs::update_activity	the first valid activity (fight on a target, else idle for a brute) is stored and voiced on a change; shared with PiglinAi and HoglinAi
 StartAdmiringItemIfSeen.create	inline	crates/horizon-gameplay/src/piglins.rs::piglin_pickups	gap: player: a piglin takes a wanted item and admires it in hand; it does not stop to admire one it only sees on the ground
 StopAdmiringIfItemTooFarAway.create	inline	crates/horizon-client/src/mobs/piglin.rs::Memories::admire_seen	the 9 block test on NEAREST_VISIBLE_WANTED_ITEM (squared 81) while the off hand holds what is admired, folded into the admire memory tick
@@ -229,4 +229,4 @@ LingeringPotionItem.use	inline	crates/horizon-client/src/game/items/potions.rs::
 NameTagItem.interactLivingEntity	port	crates/horizon-client/src/game/interface/names.rs::Game::name_mob	a tag with a custom name names the mob under the crosshair, makes it persistent and is used up, in creative too
 PlaceOnWaterBlockItem.use	inline	crates/horizon-client/src/game/blocks/block_items.rs::Game::apply_placed_item	placed by generic block placement; the water rule is not checked here
 Pillager.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	modeled occupied Inventory list, including empty; inherited Raider fields separate
-Pillager.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_from_nbt	Inventory adoption into five-slot occupied-stack model; gap: aggregation and existing pickup-flag load remain separate
+Pillager.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	InventoryCarrier read adopts the saved Inventory into the five-slot model for a pillager; gap: aggregation and existing pickup-flag load remain separate

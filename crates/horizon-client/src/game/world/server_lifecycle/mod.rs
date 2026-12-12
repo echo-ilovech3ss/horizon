@@ -136,6 +136,40 @@ impl Game<'_> {
         }
     }
 
+    /// `PlayerList.removeAll` and the shutdown kick, in vanilla's order: an integrated
+    /// server first tears down its published state (`stop_serving`, which
+    /// `finish_server_save` repeats idempotently), then every player earns the leave
+    /// stat and is saved — their file with the vehicle they alone ride, their ender
+    /// pearls and their records, via `save_leaving_guests` — and only then is every
+    /// guest kicked with `server_shutdown`. No player file is written after this:
+    /// the world's save follows in `finish_server_save`, and the transport close
+    /// (`lan_disconnect`) ends it. Returns whether a guest came in over the network
+    /// (not the owner's memory connection), for the integrated stop's flush wait;
+    /// the dedicated stop waits unconditionally after the recorder instead.
+    pub(in crate::game) fn remove_all_players(&mut self, unpublish: bool) -> bool {
+        if unpublish {
+            // IntegratedServer.stopServer: teardownPublishedState.
+            self.stop_serving();
+        }
+        self.award_leave_game_to_all();
+        self.save_leaving_guests();
+        let mut has_remote = false;
+        if let Some(host) = self.lan.as_mut() {
+            has_remote = host.hub.guests.iter().any(|g| g.conn != 0);
+            let conns: Vec<u32> = host.hub.guests.iter().map(|g| g.conn).collect();
+            for conn in conns {
+                host.hub.kick(
+                    conn,
+                    horizon_protocol::text::translatable(
+                        "multiplayer.disconnect.server_shutdown",
+                        &[],
+                    ),
+                );
+            }
+        }
+        has_remote
+    }
+
     /// `PlayerList.removeAll` again after the stop unwound, perhaps before it: the players hear
     /// they leave, earn the leave stat and are saved before the world (a player the stop saved
     /// is skipped, one whose file could not be written is tried again if the stop has not yet,
@@ -218,6 +252,16 @@ impl Game<'_> {
     /// The session lock is not that marker: it is installed before the prepared
     /// level, so tag reads work, and a save in that gap would write the placeholder.
     pub(super) fn finish_server_save(&mut self, crashed: bool) -> Result<()> {
+        // A worker that panicked cannot finish its decoration, finishing,
+        // light-view or save job, and the save below waits for the jobs in
+        // flight (`Streaming::prepare_save(wait = true)`): stop every level's
+        // generation and give up on the jobs out first, so the crash hook's
+        // 30 s write the world instead of waiting for work that will never
+        // finish (`dedicated::EmergencyStop`, `Interface::stop_now`).
+        if self.stopped_by_a_crash() {
+            self.streaming.abort_generation_for_a_crash();
+            self.levels.abort_parked_generation_for_a_crash();
+        }
         // IntegratedServer.teardownPublishedState must happen even if an
         // earlier callback panicked.
         self.stop_serving();

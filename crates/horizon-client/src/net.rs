@@ -50,6 +50,45 @@ use horizon_hooks::tunnel;
 /// connection (`TransferState`), so a proxy's backend switch keeps them.
 pub type Cookies = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
+/// The most distinct cookie keys one client keeps, across transfers. A proxy
+/// stores a handful (a session, forwarding data); 256 is generous headroom
+/// and bounds a server minting a fresh key per packet.
+pub const MAX_COOKIES: usize = 256;
+/// The most charged bytes of kept cookies (keys plus payloads). One payload
+/// is already capped at 5120 bytes by the codec; 1 MiB of cookies is ~200
+/// maximum-size payloads, far beyond any proxy's session data.
+pub const MAX_COOKIE_BYTES: usize = 1024 * 1024;
+
+/// Stores one cookie, refusing past [`MAX_COOKIES`] distinct keys or
+/// [`MAX_COOKIE_BYTES`] charged bytes (key plus payload). Replacing a key
+/// with a smaller payload always fits. A refusal changes nothing; the
+/// network thread ends the connection on it.
+fn store_cookie(cookies: &Cookies, key: String, payload: Vec<u8>) -> Result<(), String> {
+    let mut cookies = cookies.lock().unwrap();
+    let new_charge = key.len().saturating_add(payload.len());
+    let replaced = cookies
+        .get(&key)
+        .map_or(0, |old| key.len().saturating_add(old.len()));
+    let total = cookies
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()))
+        .fold(0usize, usize::saturating_add)
+        .saturating_sub(replaced)
+        .saturating_add(new_charge);
+    if !cookies.contains_key(&key) && cookies.len() >= MAX_COOKIES {
+        return Err(format!(
+            "server stored more than {MAX_COOKIES} distinct cookies"
+        ));
+    }
+    if total > MAX_COOKIE_BYTES {
+        return Err(format!(
+            "server stored more than {MAX_COOKIE_BYTES} bytes of cookies"
+        ));
+    }
+    cookies.insert(key, payload);
+    Ok(())
+}
+
 /// A recording of the session's packets: the tap a replay recorder plugs into. Replay recording is a
 /// platform feature (docs/layers.md, "Controllers, splitscreen, replays and UI pages"); the engine only
 /// hands it the packets: the network thread what it receives, the game thread what the client makes for
@@ -160,7 +199,7 @@ pub enum Event {
 /// The play ingress byte budget. Bundle staging (raw payloads and decoded
 /// packets between delimiters) is charged against what is still free here
 /// before it is accepted, so staging cannot grow past the connection budget.
-const INGRESS_BUDGET: usize = 96 << 20;
+const INGRESS_BUDGET: usize = horizon_protocol::buf::MAX_PACKET_HEAP;
 
 fn event_channel() -> (ingress::Producer<Event>, ingress::Consumer<Event>) {
     event_channel_with_capacity(INGRESS_BUDGET)
@@ -244,7 +283,7 @@ pub struct Session {
     /// Monotonic play epoch incremented on `StartConfiguration`.
     play_epoch: Arc<AtomicU64>,
     /// Play epoch last acknowledged by the game thread via `Event::Reconfigured`.
-    client_play_epoch: AtomicU64,
+    client_play_epoch: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
     pub address: String,
     pub name: String,
@@ -400,7 +439,7 @@ impl Session {
             writer: Arc::new(Mutex::new(None)),
             configuring: Arc::new(AtomicBool::new(false)),
             play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             payloads: crate::raw_payloads::Transport::empty(),
             address: "studio-replay".to_owned(),
@@ -435,9 +474,10 @@ impl Session {
             .cloned()
             .unwrap_or_else(|_| crate::raw_payloads::Transport::empty());
         let thread_payloads = payloads.clone();
-        let writer = Arc::new(Mutex::new(None));
+        let writer: Arc<Mutex<Option<QueuedWriter>>> = Arc::new(Mutex::new(None));
         let configuring = Arc::new(AtomicBool::new(true));
         let play_epoch = Arc::new(AtomicU64::new(0));
+        let client_play_epoch = Arc::new(AtomicU64::new(0));
         let counters = Arc::new(Mutex::new(None));
         // Connection.initiateServerboundPlayConnection: a transfer's
         // handshake says so (ClientIntent.TRANSFER).
@@ -448,6 +488,64 @@ impl Session {
         let thread_configuring = configuring.clone();
         let thread_play_epoch = play_epoch.clone();
         let far = Arc::new(crate::lod_net::Inbox::default());
+        // The samplers' requests go out from their own threads, as `Session::send` does.
+        far.attach({
+            let (writer, configuring, play_epoch, client_play_epoch) = (
+                writer.clone(),
+                configuring.clone(),
+                play_epoch.clone(),
+                client_play_epoch.clone(),
+            );
+            Arc::new(
+                move |data: &[u8], inbox: &crate::lod_net::Inbox, epoch: u64| {
+                    use crate::lod_net::SinkOutcome;
+                    let packet = play::Serverbound::CustomPayload(cfg::CustomPayload {
+                        channel: crate::lod_net::CHANNEL.into(),
+                        data: data.to_vec(),
+                    });
+                    let Ok(body) = packet.try_encode() else {
+                        // Not sent: the game thread's `send` refuses it (with a
+                        // log) rather than the request vanishing here.
+                        return SinkOutcome::Declined;
+                    };
+                    // Sent only inside `send_if_current`, under the writer lock:
+                    // a cancellation (or reset) that completes before this point
+                    // bumps the inbox epoch first, so the stale request is
+                    // declined here and never reaches the (new) server.
+                    inbox.send_if_current(epoch, || {
+                        let mut writer = writer.lock().unwrap();
+                        // Not while the server has the connection back in configuration (a proxy's
+                        // next server): the game thread's `send_far_terrain` finds it there.
+                        // Configuration ends (and this clears) before the game thread
+                        // necessarily handles `Reconfiguring` and resets the inbox, so
+                        // also require, as `Session::send` does, that the game has
+                        // acknowledged the current play epoch: an old-world request
+                        // must not reach the new server in that window.
+                        if configuring.load(Ordering::Relaxed)
+                            || client_play_epoch.load(Ordering::Acquire)
+                                != play_epoch.load(Ordering::Acquire)
+                        {
+                            return SinkOutcome::Declined;
+                        }
+                        match writer.as_mut() {
+                            Some(w) => {
+                                if w.send(&body).is_err() {
+                                    // The writer queue full-closed the transport: this
+                                    // request is gone, not sent. Report it gone so the
+                                    // inbox releases its waiter instead of retrying on
+                                    // the dead writer.
+                                    w.shutdown();
+                                    SinkOutcome::Gone
+                                } else {
+                                    SinkOutcome::Sent
+                                }
+                            }
+                            None => SinkOutcome::Declined,
+                        }
+                    })
+                },
+            )
+        });
         let thread_far = far.clone();
         let recorder = Arc::new(Mutex::new(None));
         let thread_recorder = recorder.clone();
@@ -506,7 +604,7 @@ impl Session {
             writer,
             configuring,
             play_epoch,
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch,
             thread,
             address: address.to_owned(),
             name: name.to_owned(),
@@ -953,6 +1051,11 @@ impl Reason {
         r.text = r.text.replacen("%s", arg, 1);
         r
     }
+    /// A peer-state cap refusal (cookies, registries): keyed permanent, so
+    /// auto-reconnect never retries a server that will only hit it again.
+    fn peer_limit(lang: &Language, detail: String) -> Self {
+        Self::keyed_arg("horizon.multiplayer.peer_state_too_large", lang, &detail)
+    }
     /// Wraps the session service's reason in vanilla's login failure message.
     /// Auto-reconnect uses the reason key, treating rate limits like temporary
     /// outages and other plain-text refusals as permanent.
@@ -1050,17 +1153,30 @@ fn connect_tcp(
     port: u16,
     relayed: bool,
     read_timeout: Duration,
-) -> Result<(Connection, String, u16), String> {
+) -> horizon_protocol::Result<(Connection, String, u16)> {
     let (c, host, port) = if relayed {
         Connection::connect(host, port, Duration::from_secs(10)).map(|c| (c, host.to_owned(), port))
     } else {
         Connection::connect_server_with_address(host, port, Duration::from_secs(10))
-    }
-    .map_err(|e| e.to_string())?;
-    c.reader
-        .set_read_timeout(Some(read_timeout))
-        .map_err(|e| e.to_string())?;
+    }?;
+    c.reader.set_read_timeout(Some(read_timeout))?;
     Ok((c, host, port))
+}
+
+/// Why opening the socket failed. `ConnectScreen.startConnecting`: an address that resolves to
+/// nothing ends with `disconnect.genericReason` around `disconnect.unknownHost` ("Unknown host"
+/// in the player's language); any other failure keeps its message.
+fn connect_failed(e: &horizon_protocol::Error, lang: &Language) -> Reason {
+    if e.is_unknown_host() {
+        let unknown = tr(lang, "disconnect.unknownHost");
+        Reason {
+            text: plain(&translatable("disconnect.genericReason", &[&unknown]), lang),
+            key: Some("disconnect.unknownHost".to_owned()),
+            exception: None,
+        }
+    } else {
+        Reason::plain(e.to_string())
+    }
 }
 
 /// Whether joining servers of older releases is on (roadmap `older-servers`): on by default;
@@ -1081,9 +1197,25 @@ fn older_server(address: &str) -> Option<horizon_protocol::adapter::ServerVersio
     if !older_servers_enabled() {
         return None;
     }
-    let (json, _) = ping(address, Duration::from_secs(5)).ok()?;
-    let protocol = i32::try_from(json["version"]["protocol"].as_i64()?).ok()?;
-    ServerVersion::from_protocol(protocol).filter(|v| *v != ServerVersion::Current)
+    let (json, _) = match ping(address, Duration::from_secs(5)) {
+        Ok(res) => res,
+        Err(e) => {
+            log::warn!("older_server ping failed for {address}: {e}");
+            return None;
+        }
+    };
+    let Some(protocol) = json["version"]["protocol"]
+        .as_i64()
+        .and_then(|p| i32::try_from(p).ok())
+    else {
+        log::warn!("older_server ping for {address} returned no valid protocol number");
+        return None;
+    };
+    let Some(version) = ServerVersion::from_protocol(protocol) else {
+        log::warn!("older_server ping for {address} returned unrecognized protocol {protocol}");
+        return None;
+    };
+    (version != ServerVersion::Current).then_some(version)
 }
 
 /// `Connection.exceptionCaught`: a read that timed out ends with
@@ -1171,7 +1303,7 @@ fn run(
         };
         let (mut c, host, port) =
             connect_tcp(&host, port, address.starts_with(FRIEND), READ_TIMEOUT)
-                .map_err(Reason::plain)?;
+                .map_err(|e| connect_failed(&e, lang))?;
         // The tunnel's port takes only the client that sends its token first.
         if !token.is_empty() {
             c.writer
@@ -1401,6 +1533,38 @@ fn publish_bundle(send: &ingress::Producer<Event>, events: Vec<Event>) -> Result
         .map_err(bundle_refusal)
 }
 
+/// Defensive fallback for 1.21.1-layout `player_position` packets (`34..=38` bytes:
+/// `x: f64, y: f64, z: f64, yaw: f32, pitch: f32, flags: u8, teleport: VarInt`).
+fn decode_legacy_player_position(payload: &[u8]) -> Option<play::PlayerPosition> {
+    if !(34..=38).contains(&payload.len()) {
+        return None;
+    }
+    let mut r = horizon_protocol::buf::Reader::new(payload);
+    let x = r.f64().ok()?;
+    let y = r.f64().ok()?;
+    let z = r.f64().ok()?;
+    let yaw = r.f32().ok()?;
+    let pitch = r.f32().ok()?;
+    let flags = r.u8().ok()?;
+    let teleport = r.varint().ok()?;
+    if r.remaining() != 0 {
+        return None;
+    }
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() || !yaw.is_finite() || !pitch.is_finite()
+    {
+        return None;
+    }
+    let f = i32::from(flags);
+    Some(play::PlayerPosition {
+        teleport,
+        position: [x, y, z],
+        delta: [0.0; 3],
+        yaw,
+        pitch,
+        relatives: f | ((f & 7) << 5),
+    })
+}
+
 fn receive_play(
     reader: &mut ConnReader,
     shared_writer: &Arc<Mutex<Option<QueuedWriter>>>,
@@ -1445,20 +1609,37 @@ fn receive_play(
             ) {
                 Ok(p) => p,
                 Err(err) => {
-                    if id == horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD {
-                        return Err(Reason::exception(
-                            format!("custom play payload refused: {err}"),
-                            err.to_string(),
-                        ));
+                    if id == horizon_protocol::ids::play::clientbound::PLAYER_POSITION
+                        && (34..=38).contains(&payload.len())
+                        && shared_writer.lock().unwrap().as_ref().is_some_and(|w| {
+                            w.server_version() != horizon_protocol::adapter::ServerVersion::Current
+                        })
+                        && let Some(pos) = decode_legacy_player_position(&payload)
+                    {
+                        log::warn!(
+                            "Decoded 1.21.1-layout player_position ({}B) via legacy fallback",
+                            payload.len(),
+                        );
+                        play::Clientbound::PlayerPosition(pos)
+                    } else {
+                        if id == horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD {
+                            return Err(Reason::exception(
+                                format!("custom play payload refused: {err}"),
+                                err.to_string(),
+                            ));
+                        }
+                        let name = horizon_protocol::ids::name(
+                            horizon_protocol::State::Play,
+                            horizon_protocol::Direction::Clientbound,
+                            id,
+                        )
+                        .unwrap_or("?");
+                        let _ = send.send(Event::DecodeError(format!(
+                            "{name} ({}B): {err}",
+                            payload.len()
+                        )));
+                        continue;
                     }
-                    let name = horizon_protocol::ids::name(
-                        horizon_protocol::State::Play,
-                        horizon_protocol::Direction::Clientbound,
-                        id,
-                    )
-                    .unwrap_or("?");
-                    let _ = send.send(Event::DecodeError(format!("{name}: {err}")));
-                    continue;
                 }
             };
             if matches!(&packet, play::Clientbound::BundleDelimiter(_)) {
@@ -1572,7 +1753,17 @@ fn receive_play(
                 }));
             }
             play::Clientbound::StoreCookie(p) => {
-                cookies.lock().unwrap().insert(p.key, p.payload);
+                if let Err(detail) = store_cookie(cookies, p.key, p.payload) {
+                    // The payload arm's rule: a closed bundle's staged
+                    // events before this packet are published first, then
+                    // the refusal ends the connection.
+                    if let Some(events) = batch.take()
+                        && !events.is_empty()
+                    {
+                        publish_bundle(send, events)?;
+                    }
+                    return Err(Reason::peer_limit(lang, detail));
+                }
             }
             play::Clientbound::ServerLinks(p) => {
                 let _ = emit(send, &mut batch, Event::ServerLinks(p.links));
@@ -1975,7 +2166,9 @@ fn configure(
             }
             cfg::Clientbound::RegistryData(mut r) => {
                 fill_known_entries(&mut r, resources.root());
-                registries.add(r);
+                registries
+                    .try_add(r)
+                    .map_err(|detail| Reason::peer_limit(lang, detail))?;
             }
             cfg::Clientbound::UpdateTags(t) => registries.add_tags(&t),
             cfg::Clientbound::CodeOfConduct(c) => {
@@ -2003,7 +2196,8 @@ fn configure(
                 }))?
             }
             cfg::Clientbound::StoreCookie(p) => {
-                cookies.lock().unwrap().insert(p.key, p.payload);
+                store_cookie(cookies, p.key, p.payload)
+                    .map_err(|detail| Reason::peer_limit(lang, detail))?;
             }
             cfg::Clientbound::ServerLinks(p) => {
                 let _ = send.send(Event::ServerLinks(p.links));
@@ -2255,14 +2449,16 @@ pub fn load_language(resources: &std::path::Path) -> Language {
 
 /// Ask a server for its status (ServerStatusPinger): MOTD, players and the
 /// round trip time in milliseconds.
-pub fn ping(address: &str, timeout: Duration) -> Result<(serde_json::Value, u128), String> {
+/// A host name that resolves to nothing fails with [`horizon_protocol::Error::is_unknown_host`].
+pub fn ping(
+    address: &str,
+    timeout: Duration,
+) -> Result<(serde_json::Value, u128), horizon_protocol::Error> {
     use horizon_protocol::packets::status;
-    let (host, port) = parse_address(address).ok_or("Invalid address")?;
-    let mut c = Connection::connect_server(&host, port, timeout).map_err(|e| e.to_string())?;
-    c.reader
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
-    let e = |e: horizon_protocol::Error| e.to_string();
+    let (host, port) =
+        parse_address(address).ok_or_else(|| horizon_protocol::Error::new("Invalid address"))?;
+    let mut c = Connection::connect_server(&host, port, timeout)?;
+    c.reader.set_read_timeout(Some(timeout))?;
     c.send(
         &handshake::Serverbound::Intention(handshake::Intention {
             protocol: PROTOCOL_VERSION,
@@ -2271,21 +2467,17 @@ pub fn ping(address: &str, timeout: Duration) -> Result<(serde_json::Value, u128
             intent: handshake::STATUS,
         })
         .encode(),
-    )
-    .map_err(e)?;
-    c.send(&status::Serverbound::StatusRequest(Empty).encode())
-        .map_err(e)?;
-    let (id, payload) = c.recv().map_err(e)?;
-    let json = match status::Clientbound::decode(id, &payload).map_err(e)? {
-        status::Clientbound::StatusResponse(s) => {
-            serde_json::from_str(&s.json).map_err(|e| e.to_string())?
-        }
-        _ => return Err("unexpected status reply".into()),
+    )?;
+    c.send(&status::Serverbound::StatusRequest(Empty).encode())?;
+    let (id, payload) = c.recv()?;
+    let json = match status::Clientbound::decode(id, &payload)? {
+        status::Clientbound::StatusResponse(s) => serde_json::from_str(&s.json)
+            .map_err(|e| horizon_protocol::Error::new(e.to_string()))?,
+        _ => return Err(horizon_protocol::Error::new("unexpected status reply")),
     };
     let start = std::time::Instant::now();
-    c.send(&status::Serverbound::PingRequest(status::Ping { time: 1 }).encode())
-        .map_err(e)?;
-    let _ = c.recv().map_err(e)?;
+    c.send(&status::Serverbound::PingRequest(status::Ping { time: 1 }).encode())?;
+    let _ = c.recv()?;
     Ok((json, start.elapsed().as_millis()))
 }
 
@@ -2434,6 +2626,56 @@ mod tests {
         assert!(super::older_servers_setting(None));
         assert!(super::older_servers_setting(Some(OsStr::new("1"))));
         assert!(!super::older_servers_setting(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn legacy_player_position_fallback_decodes_34_byte_payload_and_rejects_short() {
+        let mut w = horizon_protocol::buf::Writer::new();
+        w.f64(10.5);
+        w.f64(64.0);
+        w.f64(-22.25);
+        w.f32(90.0);
+        w.f32(-15.0);
+        w.u8(0b0000_0101); // relative X and Z
+        w.varint(42);
+        assert_eq!(w.data.len(), 34);
+
+        let pos = super::decode_legacy_player_position(&w.data).expect("34B 1.21.1 payload");
+        assert_eq!(pos.position, [10.5, 64.0, -22.25]);
+        assert_eq!(pos.delta, [0.0; 3]);
+        assert_eq!(pos.yaw, 90.0);
+        assert_eq!(pos.pitch, -15.0);
+        assert_eq!(pos.teleport, 42);
+        assert_eq!(pos.relatives, 0b0000_0101 | ((0b0000_0101 & 7) << 5));
+
+        assert!(super::decode_legacy_player_position(&[0u8; 10]).is_none());
+        let mut extra = w.data.clone();
+        extra.push(0);
+        assert!(super::decode_legacy_player_position(&extra).is_none());
+
+        // Coordinates whose IEEE-754 bytes start with >=0x80 (e.g. negative x) fail 26.3's
+        // leading VarInt decode with "VarInt too big", not "needed "; legacy fallback must
+        // still decode them when the negotiated server version is not Current.
+        let mut neg = horizon_protocol::buf::Writer::new();
+        neg.f64(-125_356.538_201_987_74);
+        neg.f64(64.0);
+        neg.f64(0.0);
+        neg.f32(0.0);
+        neg.f32(0.0);
+        neg.u8(0);
+        neg.varint(1);
+        assert_eq!(neg.data.len(), 34);
+        assert!(
+            play::Clientbound::decode_with_payload_codecs(
+                horizon_protocol::ids::play::clientbound::PLAYER_POSITION,
+                &neg.data,
+                &Default::default(),
+            )
+            .is_err()
+        );
+        let neg_pos =
+            super::decode_legacy_player_position(&neg.data).expect("negative x legacy 34B");
+        assert_eq!(neg_pos.position[0], -125_356.538_201_987_74);
     }
 
     use super::*;
@@ -3377,6 +3619,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_address_with_no_host_reads_unknown_host_in_the_players_language() {
+        let mut lang = disconnect_language();
+        lang.insert("disconnect.unknownHost".into(), "Hôte inconnu".into());
+        let unknown = horizon_protocol::Error::unknown_host(
+            "mc.example.invalid",
+            Some(&"Name or service not known"),
+        );
+        let reason = connect_failed(&unknown, &lang);
+        assert_eq!(reason.text, "Hôte inconnu");
+        assert_eq!(reason.key.as_deref(), Some("disconnect.unknownHost"));
+        let refused = horizon_protocol::Error::new("Connection refused: os error 111");
+        let reason = connect_failed(&refused, &lang);
+        assert_eq!(reason.text, "Connection refused: os error 111");
+        assert_eq!(reason.key, None);
+    }
+
     /// arismoko/horizon#3716: a client asked about viewed levels answers in configuration, before its
     /// acknowledgement, that it views two levels besides its own.
     #[test]
@@ -3576,7 +3835,7 @@ mod tests {
                 writer: writer.clone(),
                 configuring: Arc::new(AtomicBool::new(false)),
                 play_epoch: Arc::new(AtomicU64::new(0)),
-                client_play_epoch: AtomicU64::new(0),
+                client_play_epoch: Arc::new(AtomicU64::new(0)),
                 thread: Some(thread),
                 address: "local".into(),
                 name: "TestPlayer".into(),
@@ -3994,7 +4253,7 @@ mod tests {
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
             play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "Player".into(),
@@ -4041,7 +4300,7 @@ mod tests {
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
             play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "Player".into(),
@@ -4118,6 +4377,22 @@ mod tests {
         drop(session);
         assert!(thread.join().unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stored_cookies_are_capped_by_count_and_bytes() {
+        let cookies = Cookies::default();
+        for i in 0..MAX_COOKIES {
+            store_cookie(&cookies, format!("proxy:k{i}"), vec![1]).unwrap();
+        }
+        assert!(store_cookie(&cookies, "proxy:extra".into(), vec![1]).is_err());
+        assert_eq!(cookies.lock().unwrap().len(), MAX_COOKIES);
+        // Replacing a kept key still works at the cap.
+        store_cookie(&cookies, "proxy:k0".into(), vec![2, 3]).unwrap();
+
+        let cookies = Cookies::default();
+        assert!(store_cookie(&cookies, "proxy:big".into(), vec![0; MAX_COOKIE_BYTES]).is_err());
+        assert!(cookies.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -4366,7 +4641,7 @@ mod tests {
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
             play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "StudioTester".into(),
@@ -5281,7 +5556,7 @@ mod tests {
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
             play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "Player".into(),

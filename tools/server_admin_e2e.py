@@ -261,7 +261,7 @@ def scenario(bins, folder, server, port):
         rpc(1, 'initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'e2e'}})
         names = [t['name'] for t in rpc(2, 'tools/list', {})['tools']]
         check({'players', 'kick', 'ban', 'events', 'set_config', 'restore'} <= set(names), f'mcp tools ({names})')
-        error, banned = tool(3, 'ban', name='Kim0', reason='an agent decided')
+        error, banned = tool(3, 'ban', name='Kim0', reason='an agent decided', confirm=True)
         check(not error and banned['changed'] and 'Banned Kim0: an agent decided' in banned['output'],
               f'mcp ban ({banned})')
         error, _ = tool(4, 'pardon', name='Kim0')

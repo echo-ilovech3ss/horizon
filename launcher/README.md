@@ -238,7 +238,7 @@ page `servers.json` (the list), `servers/<name>/` (the servers created there) an
 `server-runtime/` (the programs and game files they run).
 
 - **Settings**: install new Horizon versions automatically (on unless you turn it off; the
-  selected version only moves to the new one if you were on the newest), the opening animation,
+  selected version only moves to the new one if you were on the newest),
   what the window does while you play (stays by default; Minimise, or Hide on macOS, puts it away
   when the game starts and brings it back to the front when the game closes; `settings
   while-playing stay|minimize|hide`), the game's extra command-line arguments, an HTTP proxy for

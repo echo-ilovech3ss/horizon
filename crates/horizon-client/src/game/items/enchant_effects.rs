@@ -286,6 +286,21 @@ impl Game<'_> {
         self.evaluate_weapon_damage(held, actors, ctx, base)
     }
 
+    /// The position of the entity `id` (a mob here, or the acting player),
+    /// for an effect context's ORIGIN.
+    pub(in crate::game) fn entity_origin(&self, id: u32) -> Option<[f64; 3]> {
+        self.mobs
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| [m.position.x, m.position.y, m.position.z])
+            .or_else(|| {
+                (id == self.own_entity_id() as u32)
+                    .then_some(self.player.as_ref())
+                    .flatten()
+                    .map(|p| [p.position.x, p.position.y, p.position.z])
+            })
+    }
+
     pub(super) fn evaluate_weapon_damage(
         &mut self,
         held: &ItemStack,
@@ -293,10 +308,17 @@ impl Game<'_> {
         ctx: EffectContext<'_>,
         base: f32,
     ) -> f32 {
-        let ctx = EffectContext {
+        let mut ctx = EffectContext {
             items: Some(world_items!(self)),
             ..ctx
         };
+        // `Enchantment.damageContext`: ORIGIN is the victim's position,
+        // where the caller's actors name it.
+        if ctx.origin.is_none()
+            && let Some((_, victim)) = actors
+        {
+            ctx.origin = self.entity_origin(victim);
+        }
         // Read effective levels once: get_enchantment_level may itself be mod-provided.
         let levels = held.all_enchantments();
         let custom = self.remote.is_none()
@@ -350,7 +372,12 @@ impl Game<'_> {
     /// `Player.attack`'s extra knockback: `getKnockback` (the ATTACK_KNOCKBACK
     /// attribute, plus the weapon's knockback enchantment, halved) plus 0.5 for a
     /// sprinting full-strength hit, and whether the hit is that knockback attack.
-    pub(super) fn extra_knockback(&mut self, target_kind: &str, scale: f32) -> (f32, bool) {
+    pub(super) fn extra_knockback(
+        &mut self,
+        target_kind: &str,
+        origin: Option<[f64; 3]>,
+        scale: f32,
+    ) -> (f32, bool) {
         let sprinting = self.player.as_ref().is_some_and(|p| p.sprinting);
         // LivingEntity.getKnockback: `(float)getAttributeValue(ATTACK_KNOCKBACK)`, which
         // the weapon's knockback enchantment then adds to (EnchantmentHelper.modifyKnockback).
@@ -367,6 +394,9 @@ impl Game<'_> {
                     direct_attacker: Some("minecraft:player"),
                     is_direct: true,
                     items: Some(world_items!(self)),
+                    // `Enchantment.modifyKnockback` -> `damageContext`:
+                    // ORIGIN is the victim's position.
+                    origin,
                     ..Default::default()
                 };
                 world_stations!(self).enchantments.modify_value(
@@ -420,6 +450,8 @@ impl Game<'_> {
             direct_attacker: Some("minecraft:player"),
             is_direct: true,
             items: Some(world_items!(self)),
+            // `Enchantment.damageContext`: ORIGIN is the victim's position.
+            origin: Some([m.position.x, m.position.y, m.position.z]),
             ..Default::default()
         };
         // minecraft:post_attack effects of the attacker's weapon on the victim:
@@ -489,7 +521,11 @@ impl Game<'_> {
         for (id, kind_of, data, level) in hook_calls {
             self.native_enchant_effect(&id, &kind_of, &data, level, victim);
         }
-        self.post_attack_bursts(&held, &kind);
+        let origin = self
+            .mobs
+            .get(mob)
+            .map(|m| [m.position.x, m.position.y, m.position.z]);
+        self.post_attack_bursts(&held, &kind, origin);
     }
     /// `EnchantmentHelper.doPostPiercingAttackEffects`: the
     /// `minecraft:post_piercing_attack` effects of the weapon in hand after a
@@ -612,7 +648,12 @@ impl Game<'_> {
     /// `minecraft:post_attack` explode effects on the attacker (wind burst):
     /// a burst at the player's feet that only knocks back and triggers
     /// blocks (`ExplodeEffect` with `block_interaction: trigger`).
-    pub(super) fn post_attack_bursts(&mut self, held: &ItemStack, victim: &str) {
+    pub(super) fn post_attack_bursts(
+        &mut self,
+        held: &ItemStack,
+        victim: &str,
+        origin: Option<[f64; 3]>,
+    ) {
         let Some(p) = self.player.as_ref() else {
             return;
         };
@@ -626,6 +667,8 @@ impl Game<'_> {
             is_direct: true,
             items: Some(world_items!(self)),
             direct_motion: Some(motion),
+            // `Enchantment.damageContext`: ORIGIN is the victim's position.
+            origin,
             ..Default::default()
         };
         let mut bursts = Vec::new();
@@ -738,6 +781,12 @@ impl Game<'_> {
     /// max) and each `change_item_damage` worn off the piece, in the effect's
     /// order. The attacker being dead stops neither the rolls nor the wear.
     fn player_thorns(&mut self, mut hit: impl FnMut(&mut Self, f32, f32)) {
+        // `Enchantment.damageContext`: ORIGIN is the victim's (the player's)
+        // position for every piece's requirements.
+        let origin = self
+            .player
+            .as_ref()
+            .map(|p| [p.position.x, p.position.y, p.position.z]);
         for slot in PLAYER_SLOTS {
             let Some(stack) = self.player_slot(slot).clone() else {
                 continue;
@@ -771,6 +820,7 @@ impl Game<'_> {
                 let ctx = EffectContext {
                     this: Some("minecraft:player"),
                     items: Some(world_items!(self)),
+                    origin,
                     ..Default::default()
                 };
                 let ok = effect.get("requirements").is_none_or(|r| {
@@ -854,6 +904,8 @@ impl Game<'_> {
             return;
         };
         let (id, kind) = (m.id, m.kind.id.clone());
+        // `Enchantment.damageContext`: ORIGIN is the victim's position.
+        let origin = Some([m.position.x, m.position.y, m.position.z]);
         // EquipmentSlot.VALUES: the hands, then the feet up to the head (the
         // body and the saddle keep no enchantments here).
         for slot in [f::MAINHAND, f::OFFHAND, f::FEET, f::LEGS, f::CHEST, f::HEAD] {
@@ -897,6 +949,7 @@ impl Game<'_> {
                     is_direct: direct.is_some() && direct == attacker_kind.as_deref(),
                     damage_type,
                     items: Some(world_items!(self)),
+                    origin,
                     ..Default::default()
                 };
                 let ok = effect.get("requirements").is_none_or(|r| {

@@ -38,10 +38,7 @@ fn layers(definition: &str, env: &dyn ItemEnv) -> Vec<Layer> {
     );
     Arc::make_mut(&mut models.prototypes).insert(
         "mod:flask".into(),
-        BTreeMap::from([(
-            "minecraft:item_model".into(),
-            Value::String("mod:flask".into()),
-        )]),
+        serde_json::json!({"minecraft:item_model": "mod:flask"}),
     );
     let context = Context {
         display: DisplayContext::Gui,

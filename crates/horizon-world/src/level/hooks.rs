@@ -522,6 +522,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
         }
         // TntBlock.playerWillDestroy: unstable TNT primes unless instabuild.
+        // The block goes below whether or not the prime lit a fuse.
         if !creative && data.is(Class::Tnt) && b.table.bool(state, p.unstable) {
             self.prime_tnt(pos);
         }

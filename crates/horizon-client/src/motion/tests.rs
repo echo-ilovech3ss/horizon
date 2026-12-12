@@ -895,6 +895,86 @@ fn the_damage_pass_taking_the_early_passes_cells_ends_as_two_sweeps_do() {
     );
 }
 
+/// A server's player that stands still in air has its block sweeps left out once one
+/// found nothing around it, and a block that appears in its box (a cactus) is felt on the very next tick: the player
+/// ends every tick exactly as with the sweeps run, and the sweeps are really left out (`QUIET_SKIPPED`) while only
+/// air is around it.
+#[test]
+#[ignore = "daily"]
+fn a_standing_players_block_sweeps_left_out_end_as_the_swept_ones_do() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let run = |off: bool| {
+        super::QUIET_OFF.set(off);
+        let result = {
+            let mut scene = World::test_scene(assets, render, 1).unwrap();
+            let stone = assets.registry.default_state("minecraft:stone").unwrap();
+            let cactus = assets.registry.default_state("minecraft:cactus").unwrap();
+            scene.set(20, 3, 20, stone).unwrap();
+            let at = Vec3::new(20.5, 4.0, 20.5);
+            let mut player = PlayerMotion::new(resources, at).unwrap();
+            super::QUIET_SKIPPED.set(0);
+            let mut seen = Vec::new();
+            for tick in 0..8_i64 {
+                // From tick 4 a cactus stands in the player's box.
+                if tick == 4 {
+                    scene.set(20, 5, 20, cactus).unwrap();
+                }
+                scene.random.set_seed(7 + tick);
+                let mut w = MotionWorld {
+                    tag_items: None,
+                    block_registries: None,
+                    loop_context: crate::test_resources::server_loop_context(),
+                    damage_hooks: &crate::health::DamageHooks::NONE,
+                    entities: &[],
+                    player: &mut player,
+                    scene: &mut scene,
+                    assets,
+                    collision_binding: binding,
+                    resources,
+                    health: &resources.health,
+                };
+                w.player.health.advance_clock();
+                w.server_stuck_in_blocks(at).unwrap();
+                w.server_block_damage(at).unwrap();
+                seen.push(format!(
+                    "{tick}: hp {} velocity {:?} fall {} frozen {} fire {} events {:?}",
+                    player.health.health(),
+                    player.velocity,
+                    player.fall_distance,
+                    player.ticks_frozen,
+                    player.fire_ticks,
+                    player.events,
+                ));
+                player.events.clear();
+            }
+            (seen, super::QUIET_SKIPPED.get())
+        };
+        super::QUIET_OFF.set(false);
+        result
+    };
+    let (swept, skipped_off) = run(true);
+    let (quiet, skipped) = run(false);
+    assert_eq!(skipped_off, 0, "with the shortcut off every sweep is run");
+    assert!(
+        skipped >= 4,
+        "the sweeps of the standing player are left out: {skipped}"
+    );
+    assert_eq!(quiet, swept);
+    assert!(
+        swept[3].contains("hp 20 "),
+        "nothing hurt it before the cactus: {}",
+        swept[3]
+    );
+    assert!(
+        !swept[4].contains("hp 20 "),
+        "the cactus is felt at once: {}",
+        swept[4]
+    );
+}
+
 #[test]
 #[ignore = "daily"]
 fn standing_in_a_wither_rose_asks_for_its_effect() {

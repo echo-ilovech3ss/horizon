@@ -592,3 +592,55 @@ fn a_panicking_write_fails_the_flush_instead_of_hanging() {
             .contains_key(&(Folder::Region, 0, 0))
     );
 }
+
+#[test]
+fn delayed_batch_cannot_overwrite_a_completed_write() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryBackend::default());
+    let save = SaveDir::with_backend(
+        root.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    let tag = |value| NamedTag {
+        name: "".into(),
+        tag: Tag::compound([("value", Tag::Int(value))]),
+    };
+    for folder in [Folder::Region, Folder::Entities, Folder::Poi] {
+        let record = || Record::Tag(Arc::new(tag(1)));
+        let older = save
+            .register(
+                folder,
+                vec![((0, 0), record()), ((1, 0), record()), ((2, 0), record())],
+            )
+            .unwrap();
+        let name = folder.name();
+        assert_eq!(save.read_record_raw(name, 0, 0), Some(tag(1)));
+
+        // Pause this producer between registration and submission. Join after the other
+        // producer's flush so its pending entries have already been removed.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    save.write_records(name, vec![((0, 0), Some(tag(2))), ((1, 0), None)], true)
+                        .unwrap();
+                })
+                .join()
+                .unwrap();
+        });
+        save.submit(older).unwrap();
+        save.flush().unwrap();
+        assert_eq!(
+            backend.read_tag(name, 0, 0).unwrap(),
+            Some(tag(2)),
+            "{name}"
+        );
+        assert_eq!(backend.read_tag(name, 1, 0).unwrap(), None, "{name}");
+        assert_eq!(
+            backend.read_tag(name, 2, 0).unwrap(),
+            Some(tag(1)),
+            "{name}"
+        );
+        assert_eq!(save.pending_writes(), 0);
+    }
+}

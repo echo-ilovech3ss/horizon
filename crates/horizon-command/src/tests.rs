@@ -922,6 +922,22 @@ fn world_command_trees() {
         ("rotate @s facing 0 64 0", "rotate"),
         ("swing", "swing"),
         ("swing @e offhand whack 10", "swing"),
+        (
+            "serverpack push \"https://example.test/pack.zip\"",
+            "serverpack.push",
+        ),
+        (
+            "serverpack push \"https://example.test/pack.zip\" 00112233-4455-6677-8899-aabbccddeeff",
+            "serverpack.push",
+        ),
+        (
+            "serverpack push \"https://example.test/pack.zip\" 00112233-4455-6677-8899-aabbccddeeff abc123",
+            "serverpack.push",
+        ),
+        (
+            "serverpack pop 00112233-4455-6677-8899-aabbccddeeff",
+            "serverpack.pop",
+        ),
         ("playsound minecraft:entity.cow.ambient", "playsound"),
         (
             "playsound minecraft:block.stone.break block @s ~ ~ ~ 1 1 0.5",

@@ -854,11 +854,48 @@ impl Text {
             })
             .collect()
     }
+    /// Zero-allocation equivalent of `self.plain() == target`.
+    pub fn eq_plain(&self, mut target: &str) -> bool {
+        for s in &self.rendered.spans {
+            let piece = match &s.style.inline_object {
+                Some(object) if s.text == "\u{fffc}" => object.fallback(),
+                _ => s.text.as_str(),
+            };
+            let Some(rest) = target.strip_prefix(piece) else {
+                return false;
+            };
+            target = rest;
+        }
+        target.is_empty()
+    }
     pub fn is_empty(&self) -> bool {
         self.rendered.spans.iter().all(|s| s.text.is_empty())
     }
     /// Parse legacy formatting codes (`§a`, `§l`, `§r`...) as the font does.
     pub fn legacy(s: &str) -> Self {
+        Self::legacy_codes(s, false)
+    }
+    /// [`Text::legacy`], also reading the hex colour form Bukkit's `ChatColor.of("#rrggbb")`
+    /// writes: `§x` and then six `§` plus hex digit pairs (`§x§f§f§0§0§a§a`). It sets that
+    /// colour and, as a colour code does, clears the decorations. A `§x` not followed by all
+    /// six pairs is dropped like any unknown code. The font itself does not read this form.
+    pub fn legacy_with_hex(s: &str) -> Self {
+        Self::legacy_codes(s, true)
+    }
+    /// The six hex digits `§x` is followed by (`§f§f§0§0§a§a`, each digit behind a `§`), as one
+    /// colour; None unless all six pairs are there.
+    fn legacy_hex_run(rest: std::str::Chars<'_>) -> Option<u32> {
+        let mut rgb = 0u32;
+        let mut it = rest;
+        for _ in 0..6 {
+            if it.next()? != '§' {
+                return None;
+            }
+            rgb = (rgb << 4) | it.next()?.to_digit(16)?;
+        }
+        Some(rgb)
+    }
+    fn legacy_codes(s: &str, hex: bool) -> Self {
         let mut out = Text::default();
         let mut style = Style::default();
         let mut current = String::new();
@@ -880,6 +917,11 @@ impl Text {
             if let Some(c) = COLORS.iter().find(|c| c.0 == code) {
                 // Colour codes reset decorations (Style.applyLegacyFormat).
                 style = Style::color(c.2);
+            } else if let (true, 'x', Some(rgb)) = (hex, code, Self::legacy_hex_run(chars.clone()))
+            {
+                // Six `§d` pairs: twelve characters.
+                chars.nth(11);
+                style = Style::color(rgb);
             } else {
                 match code {
                     'k' => style.obfuscated = Some(true),
@@ -2103,5 +2145,31 @@ mod tests {
             ..Style::default()
         });
         assert!(text.spans[0].style.click.is_none());
+    }
+    #[test]
+    fn eq_plain_matches_plain_across_multi_span_and_inline_objects() {
+        let multi = Text::from(json!([{"text":"dead"}, {"text":"mau5","color":"gold"}]));
+        assert!(multi.eq_plain("deadmau5"));
+        assert!(!multi.eq_plain("deadmau"));
+        assert!(!multi.eq_plain("deadmau5!"));
+        assert!(!multi.eq_plain(""));
+
+        let empty = Text::from(json!(""));
+        assert!(empty.eq_plain(""));
+        assert!(!empty.eq_plain("x"));
+
+        let inline = Text::styled(
+            "\u{fffc}",
+            Style {
+                inline_object: Some(InlineObject::Atlas {
+                    atlas: "a".into(),
+                    sprite: "b".into(),
+                    fallback: "deadmau5".into(),
+                }),
+                ..Style::default()
+            },
+        );
+        assert!(inline.eq_plain("deadmau5"));
+        assert!(!inline.eq_plain("\u{fffc}"));
     }
 }

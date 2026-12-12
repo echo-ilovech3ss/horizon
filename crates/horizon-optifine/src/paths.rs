@@ -95,10 +95,16 @@ mod tests {
 
     #[test]
     fn only_a_namespace_textures_folder_is_the_atlas_walk() {
-        assert!(in_textures("assets/minecraft/textures/entity/pig/pig_e.png"));
+        assert!(in_textures(
+            "assets/minecraft/textures/entity/pig/pig_e.png"
+        ));
         assert!(in_textures("assets/lobby/textures/entity/a.png"));
-        assert!(!in_textures("assets/minecraft/optifine/cem/textures/a_e.png"));
-        assert!(!in_textures("assets/minecraft/emf/cem/textures/a_blink.png"));
+        assert!(!in_textures(
+            "assets/minecraft/optifine/cem/textures/a_e.png"
+        ));
+        assert!(!in_textures(
+            "assets/minecraft/emf/cem/textures/a_blink.png"
+        ));
         assert!(!in_textures("assets/minecraft/optifine/cem/a_e.png"));
     }
 

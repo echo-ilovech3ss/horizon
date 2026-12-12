@@ -113,6 +113,8 @@ pub(crate) struct TestLevel {
     /// `Level.getWorldBorder`, for `within_world_border`: centred on the
     /// origin at vanilla's default size unless a test moves it.
     pub border: horizon_core::geometry::border::BorderGeometry,
+    /// `Level.getGameRules`.
+    pub rules: GameRules,
 }
 impl TestLevel {
     pub(super) fn new(b: &Behaviours) -> Self {
@@ -165,11 +167,15 @@ impl TestLevel {
                 29_999_984,
             )
             .unwrap(),
+            rules: GameRules::default(),
         }
     }
 }
 impl crate::level::BlockEntityNeighbors for TestLevel {}
 impl LevelAccess for TestLevel {
+    fn game_rules(&self) -> GameRules {
+        self.rules
+    }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         self.cake_asks.set(self.cake_asks.get() + 1);
         self.cake_answer.unwrap_or(vanilla)
@@ -2726,6 +2732,61 @@ fn tnt_duper_3856_server_still_primes_each_powered_tnt() {
             1,
         );
     }
+}
+
+/// With `tnt_explodes` off `TntBlock.prime` lights no fuse, and each caller
+/// does what vanilla's does with that answer: a powered TNT stays
+/// (`neighborChanged` removes it only after a prime), a TNT the fire burns is
+/// gone (`FireBlock.checkBurnOut` replaces it first), and a broken unstable
+/// TNT is gone (`playerWillDestroy`, then the break). No prime is announced,
+/// so nothing puts the burnt or broken TNT back.
+#[test]
+fn with_tnt_explodes_off_only_a_powered_tnt_stays() {
+    let mut w = world!();
+    w.level.rules.tnt_explodes = false;
+    w.floor(0, 10, "stone");
+    let air = w.b().air();
+    let tnt = w.id("tnt", &[]);
+    let powered = BlockPos::new(5, 1, 5);
+    w.put(powered.offset(1, 0, 0), w.id("redstone_block", &[]));
+    w.set(powered, tnt);
+    assert_eq!(
+        w.get(powered),
+        tnt,
+        "a refused prime leaves the powered TNT"
+    );
+
+    let unstable = BlockPos::new(-5, 1, -5);
+    w.put(unstable, w.id("tnt", &[("unstable", "true")]));
+    assert!(w.f.behaviours.player_destroy_block(
+        &mut w.level,
+        &mut w.ticks,
+        unstable,
+        false,
+        true,
+        None
+    ));
+    assert_eq!(w.get(unstable), air, "the broken unstable TNT is gone");
+
+    w.set(BlockPos::new(0, 0, 0), w.id("netherrack", &[]));
+    let burning = [BlockPos::new(1, 1, 0), BlockPos::new(-1, 1, 0)];
+    for pos in burning {
+        w.set(pos, tnt);
+    }
+    w.set(BlockPos::new(0, 1, 0), w.id("fire", &[]));
+    for _ in 0..4000 {
+        w.tick();
+    }
+    for pos in burning {
+        assert_ne!(w.get(pos), tnt, "the fire burned the TNT at {pos:?} away");
+    }
+    assert!(
+        !w.level
+            .events
+            .iter()
+            .any(|e| matches!(e, LevelEvent::PrimeTnt { .. })),
+        "no prime is announced with the rule off"
+    );
 }
 
 /// Breaking a wall torch next to a BUD-powered TNT updates the old block while

@@ -9,12 +9,17 @@ use horizon_client::mobs::riders;
 /// A stone floor whose top is y 64, and the blocks listed above it.
 struct Ground {
     solid: Vec<[i32; 3]>,
+    lava: Vec<[i32; 3]>,
 }
 
 impl Ground {
     fn with(blocks: &[[i32; 3]]) -> Self {
+        Self::with_lava(blocks, &[])
+    }
+    fn with_lava(blocks: &[[i32; 3]], lava: &[[i32; 3]]) -> Self {
         Self {
             solid: blocks.to_vec(),
+            lava: lava.to_vec(),
         }
     }
     fn solid(&self, p: [i32; 3]) -> bool {
@@ -23,8 +28,8 @@ impl Ground {
 }
 
 impl DismountWorld for Ground {
-    fn lava(&self, _: [i32; 3]) -> bool {
-        false
+    fn lava(&self, p: [i32; 3]) -> bool {
+        self.lava.contains(&p)
     }
     fn water(&self, _: [i32; 3]) -> bool {
         false
@@ -100,6 +105,45 @@ fn getting_off_a_horse_steps_up_on_its_main_hand_side() {
     assert!((step.x + 1.000_005).abs() < 1.0e-6, "{step:?}");
     assert!(step.z.abs() < 1.0e-6, "{step:?}");
     assert_eq!(at, Vec3::new(0.5 + step.x, 65.0, 0.5 + step.z));
+    assert_eq!(pose, Some(Pose::Standing));
+}
+
+/// A mob rider: standing only (`LivingEntity.getDismountPoses`), in a
+/// 0.6-wide box.
+fn mob_rider(yaw: f32) -> Rider {
+    Rider {
+        yaw,
+        width: 0.6,
+        poses: vec![(Pose::Standing, Pose::Standing.dimensions(1.0))],
+        main_arm_left: false,
+    }
+}
+
+/// `Strider.getDismountLocationForPassenger` for a mob passenger: the lava
+/// over the straight-ahead column is skipped, and the rider takes the
+/// standing pose that fits elsewhere.
+#[test]
+fn a_mob_getting_off_a_strider_avoids_the_lava() {
+    let strider = mount(Species::Strider, 0.9, 0.9, [0.5, 64.0, 0.5], 0.0);
+    let (at, pose) = dismount_location(&strider, &mob_rider(0.0), &Ground::with(&[]));
+    assert_eq!(at, Vec3::new(0.5, 64.0, 1.5), "straight ahead on the floor");
+    assert_eq!(pose, Some(Pose::Standing));
+
+    let lava = Ground::with_lava(&[], &[[0, 64, 1]]);
+    let (at, pose) = dismount_location(&strider, &mob_rider(0.0), &lava);
+    assert_ne!(at, Vec3::new(0.5, 64.0, 1.5), "not into the lava");
+    assert_eq!(at.y, 64.0);
+    assert_eq!(pose, Some(Pose::Standing));
+}
+
+/// `AbstractHorse.getDismountLocationForPassenger` for a mob passenger: out
+/// of the horse's box to the main hand's side, standing.
+#[test]
+fn a_mob_getting_off_a_horse_steps_out_at_its_side_standing() {
+    let horse = mount(Species::Horse, 1.4, 1.6, [0.5, 64.0, 0.5], 0.0);
+    let (at, pose) = dismount_location(&horse, &mob_rider(0.0), &Ground::with(&[]));
+    let step = escape_vector(f64::from(1.4f32), f64::from(0.6f32), 90.0);
+    assert_eq!(at, Vec3::new(0.5 + step.x, 64.0, 0.5 + step.z));
     assert_eq!(pose, Some(Pose::Standing));
 }
 

@@ -132,6 +132,87 @@ impl std::fmt::Display for GuiEntityError {
 
 impl std::error::Error for GuiEntityError {}
 
+/// Why [`DrawContext::player_skin`](crate::DrawContext::player_skin) drew nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum GuiPlayerSkinError {
+    /// The client has no drawing resources, or the player model is still loading.
+    Unavailable,
+    /// The named image is not a 64 by 64 dynamic texture owned by the caller.
+    BadTexture,
+    /// The box, size, offset or look does not describe a drawable view.
+    BadView,
+}
+
+impl std::fmt::Display for GuiPlayerSkinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "the player model is unavailable",
+            Self::BadTexture => "the skin must be an owned 64 by 64 dynamic texture",
+            Self::BadView => "the view's box, size, offset or look is not drawable",
+        })
+    }
+}
+
+impl std::error::Error for GuiPlayerSkinError {}
+
+impl crate::NoBackend for GuiPlayerSkinError {
+    fn no_backend() -> Self {
+        Self::Unavailable
+    }
+}
+
+/// Which account [`DrawContext::player_profile`](crate::DrawContext::player_profile) previews.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum GuiPlayerProfile {
+    /// The game's local account. With offline play it uses the launcher's local skin when set.
+    Local,
+    /// A Minecraft profile UUID.
+    ById(u128),
+    /// A Minecraft profile name.
+    ByName(String),
+}
+
+/// Why a GUI profile preview drew nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum GuiPlayerProfileError {
+    /// This client has no drawing resources, or the player model is still loading.
+    Unavailable,
+    /// The lookup or upload is in progress. Try again on another frame.
+    Pending,
+    /// The box, size, offset or look does not describe a drawable view.
+    BadView,
+    /// The name or UUID was invalid, or the profile could not be resolved.
+    BadProfile,
+    /// The profile's skin could not be validated or loaded.
+    BadTexture,
+}
+
+impl std::fmt::Display for GuiPlayerProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "the player model is unavailable",
+            Self::Pending => "the profile or skin is still loading",
+            Self::BadView => "the view's box, size, offset or look is not drawable",
+            Self::BadProfile => "the player profile could not be resolved",
+            Self::BadTexture => "the player's skin could not be loaded",
+        })
+    }
+}
+
+impl std::error::Error for GuiPlayerProfileError {}
+
+impl crate::NoBackend for GuiPlayerProfileError {
+    fn no_backend() -> Self {
+        Self::Unavailable
+    }
+}
+
 impl GuiEntityView {
     /// Whether the view can be drawn: a non-empty box, a positive size, all finite.
     pub fn is_drawable(&self) -> bool {

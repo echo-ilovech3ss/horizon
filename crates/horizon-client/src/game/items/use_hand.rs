@@ -687,7 +687,9 @@ impl Game<'_> {
             Some(BlockEntity::StructureBlock(_)) => self.structure_block_placed(key),
             Some(BlockEntity::TestBlock(_)) => self.test_block_placed(key),
             Some(BlockEntity::Jukebox(_)) => self.jukebox_placed(target, &stack),
-            Some(BlockEntity::Sign(sign)) if !sign.waxed && sign.front.has_editable_text() => {
+            Some(BlockEntity::Sign(sign))
+                if !sign.waxed && sign.front.has_editable_text(self.acting_player_text_filtering()) =>
+            {
                 self.open_text_edit(key, true)
             }
             _ => {}
@@ -995,6 +997,11 @@ impl Game<'_> {
         let ctx = horizon_client::enchant::EffectContext {
             this: Some("minecraft:player"),
             items: Some(world_items!(self)),
+            // `Enchantment.entityContext`: ORIGIN is the player's position.
+            origin: self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
             ..Default::default()
         };
         let enchantments = &world_stations!(self).enchantments;

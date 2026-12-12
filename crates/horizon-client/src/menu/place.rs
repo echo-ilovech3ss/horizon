@@ -352,8 +352,11 @@ impl Menu {
             self.clear_grid(env, &grid);
             PostPlace::Ghost
         };
-        // AbstractCraftingMenu.finishPlacingRecipe: the result follows the grid.
+        // CraftingMenu/InventoryMenu.finishPlacingRecipe: the result follows
+        // the grid, with the placed recipe as the lookup's hint.
+        self.state.recipe_hint = Some(id.to_owned());
         self.recompute(env);
+        self.state.recipe_hint = None;
         post
     }
 

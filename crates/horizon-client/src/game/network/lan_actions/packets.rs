@@ -526,14 +526,27 @@ impl Game<'_> {
                         return;
                     }
                 }
-                self.as_guest(conn, |g| {
-                    if changed
-                        && g.using
+                // handleSetCarriedItem only stops a main-hand use when the slot changes: a switch with no use to
+                // stop enters no guest turn (the use is in the guest's play record while it is swapped out).
+                // Entering one anyway let the turn's start put on gear changed since the last tick
+                // (`enter_guest_at`'s equipment refresh, the hand still being the one its tick saw), which
+                // vanilla's `detectEquipmentUpdates` does only in the player's own tick.
+                let stops_use = changed
+                    && self.lan.as_ref().is_some_and(|host| {
+                        host.play.get(&conn).is_some_and(|play| {
+                            play.using
+                                .is_some_and(|(slot, _)| slot != crate::game::shield::OFFHAND_SLOT)
+                        })
+                    });
+                if stops_use {
+                    self.as_guest(conn, |g| {
+                        if g.using
                             .is_some_and(|(slot, _)| slot != crate::game::shield::OFFHAND_SLOT)
-                    {
-                        g.stop_active_item_use();
-                    }
-                });
+                        {
+                            g.stop_active_item_use();
+                        }
+                    });
+                }
                 let Some(host) = self.lan.as_mut() else {
                     return;
                 };
@@ -914,9 +927,6 @@ impl Game<'_> {
             }
             S::CustomPayload(p) if p.channel == horizon_client::perf_net::CHANNEL => {
                 self.guest_perf(conn, &p.data)
-            }
-            S::CustomPayload(p) if p.channel == horizon_client::lod_net::CHANNEL => {
-                self.guest_far_terrain(conn, &p.data)
             }
             S::ChatCommandSigned(p) => self.guest_signed_command(conn, p),
             // ServerCommonPacketListenerImpl.handleCustomClickAction: the server only logs
@@ -1365,11 +1375,11 @@ impl Game<'_> {
             .guests
             .iter()
             .find(|g| g.placed && g.conn != own && g.uuid == uuid)
-            .map(|g| (g.position, g.yaw, g.pitch, Dim::from_id(&g.dimension)));
+            .map(|g| (g.position, g.yaw, g.pitch, Dim::from_name(g.dimension)));
         let Some((at, yaw, pitch, dim)) = target else {
             return;
         };
-        if Dim::from_id(&host.hub.guests[gi].dimension) != dim {
+        if Dim::from_name(host.hub.guests[gi].dimension) != dim {
             if !self.server_player_travel_allowed(
                 own,
                 dim,
@@ -1389,7 +1399,7 @@ impl Game<'_> {
         }
         let (uuid, name, from, dimension) = {
             let g = &host.hub.guests[gi];
-            (g.uuid, g.name.clone(), g.position, g.dimension.clone())
+            (g.uuid, g.name.clone(), g.position, g.dimension)
         };
         host.hub.guests.update(gi, |g| {
             (g.yaw, g.pitch) = (yaw, pitch);

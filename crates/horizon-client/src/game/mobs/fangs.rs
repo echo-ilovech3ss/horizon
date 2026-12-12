@@ -18,6 +18,11 @@ pub(super) struct Fangs {
     pub warmup: i32,
     pub life: i32,
     pub owner: u32,
+    /// `EvokerFangs.owner` as an `EntityReference`: the owner's UUID,
+    /// resolved against the loaded mobs only when the fangs bite (and
+    /// written back on save), so an owner that loads after the fangs
+    /// still counts. None: no owner was saved.
+    pub owner_uuid: Option<[i32; 4]>,
     pub started: bool,
     /// `Entity.deltaMovement`, once a tick has read the loaded `Motion`.
     pub velocity: Option<Vec3>,
@@ -73,29 +78,65 @@ impl Game<'_> {
             warmup: delay,
             life: 22,
             owner,
+            owner_uuid: self
+                .persist
+                .uuids
+                .get(&owner)
+                .copied()
+                .filter(|_| owner != 0),
             started: false,
             velocity: None,
             random: horizon_client::mobs::entity_random(id, Vec3::new(at[0], at[1], at[2])),
         });
+    }
+    /// A loaded fangs whose saved owner may not be in the level yet:
+    /// `EvokerFangs.readAdditionalSaveData` keeps the `EntityReference`
+    /// UUID and resolves it in `getOwner` at bite time, not at load.
+    pub(super) fn insert_loaded_fangs(
+        &mut self,
+        id: u32,
+        at: [f64; 3],
+        yaw: f32,
+        delay: i32,
+        owner_uuid: Option<[i32; 4]>,
+    ) {
+        let owner = owner_uuid.and_then(|u| self.mob_by_uuid(u)).unwrap_or(0);
+        self.insert_fangs(id, at, yaw, delay, owner);
+        if let Some(i) = self.fangs.list.iter().position(|f| f.id == id) {
+            self.fangs.list.update(i, |f| f.owner_uuid = owner_uuid);
+        }
     }
     pub(super) fn fangs_to_nbt(&self, f: &Fangs, uuid: [i32; 4]) -> horizon_core::nbt::Tag {
         horizon_client::entity_nbt::evoker_fangs_to_nbt(
             Vec3::new(f.pos[0], f.pos[1], f.pos[2]),
             f.yaw,
             f.warmup,
-            self.persist.uuids.get(&f.owner).copied(),
+            self.persist.uuids.get(&f.owner).copied().or(f.owner_uuid),
             uuid,
             self.persist.raw.get(&f.id),
             f.velocity,
         )
     }
-    pub(super) fn loaded_fangs_owner(&self, tag: &horizon_core::nbt::Tag) -> u32 {
+    /// `EntityReference.read(input, "Owner")`: the saved owner UUID.
+    pub(super) fn fangs_owner_uuid(tag: &horizon_core::nbt::Tag) -> Option<[i32; 4]> {
         match tag.get("Owner") {
             Some(horizon_core::nbt::Tag::IntArray(v)) => v.as_slice().try_into().ok(),
             _ => None,
         }
-        .and_then(|u| self.mob_by_uuid(u))
-        .unwrap_or(0)
+    }
+    pub(super) fn loaded_fangs_owner(&self, tag: &horizon_core::nbt::Tag) -> u32 {
+        Self::fangs_owner_uuid(tag)
+            .and_then(|u| self.mob_by_uuid(u))
+            .unwrap_or(0)
+    }
+    /// `EntityReference.getLivingEntity(owner, level)` at bite time.
+    fn resolve_fangs_owner(&self, f: &mut Fangs) {
+        if f.owner == 0
+            && let Some(uuid) = f.owner_uuid
+            && let Some(id) = self.mob_by_uuid(uuid)
+        {
+            f.owner = id;
+        }
     }
     /// `EvokerFangs.handleEntityEvent`: only event 4 starts a client attack.
     /// `playLocalSound` at `nextFloat() * 0.2 + 0.85`. The fangs this client
@@ -217,7 +258,8 @@ impl Game<'_> {
     }
     /// `dealDamageTo` everything alive in the fangs' box (0.5 x 0.8,
     /// inflated 0.2 sideways) but the evoker's allies.
-    fn fangs_bite(&mut self, f: &Fangs) {
+    fn fangs_bite(&mut self, f: &mut Fangs) {
+        self.resolve_fangs_owner(f);
         let half = 0.25 + 0.2;
         let lo = Vec3::new(f.pos[0] - half, f.pos[1], f.pos[2] - half);
         let hi = Vec3::new(f.pos[0] + half, f.pos[1] + 0.8, f.pos[2] + half);
@@ -455,6 +497,61 @@ mod tests {
                     .map(|f| (f.id, f.warmup))
                     .collect::<Vec<_>>(),
                 [(first, 29), (second, 29), (next + 1, 40), (next + 2, 50)]
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn loaded_fangs_owner_resolves_at_bite_time_not_at_load() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            use horizon_client::mobs::Mob;
+            use horizon_core::geometry::Vec3;
+            let owner_uuid = [9, 8, 7, 6];
+            // The fangs load before their evoker: the owner id is 0, the
+            // saved UUID is kept for the bite and for the next save.
+            game.insert_loaded_fangs(50, [0.0, 80.0, 0.0], 0.0, -7, Some(owner_uuid));
+            {
+                let f = &game.fangs.list[0];
+                assert_eq!(f.owner, 0);
+                let tag = game.fangs_to_nbt(f, [1, 2, 3, 4]);
+                assert_eq!(
+                    tag.get("Owner"),
+                    Some(&horizon_core::nbt::Tag::IntArray(owner_uuid.to_vec())),
+                    "the unresolved owner survives a save"
+                );
+            }
+            let evoker = game
+                .res
+                .mob_types()
+                .get("minecraft:evoker")
+                .unwrap()
+                .clone();
+            let vindicator = game
+                .res
+                .mob_types()
+                .get("minecraft:vindicator")
+                .unwrap()
+                .clone();
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            game.persist.uuids.insert(51, owner_uuid);
+            game.mobs
+                .push(Mob::new(51, evoker, Vec3::new(5.0, 80.0, 0.0), 0.0));
+            game.mobs
+                .push(Mob::new(52, vindicator, Vec3::new(0.0, 80.0, 0.0), 0.0));
+            game.mobs
+                .push(Mob::new(53, pig, Vec3::new(0.2, 80.0, 0.0), 0.0));
+            let ally_health = game.mobs[1].health;
+            let pig_health = game.mobs[2].health;
+            game.tick_fangs();
+            assert_eq!(game.fangs.list[0].owner, 51, "resolved at the bite");
+            assert_eq!(
+                game.mobs[1].health, ally_health,
+                "the owner's illager ally is not bitten"
+            );
+            assert!(
+                game.mobs[2].health < pig_health,
+                "everything else in the box takes the 6 damage"
             );
         });
     }

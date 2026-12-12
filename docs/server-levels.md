@@ -52,7 +52,8 @@ The dedicated server and the server thread are the same code. Each `Game` has an
 `ExecutionRole`: `Client`, `IntegratedServer` or `DedicatedServer`, selected before construction in
 `Options.execution_role`. Startup, world loading and opening other dimensions use that role. Only
 clients mesh chunks and show loading progress; a client never runs a simulation of its own.
-Connecting or disconnecting changes `remote`, independently of the execution role.
+Connecting or disconnecting changes `remote`, independently of the execution role: a disconnected
+client's tick runs its window lead only, never the authoritative ticks.
 
 The server thread has a hub without a host player. The window joins it through memory as one
 more player. The server loads the chunks held by saved tickets before opening the owner's memory

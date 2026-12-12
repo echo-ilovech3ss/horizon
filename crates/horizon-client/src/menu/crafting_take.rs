@@ -5,23 +5,11 @@ impl Menu {
         if !env.recipes.has_mod_crafting() {
             return true;
         }
-        env.recipes
-            .find_for(
-                env.loop_context,
-                crate::crafting::Crafter::player(env.player),
-                &self.state.containers[GRID],
-                self.state.grid_size,
-                &|id| {
-                    env.maps
-                        .and_then(|maps| maps.state(id))
-                        .map(|(_, scale)| scale)
-                },
-            )
-            .is_some_and(|(_, result)| {
-                self.slot(slot).is_some_and(|shown| {
-                    shown.count == result.count && shown.same_item_same_components(&result)
-                })
+        self.result_recipe(env).is_some_and(|(_, result)| {
+            self.slot(slot).is_some_and(|shown| {
+                shown.count == result.count && shown.same_item_same_components(&result)
             })
+        })
     }
 
     /// `ResultSlot.onTake` and the other `Slot.onTake` overrides.
@@ -178,15 +166,15 @@ impl Menu {
                 .and_then(|maps| maps.state(id))
                 .map(|(_, scale)| scale)
         };
-        if let Some((id, _)) = env
-            .recipes
-            .find_for(env.loop_context, crafter, &grid, n, &map_scale)
-        {
+        // RecipeCraftingHolder.awardUsedRecipes: the recipe that made the
+        // result (`recipeUsed`, the placed one after a recipe-book placement).
+        if let Some((id, _)) = self.result_recipe(env) {
             let id = crate::crafting::qualified(id);
             let made = (id.clone(), taken.clone(), grid.clone());
             self.state.crafted.push((id, grid.clone()));
             self.state.item_crafted.push(made);
         }
+        // ResultSlot.getRemainingItems asks again with no hint: the first match.
         let remaining = match env
             .recipes
             .find_for(env.loop_context, crafter, &grid, n, &map_scale)

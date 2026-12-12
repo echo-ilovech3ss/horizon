@@ -2176,6 +2176,7 @@ impl Game<'_> {
             fire_spread_radius_around_player: r
                 .int_at(horizon_client::gamerules::vanilla::FIRE_SPREAD_RADIUS_AROUND_PLAYER),
             spread_vines: r.bool_at(horizon_client::gamerules::vanilla::SPREAD_VINES),
+            tnt_explodes: r.bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES),
         }
     }
     /// Apply rules mirrored in other state (natural regeneration, difficulty).

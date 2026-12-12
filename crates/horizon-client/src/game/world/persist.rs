@@ -859,16 +859,19 @@ impl Game<'_> {
                     self.next_entity += 1;
                     let id = self.next_entity;
                     let delay = horizon_client::save::number(tag.get("Warmup")).unwrap_or(0) as i32;
-                    let owner = self.loaded_fangs_owner(&tag);
+                    // `EntityReference.read`: the owner UUID is kept and
+                    // resolved at bite time, not against the mobs loaded
+                    // so far.
+                    let owner_uuid = Self::fangs_owner_uuid(&tag);
                     if let Some(state) = transferred.take() {
                         self.adopt_transferred_entity_state(id, state);
                     }
-                    self.insert_fangs(
+                    self.insert_loaded_fangs(
                         id,
                         [at.x, at.y, at.z],
                         entity_nbt::rotation(&tag)[0],
                         delay,
-                        owner,
+                        owner_uuid,
                     );
                     let uuid = with_constructor_uuid(uuid);
                     self.remember(id, uuid, tag);

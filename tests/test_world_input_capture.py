@@ -108,6 +108,8 @@ trait EventLoopCtl {}
 struct Loop;
 impl EventLoopCtl for Loop {}
 #[derive(Default)]
+struct Clicks { miss_time: i32 }
+#[derive(Default)]
 struct Mouse { ignore_first: bool }
 impl Mouse { fn set_ignore_first_move(&mut self) { self.ignore_first = true; } }
 struct Remote;
@@ -133,6 +135,7 @@ struct Game {
     server_packs: ServerPacks, command_prompt: Option<()>, options: Options, settings: Settings,
     unclaimed_window: bool, scripted: bool, focus_after_run: Option<bool>, applied_focus: Vec<bool>,
     unclaimed_modifiers: Option<u8>, applied_modifiers: Vec<u8>, native_screen_pointer: ModScreenPointer,
+    clicks: Clicks,
 }
 impl Default for Game {
     fn default() -> Self {
@@ -146,7 +149,7 @@ impl Default for Game {
             command_prompt: None, options: Options::default(), settings: Settings,
             unclaimed_window: false, scripted: false, focus_after_run: None, applied_focus: Vec::new(),
             unclaimed_modifiers: None, applied_modifiers: Vec::new(),
-            native_screen_pointer: ModScreenPointer::default() }
+            native_screen_pointer: ModScreenPointer::default(), clicks: Clicks::default() }
     }
 }
 HELPER
@@ -565,6 +568,32 @@ fn main() {
     game.capture_loaded_world();
     assert!(!game.captured);
     assert!(game.window.as_ref().unwrap().visible.get());
+    // A vanilla grab's `missTime = 10000` (`MouseHandler.grabMouse:425`): a fresh
+    // focused grab sets it, an already-held grab and a refused grab do not, and
+    // it is set even when the native grab request fails (vanilla has no
+    // OS-success check). Plain `capture` never sets it.
+    {
+        let mut game = Game::default();
+        game.capture(true);
+        assert_eq!(game.clicks.miss_time, 0, "plain capture sets no missTime");
+        game.capture(false);
+        game.capture_loaded_world();
+        assert!(game.captured);
+        assert_eq!(game.clicks.miss_time, 10000);
+        game.clicks.miss_time = 0;
+        game.capture_loaded_world();
+        assert_eq!(game.clicks.miss_time, 0, "already grabbed: no new missTime");
+        game.capture(false);
+        game.window.as_ref().unwrap().focus.set(false);
+        game.capture_loaded_world();
+        assert!(!game.captured);
+        assert_eq!(game.clicks.miss_time, 0, "refused grab: no missTime");
+        game.window.as_ref().unwrap().focus.set(true);
+        game.window.as_mut().unwrap().fail = true;
+        game.capture_loaded_world();
+        assert!(!game.captured);
+        assert_eq!(game.clicks.miss_time, 10000, "failed native grab still sets missTime, as vanilla");
+    }
 }
 '''
         capture = method(source, "capture").replace(
@@ -579,6 +608,8 @@ fn main() {
         refocus = hooks[start:hooks.index("\n}\n", start) + 2].replace("pub(in crate::game) fn", "pub fn", 1)
         fixture = fixture.replace("REFOCUS", refocus)
         fixture = fixture.replace("METHODS", capture + "\n" +
+                                  method(source, "grab_guards") + "\n" +
+                                  method(source, "capture_vanilla_grab") + "\n" +
                                   method(source, "capture_loaded_world") + "\n" +
                                   method(source, "regrab_on_refocus") + "\n" +
                                   method(source, "internal_grab") + "\n" +

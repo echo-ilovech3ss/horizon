@@ -20,6 +20,7 @@ mod animate;
 mod atlas_32x_tests;
 pub mod cit_glint;
 mod clip_corner;
+pub mod decode_cache;
 pub mod dynamic_textures;
 mod gui_sprite;
 #[cfg(test)]
@@ -335,6 +336,8 @@ const RANDOM_TEXELS: u64 = 4096 * 2048;
 /// texture before a variant that already drew.
 fn budgeted<'a>(
     source: &ResourceSource,
+    shadow: Option<&ResourceSource>,
+    named: &HashMap<String, String>,
     files: impl Iterator<Item = &'a String>,
     overlays: &HashSet<String>,
     cem: &HashSet<String>,
@@ -342,7 +345,7 @@ fn budgeted<'a>(
 ) -> HashSet<String> {
     let mut files: Vec<&String> = files.collect();
     files.sort_by_key(|p| (overlays.contains(*p), cem.contains(*p), *p));
-    within_budget(source, &files, budget)
+    within_budget(source, shadow, named, &files, budget)
 }
 /// The CEM folder textures that budget as model textures: every one of `cem` except the
 /// companions paired beside them (`companions`, the blink frames and emissive overlays the
@@ -397,15 +400,87 @@ fn orphaned_companions(
         }
     }
 }
-/// The `files` (in order) whose sizes add up to at most `budget` texels.
-fn within_budget(source: &ResourceSource, files: &[&String], budget: u64) -> HashSet<String> {
+/// The widest image `pack` puts in the atlas, but GUI sprites (and fonts, which may be taller).
+const MAX_PACKED_WIDTH: u32 = 1024;
+/// The tallest image `pack` puts in the atlas, but GUI sprites and fonts.
+const MAX_PACKED_HEIGHT: u32 = 512;
+/// Whether `pack` takes an image of this size (but GUI sprites and fonts).
+fn fits_packed(w: u32, h: u32) -> bool {
+    w <= MAX_PACKED_WIDTH && h <= MAX_PACKED_HEIGHT
+}
+/// The size `pack` gives a texture, from its header and `.mcmeta` alone: an animated strip's
+/// first frame (as `first_frame` cuts it), a still image whole; and whether it is animated.
+/// `None` when it can't be read.
+fn packed_size(source: &ResourceSource, path: &str) -> Option<((u32, u32), bool)> {
+    let (w, h) = png_size(source, path)?;
+    let mcmeta = source.read_to_string(&format!("{path}.mcmeta")).ok();
+    let Some(animation) = animation_of(mcmeta.as_deref()) else {
+        return Some(((w, h), false));
+    };
+    Some((
+        strip_frame_size(w, h, Some(&animation)).map_or((w, h), |(fw, fh)| {
+            let side = fw.max(fh);
+            (side, side)
+        }),
+        true,
+    ))
+}
+/// The `files` (in order) whose packed sizes add up to at most `budget` texels. One `pack`
+/// refuses for its size costs nothing, and one that would pass the budget is left out
+/// without charging it, so smaller ones after it still fit. The size gate is `decode_one`'s:
+/// a shadowed default's size (`gui_size`, read from `shadow`, as `decode_one` reads it) when
+/// the file at `named[file]` has one, the packed size otherwise; the charge is the packed size.
+fn within_budget(
+    source: &ResourceSource,
+    shadow: Option<&ResourceSource>,
+    named: &HashMap<String, String>,
+    files: &[&String],
+    budget: u64,
+) -> HashSet<String> {
     let mut texels = 0u64;
     files
         .iter()
         .filter(|p| {
-            let (w, h) = png_size(source, p).unwrap_or((0, 0));
-            texels += u64::from(w) * u64::from(h);
-            texels <= budget
+            let ((w, h), animated) = packed_size(source, p).unwrap_or(((0, 0), false));
+            let name = named.get(p.as_str());
+            let particle =
+                name.is_some_and(|n| n.starts_with("particle/") || n.contains(":particle/"));
+            let (gw, gh) = if particle {
+                (0, 0)
+            } else {
+                shadow
+                    .and_then(|s| {
+                        png_size(
+                            s,
+                            &crate::atlas_sources::texture_resource(name?, "textures"),
+                        )
+                    })
+                    .map(|(dw, dh)| {
+                        if animated {
+                            let side = dw.min(dh);
+                            (side, side)
+                        } else {
+                            (dw, dh)
+                        }
+                    })
+                    .filter(|&size| size != (w, h))
+                    .unwrap_or((w, h))
+            };
+            let gui = name.is_some_and(|n| is_gui_sprite(n));
+            let font = name.is_some_and(|n| n.starts_with("font/")) && gw <= MAX_PACKED_WIDTH;
+            if !(gui || font || fits_packed(gw, gh)) {
+                return false;
+            }
+            match texels
+                .checked_add(u64::from(w) * u64::from(h))
+                .filter(|&total| total <= budget)
+            {
+                Some(total) => {
+                    texels = total;
+                    true
+                }
+                None => false,
+            }
         })
         .map(|p| (*p).clone())
         .collect()
@@ -519,7 +594,7 @@ fn walk(source: &ResourceSource, directory: &str, out: &mut Vec<String>) {
     );
 }
 fn decode_resource(source: &ResourceSource, name: &str) -> Result<(u32, u32, Vec<u8>)> {
-    decode_bytes(&source.read(name)?)
+    decode_cache::decode_cached(&source.read(name)?)
 }
 fn is_gui_sprite(name: &str) -> bool {
     name.split_once(':')
@@ -564,6 +639,16 @@ fn first_frame(
     (w, h, pixels): (u32, u32, Vec<u8>),
     animation: Option<&AnimationMetadata>,
 ) -> (u32, u32, Vec<u8>) {
+    match strip_frame_size(w, h, animation) {
+        Some((fw, fh)) => {
+            let side = fw.max(fh);
+            (side, side, strip_frame(&pixels, w, 0, 0, fw, fh))
+        }
+        None => (w, h, pixels),
+    }
+}
+/// The frame `first_frame` cuts from a `w`x`h` strip, or `None` when it keeps the whole image.
+fn strip_frame_size(w: u32, h: u32, animation: Option<&AnimationMetadata>) -> Option<(u32, u32)> {
     let [fw, fh] = animation.map_or([w.min(h) as i32; 2], |meta| {
         meta.frame_size(w as i32, h as i32)
     });
@@ -573,15 +658,14 @@ fn first_frame(
         (Ok(fw), Ok(fh))
             if fw > 0
                 && fh > 0
-                && w % fw == 0
-                && h % fh == 0
+                && w.is_multiple_of(fw)
+                && h.is_multiple_of(fh)
                 && (fw, fh) != (w, h)
                 && crate::sprites::check_frames(fw.max(fh), 1).is_ok() =>
         {
-            let side = fw.max(fh);
-            (side, side, strip_frame(&pixels, w, 0, 0, fw, fh))
+            Some((fw, fh))
         }
-        _ => (w, h, pixels),
+        _ => None,
     }
 }
 /// `image` inside a one-texel border copied from its opposite edges, the
@@ -1442,6 +1526,13 @@ impl HudAtlas {
             .map(|(file, _)| file.to_owned())
             .collect();
         let cem_textures = cem_base_textures(&cem_files, &companions);
+        // The layer `root` resolves over: `decode_one` reads a shadowed texture's
+        // default size there, and the budget gate reads the same one.
+        let shadow = if defaults.same_generation(root) {
+            root.underlay()
+        } else {
+            Some(defaults)
+        };
         if !named.is_empty() {
             // A pack's variants and model textures can't grow the shared atlas past what a GPU
             // takes: every one (those beside their texture too) counts, the random variants
@@ -1450,6 +1541,8 @@ impl HudAtlas {
             // not the whole pack.
             let mut kept = budgeted(
                 root,
+                shadow,
+                &named,
                 named.keys(),
                 &companions,
                 &cem_textures,
@@ -1461,7 +1554,7 @@ impl HudAtlas {
             kept.retain(|p| !orphans.contains(p));
             if kept.len() < named.len() {
                 log::warn!(
-                    "{} entity textures left out of the atlas: past its budget",
+                    "{} entity textures left out of the atlas: too big, or past its budget",
                     named.len() - kept.len()
                 );
             }
@@ -1487,11 +1580,6 @@ impl HudAtlas {
             Option<Box<Maps>>,
             bool,
         );
-        let shadow = if defaults.same_generation(root) {
-            root.underlay()
-        } else {
-            Some(defaults)
-        };
         let decode_one = |path: &String| -> Option<Decoded> {
             let name = if let Some(name) = named.get(path) {
                 name.clone()
@@ -1590,7 +1678,8 @@ impl HudAtlas {
                     maps.iter().any(Option::is_some).then(|| Box::new(maps))
                 })
                 .flatten();
-            (gui || (gw <= 1024 && (gh <= 512 || name.starts_with("font/")))).then_some((
+            let font = name.starts_with("font/") && gw <= MAX_PACKED_WIDTH;
+            (gui || font || fits_packed(gw, gh)).then_some((
                 (name, w, h, pixels),
                 flags,
                 gui_size,
@@ -5657,17 +5746,134 @@ mod tests {
         }
         let refs: Vec<&String> = files.iter().collect();
         // 256 texels each: 600 holds two.
-        let kept = within_budget(&source, &refs, 600);
+        let kept = within_budget(&source, None, &HashMap::new(), &refs, 600);
         assert_eq!(kept, files[..2].iter().cloned().collect());
-        assert_eq!(within_budget(&source, &refs, 768).len(), 3);
+        assert_eq!(
+            within_budget(&source, None, &HashMap::new(), &refs, 768).len(),
+            3
+        );
         // a2's overlay sorts before a3 by name, but every variant comes first.
         let overlay = "a2_e.png".to_owned();
         write_strip(&dir.join(&overlay), 16, 16, &[[1, 2, 3, 255]], None);
         let overlays: HashSet<String> = [overlay.clone()].into();
         let all = [&files[0], &overlay, &files[1]];
-        let kept = budgeted(&source, all.into_iter(), &overlays, &HashSet::new(), 600);
+        let kept = budgeted(
+            &source,
+            None,
+            &HashMap::new(),
+            all.into_iter(),
+            &overlays,
+            &HashSet::new(),
+            600,
+        );
         assert_eq!(kept, [files[0].clone(), files[1].clone()].into());
         fs::remove_dir_all(&dir).unwrap();
+    }
+    /// An image the atlas refuses for its size, or one that would pass the budget, is left out
+    /// without using the budget up: the smaller ones after it still fit. A strip is charged its
+    /// first frame, as it is packed.
+    #[test]
+    fn refused_and_oversized_textures_leave_the_budget_to_the_rest() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-atlas-budget-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source = ResourceSource::directory(dir.clone());
+        let px = [[1, 2, 3, 255]];
+        // Wider than the atlas takes: 2048x16 = 32768 texels, which no budget below holds.
+        write_strip(&dir.join("a_wide.png"), 2048, 16, &px, None);
+        // Fits the atlas, but alone passes a 600-texel budget.
+        write_strip(&dir.join("b_big.png"), 32, 32, &px, None);
+        write_strip(&dir.join("c_small.png"), 16, 16, &px, None);
+        write_strip(&dir.join("c_small_e.png"), 16, 16, &px, None);
+        let files: Vec<String> = ["a_wide.png", "b_big.png", "c_small.png", "c_small_e.png"]
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect();
+        let refs: Vec<&String> = files.iter().collect();
+        assert_eq!(
+            within_budget(&source, None, &HashMap::new(), &refs, 600),
+            [files[2].clone(), files[3].clone()].into()
+        );
+        // With room for it, the big one is kept; the wide one never is.
+        assert_eq!(
+            within_budget(&source, None, &HashMap::new(), &refs, 1 << 20),
+            files[1..].iter().cloned().collect()
+        );
+        // A 16x64 strip of four frames is packed as one 16x16 frame: 256 texels, not 1024.
+        let strip = "d_strip.png".to_owned();
+        write_strip(
+            &dir.join(&strip),
+            16,
+            64,
+            &[
+                [1, 0, 0, 255],
+                [2, 0, 0, 255],
+                [3, 0, 0, 255],
+                [4, 0, 0, 255],
+            ],
+            Some(r#"{"animation":{"frametime":2}}"#),
+        );
+        assert_eq!(
+            within_budget(&source, None, &HashMap::new(), &[&strip], 300),
+            [strip.clone()].into()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    /// A texture whose shadowed default fits the atlas passes the size gate at the
+    /// default's size, as `decode_one` admits it, but is charged at the size it is
+    /// packed at; without the default it is refused and charges nothing.
+    #[test]
+    fn a_shadowed_default_size_admits_a_texture_larger_than_the_atlas_gate() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-atlas-budget-shadow-{}",
+            std::process::id()
+        ));
+        let shadow_dir = std::env::temp_dir().join(format!(
+            "horizon-atlas-shadow-default-{}",
+            std::process::id()
+        ));
+        for d in [&dir, &shadow_dir] {
+            let _ = fs::remove_dir_all(d);
+            fs::create_dir_all(d).unwrap();
+        }
+        let source = ResourceSource::directory(dir.clone());
+        let shadow = ResourceSource::directory(shadow_dir.clone());
+        let px = [[1, 2, 3, 255]];
+        // Taller than the atlas gate (512) at its packed size: 1024x1024.
+        write_strip(&dir.join("big.png"), 1024, 1024, &px, None);
+        write_strip(&dir.join("small.png"), 16, 16, &px, None);
+        // The same-named default `decode_one` gates on: 64x64.
+        let default = shadow_dir.join("assets/minecraft/textures/entity/big.png");
+        fs::create_dir_all(default.parent().unwrap()).unwrap();
+        write_strip(&default, 64, 64, &px, None);
+        let named: HashMap<String, String> = [
+            ("big.png".to_owned(), "entity/big".to_owned()),
+            ("small.png".to_owned(), "entity/small".to_owned()),
+        ]
+        .into();
+        let files: Vec<String> = ["big.png", "small.png"]
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect();
+        let refs: Vec<&String> = files.iter().collect();
+        // Charged at its packed 1024x1024 (1,048,576 texels): a smaller budget leaves
+        // it out without charging, so the small one still fits.
+        assert_eq!(
+            within_budget(&source, Some(&shadow), &named, &refs, 600),
+            [files[1].clone()].into()
+        );
+        assert_eq!(
+            within_budget(&source, Some(&shadow), &named, &refs, (1 << 20) + 600),
+            files.iter().cloned().collect::<HashSet<String>>()
+        );
+        // With no shadowed default, the gate is the packed size and it is refused.
+        assert_eq!(
+            within_budget(&source, None, &named, &refs, (1 << 20) + 600),
+            [files[1].clone()].into()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&shadow_dir).unwrap();
     }
     /// A budget that holds one image keeps the random variant that already drew and drops the
     /// custom entity model's texture, though its path sorts first.
@@ -5689,6 +5895,8 @@ mod tests {
         let models: HashSet<String> = [cem.clone()].into();
         let kept = budgeted(
             &source,
+            None,
+            &HashMap::new(),
             [&cem, &variant].into_iter(),
             &HashSet::new(),
             &models,
@@ -5731,8 +5939,16 @@ mod tests {
             "a standalone `_e` texture with no base stays a model texture"
         );
         // 256 texels each: 512 holds both model textures and no companion.
-        let all = HashSet::from([base, glow, blink, alone].map(str::to_owned));
-        let kept = budgeted(&source, all.iter(), &companions, &models, 512);
+        let named = cem_files.into_iter().collect::<HashMap<_, _>>();
+        let kept = budgeted(
+            &source,
+            None,
+            &named,
+            named.keys(),
+            &companions,
+            &models,
+            512,
+        );
         assert_eq!(kept, [base.to_owned(), alone.to_owned()].into());
         fs::remove_dir_all(&dir).unwrap();
     }

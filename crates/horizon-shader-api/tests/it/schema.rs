@@ -738,6 +738,21 @@ fn materials_name_blocks_and_move_sprites_to_the_translucent_pass() {
         m.material_blocks(),
         "block.7=oak_log grass_block:snowy=true\n"
     );
+    assert!(!m.material_block_tags());
+    // A block tag goes to `block.properties` as `%tag`, resolved against the world's tags.
+    let head = "schema = 1\nid = \"a\"\nname = \"A\"\nversion = \"1\"\napi = \"0.2\"\n\
+                [material]\nfile = \"m.wgsl\"\n[[materials]]\nid = 3\n";
+    let tagged = Manifest::parse(&format!(
+        "{head}blocks = [\"#logs\", \"#c:ores\", \"stone\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(tagged.material_blocks(), "block.3=%logs %c:ores stone\n");
+    assert!(tagged.material_block_tags());
+    assert!(Manifest::parse(&format!("{head}blocks = [\"#\"]\n")).is_err());
+    assert!(Manifest::parse(&format!("{head}blocks = [\"#minecraft:\"]\n")).is_err());
+    // An empty name after any namespace.
+    assert!(Manifest::parse(&format!("{head}blocks = [\"#c:\"]\n")).is_err());
+    assert!(Manifest::parse(&format!("{head}blocks = [\"#:\"]\n")).is_err());
     assert_eq!(
         m.translucent_layers(&[(0, 9), (2, 8)], 4),
         [false, false, true, false]
@@ -1002,7 +1017,42 @@ fn the_frame_tonemap_and_entity_keys_are_checked() {
         ),
         (
             format!("{SMALLEST}[entity]\nfile = \"e.wgsl\"\nclouds = false\n"),
-            "`clouds`, `sun`, `moon`, `stars` and `sun_path_rotation` are keys of [sky] only",
+            "`clouds`, `sun`, `moon`, `stars`, `sun_path_rotation`, `sun_path_rotation_option`, \
+             `moon_period` and `moon_period_option` are keys of [sky] only",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nmoon_period = 0.5\n"),
+            "[sky] moon_period 0.5 is not in",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nmoon_period_option = \"orbit\"\n"),
+            "[sky] moon_period_option needs moon_period",
+        ),
+        (
+            format!(
+                "{SMALLEST}[sky]\nfile = \"s.wgsl\"\nmoon_period = 8.0\nmoon_period_option = \"orbit\"\n"
+            ),
+            "sky.moon_period_option: `orbit` is no option",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nsun_path_rotation_option = \"tilt\"\n"),
+            "sky.sun_path_rotation_option: `tilt` is no int or choice of tilts in -90..=90",
+        ),
+        (
+            format!(
+                "{SMALLEST}[sky]\nfile = \"s.wgsl\"\nsun_path_rotation_option = \"tilt\"\n\
+                 [[options]]\nid = \"tilt\"\nname = \"Tilt\"\ntype = \"choice\"\n\
+                 values = [\"0\", \"120\"]\ndefault = \"0\"\n"
+            ),
+            "sky.sun_path_rotation_option: `tilt` is no int or choice of tilts in -90..=90",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nscale = 0.3\n"),
+            "[sky] scale 0.3 is not one of",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\noutput = \"sky\"\n"),
+            "`scale` and `output` are keys of [[post]] only",
         ),
         (
             format!("{SMALLEST}[entity]\nfile = \"e.glsl\"\n"),
@@ -1209,4 +1259,71 @@ fn a_pack_declares_up_to_128_options() {
     let m = Manifest::parse(&with(123)).unwrap();
     assert_eq!(m.options.len(), 128);
     assert!(refused(&with(124)).contains("129 options; a pack may declare 128"));
+}
+
+/// A `w`×`h` RGBA PNG, texel i being `[i, 0, 0, 255]`.
+fn rgba_png(w: u32, h: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    let data: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 0, 0, 255]).collect();
+    writer.write_image_data(&data).unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
+#[test]
+fn a_pack_texture_with_depth_is_a_3d_texture_of_stacked_slices() {
+    let head = "schema = 1\nid = \"a\"\nname = \"A\"\nversion = \"1\"\napi = \"0.2\"\n\
+                [sky]\nfile = \"s.wgsl\"\n";
+    let texture = "[[textures]]\nid = \"cloud\"\nfile = \"cloud.png\"\ndepth = 2\n";
+    let dir = std::env::temp_dir().join(format!("horizon-pack-texture-3d-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(MANIFEST), format!("{head}{texture}")).unwrap();
+    std::fs::write(
+        dir.join("s.wgsl"),
+        "fn sky(input: SkyInput) -> vec4<f32> {\n    \
+         return textureSampleLevel(cloud, cloud_sampler, vec3(input.direction.xy, 0.5), 0.0);\n}\n",
+    )
+    .unwrap();
+    // Two 2×1 slices, stacked.
+    std::fs::write(dir.join("cloud.png"), rgba_png(2, 2)).unwrap();
+    let pack = Pack::read(&dir).unwrap();
+    assert_eq!(pack.manifest.textures[0].depth, 2);
+    let report = horizon_shader_api::check(&pack).unwrap();
+    let image = &report.textures[0].1;
+    assert_eq!((image.width, image.height), (2, 2));
+    assert_eq!(image.rgba[4..8], [1, 0, 0, 255]);
+    // An image that is not whole slices is the check's refusal.
+    std::fs::write(dir.join("cloud.png"), rgba_png(2, 3)).unwrap();
+    let pack = Pack::read(&dir).unwrap();
+    let e = horizon_shader_api::check(&pack).unwrap_err();
+    assert!(format!("{e:?}").contains("2 slices"), "{e:?}");
+    // As is a slice past the 3D limit.
+    std::fs::write(dir.join("cloud.png"), rgba_png(300, 2)).unwrap();
+    let pack = Pack::read(&dir).unwrap();
+    assert!(horizon_shader_api::check(&pack).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let declared = horizon_shader_api::stages::texture_declarations(
+        &Manifest::parse(&format!("{head}{texture}"))
+            .unwrap()
+            .textures,
+    );
+    assert!(
+        declared.contains("var cloud: texture_3d<f32>;"),
+        "{declared}"
+    );
+    for depth in ["0", "1", "257"] {
+        let e = Manifest::parse(&format!(
+            "{head}{}",
+            texture.replace("depth = 2", &format!("depth = {depth}"))
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("2 to 256 slices"), "{e}");
+    }
 }

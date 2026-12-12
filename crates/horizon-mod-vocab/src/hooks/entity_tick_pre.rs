@@ -10,8 +10,9 @@ pub trait Hooks {
     /// Horizon ticks a family of entities together, so mobs and items hear every Pre before the
     /// first of them ticks; minecarts and boats hear theirs one by one. Told for the mobs, item
     /// entities, minecarts and boats that tick: those in an entity-ticking chunk, not a player's
-    /// boat or cart (it ticks with the player). Check `kind`; this runs for every ticking entity
-    /// each tick, so keep it cheap. Server-side.
+    /// boat or cart (it ticks with the player). To receive this hook, also implement
+    /// `entity_tick_listened` and set `listened` to `true`. Check `kind` and keep the callback
+    /// cheap because it runs for each eligible entity. Server-side.
     #[hook(
         side = "server",
         contract = "cancel",

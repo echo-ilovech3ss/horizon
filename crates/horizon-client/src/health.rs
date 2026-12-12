@@ -1618,6 +1618,10 @@ impl<'a> ArmorWorld for Environment<'a> {
             attacker: Some(&weapon.attacker),
             direct_attacker: Some(&weapon.attacker),
             direct_motion: None,
+            // `Enchantment.damageContext`: ORIGIN is the victim's (the
+            // player's) position.
+            origin: Some(self.victim.position),
+            ..Default::default()
         };
         Ok(weapon.enchantments.modify_value(
             Some(&weapon.stack),

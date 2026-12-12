@@ -353,17 +353,16 @@ pub fn ambient(m: &Mob) -> Option<&'static str> {
 pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Animation>) {
     let age = s.age;
     for (state, name) in [
-        (&m.anim.states[0], "IDLE"),
-        (&m.anim.states[1], "SHOOT"),
-        (&m.anim.states[2], "SLIDE"),
-        (&m.anim.states[3], "SLIDE_BACK"),
-        (&m.anim.states[4], "INHALE"),
-        (&m.anim.states[5], "JUMP"),
+        (&m.anim.states[0], "BreezeAnimation.IDLE"),
+        (&m.anim.states[1], "BreezeAnimation.SHOOT"),
+        (&m.anim.states[2], "BreezeAnimation.SLIDE"),
+        (&m.anim.states[3], "BreezeAnimation.SLIDE_BACK"),
+        (&m.anim.states[4], "BreezeAnimation.INHALE"),
+        (&m.anim.states[5], "BreezeAnimation.JUMP"),
     ] {
-        if let (Some(ms), Some(a)) = (
-            state.millis(age),
-            animations.get(&format!("BreezeAnimation.{name}")),
-        ) {
+        if let Some(ms) = state.millis(age)
+            && let Some(a) = animations.get(name)
+        {
             a.apply(ms, 1.0, p);
         }
     }

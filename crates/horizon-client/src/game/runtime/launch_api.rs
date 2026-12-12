@@ -86,6 +86,11 @@ pub const OPTIONS: &[LaunchOption] = &[
         "Joins this server at start.",
     ),
     option(
+        "--gpu-diag",
+        None,
+        "Prints GPU/backend/limit diagnostics as JSON and exits 0.",
+    ),
+    option(
         "--launch-api",
         None,
         "Prints the reply below and exits 0, before anything else runs.",
@@ -438,7 +443,7 @@ mod tests {
             let game = super::super::Options::from_launch(launch).unwrap().unwrap();
             let selected: Vec<_> =
                 content_packages(game.game_dir.as_deref().unwrap(), &enabled, &game.mods.dev)
-                    .map(|p| p.package.manifest.id)
+                    .map(|p| p.package.manifest.id.clone())
                     .collect();
             assert_eq!(selected, case.ids);
         }

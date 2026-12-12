@@ -139,10 +139,9 @@ impl Game<'_> {
             return Ok(Handled::No);
         }
         if self.ui_wait.stale() {
-            self.ui_wait.waiting.push(Request {
-                line: line.to_owned(),
-                reply: reply.clone(),
-            });
+            self.ui_wait
+                .waiting
+                .push(Request::new(line.to_owned(), reply.clone()));
             return Ok(Handled::Deferred);
         }
         let id = || words.get(1).copied().ok_or("missing the widget id; see ui");

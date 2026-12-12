@@ -4,6 +4,25 @@ How Horizon keeps its code and its downloads safe while most of the work is done
 by themselves, including when Ludovic isn't at his computer. In plain words: what someone could have done before,
 what stops them now, and what still needs Ludovic.
 
+## Official download sources
+
+Download Horizon only from [playhorizon.dev](https://playhorizon.dev/download) or this repository's
+[Releases](https://github.com/horizon-rust/horizon/releases). The official Discord server is
+[discord.gg/playhorizon](https://discord.gg/playhorizon), and the install scripts are served from
+`dl.playhorizon.dev/install/`, a subdomain of playhorizon.dev. Anything else that calls itself Horizon is not
+Horizon. That includes other domains, installers from file hosts, and repositories that claim to be official. Do
+not run an installer from a source that is not listed here.
+
+In November 2026, a credential-stealer campaign impersonated Horizon through the look-alike domain
+`horizonlauncher.net` and a fake GitHub repository that presented itself as the Horizon launcher. It used a
+PowerShell dropper and a Rust stealer named "oxcollector" that harvested Discord tokens, browser credentials and
+crypto wallets. `horizonlauncher.net` is not a Horizon domain, whatever it serves today, and a new look-alike can
+use a new name. Treat a familiar looking name or logo as no proof that a download is Horizon.
+
+The launcher and `horizon-server update` check the updates they download against signed checksums (see "Signed
+updates" below). `install.sh` and `install.ps1` check the signed releases list before installing (see "What this
+doesn't solve" below).
+
 ## Who does what
 
 - **Agents** (Claude sessions run by Ludovic) write most pull requests, review them, merge them and answer

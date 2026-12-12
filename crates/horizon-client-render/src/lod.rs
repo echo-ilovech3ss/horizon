@@ -38,6 +38,10 @@ const SAMPLE_JOBS: usize = 4;
 /// tile taking milliseconds left the threads idle for most of a slow frame
 /// (2-3 fps on a CPU renderer, with far terrain a few tiles a frame).
 const QUEUED_PER_SAMPLER: usize = 32;
+/// Sample jobs per sampler that waits for a server's reply
+/// (`LodSource::waiting_samplers`): its own request and two more behind it,
+/// which keeps it busy between two frames.
+const QUEUED_PER_WAITING_SAMPLER: usize = 2;
 /// The last `refresh`es `Lod::refreshed_since` tells apart by area.
 const MAX_REFRESHED: usize = 64;
 /// Threads that sample far tiles beside the mesher. Sampling is the cold-load
@@ -66,6 +70,18 @@ fn sampling_threads(cores: usize) -> usize {
     } else {
         (cores / 4).clamp(1, 3)
     }
+}
+/// The sampling threads a source gets: what it asks for
+/// (`LodSource::waiting_samplers`), else [`sampling_threads`] of the cores.
+fn sampler_threads(cores: usize, waiting: Option<usize>) -> usize {
+    waiting.unwrap_or_else(|| sampling_threads(cores))
+}
+/// The sample jobs `Lod` keeps queued, those running included: a queue per
+/// thread of the cores, or for a source whose samplers wait for a server,
+/// that many requests and [`QUEUED_PER_WAITING_SAMPLER`] behind each, if more.
+fn queued_samples(cores: usize, waiting: Option<usize>) -> usize {
+    (sampling_threads(cores) * QUEUED_PER_SAMPLER)
+        .max(waiting.map_or(0, |n| n * (1 + QUEUED_PER_WAITING_SAMPLER)))
 }
 /// Tile meshing used to be one worker with a whole selection batch at a time.
 /// It now has its own pool, sized so ticks and the frame keep a core.
@@ -2982,6 +2998,8 @@ impl Lod {
             .as_ref()
             .is_some_and(|source| source.keeps_observed());
         let cores = horizon_threads::worker_count();
+        let waiting = source.as_ref().and_then(|source| source.waiting_samplers());
+        let sampler_threads = sampler_threads(cores, waiting);
         let shared = Arc::new(Shared {
             jobs: Mutex::new(VecDeque::new()),
             mesh_jobs: Mutex::new(std::collections::BinaryHeap::new()),
@@ -3104,7 +3122,7 @@ impl Lod {
                         horizon_threads::far_terrain_current();
                         let mut behind = true;
                         let mut sampler = source.sampler();
-                        let count = sampling_threads(cores);
+                        let count = sampler_threads;
                         let mut sampling = Vec::new();
                         for _ in 0..count {
                             let Some(mut sample) = sampler.fork() else {
@@ -3238,7 +3256,7 @@ impl Lod {
             refreshed: VecDeque::new(),
             detail_request_at: std::time::Instant::now(),
             small: cores <= 4,
-            sample_jobs: sampling_threads(cores) * QUEUED_PER_SAMPLER,
+            sample_jobs: queued_samples(cores, waiting),
             near_loading: false,
             // Armed explicitly on world entry (`arm_first_load`), so rebuilds
             // (shader pack changes, resource reloads, settings toggles) in an
@@ -3279,7 +3297,10 @@ impl Lod {
             saved: Saved::default(),
             reduced: Reduced::default(),
             saved_order: VecDeque::new(),
-            kept: kept::KeptTiles::new(kept::KEPT_FOR, kept::KEPT_BYTES),
+            kept: kept::KeptTiles::new(
+                kept::KEPT_FOR,
+                kept::kept_bytes_for_ram(horizon_system::ram_bytes()),
+            ),
             returning: Vec::new(),
             returned_at: std::time::Instant::now(),
             keeps_observed,
@@ -7250,6 +7271,21 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn a_source_that_waits_for_a_server_gets_a_thread_for_each_request_whatever_the_cores() {
+        // Without a request, the machine's cores decide.
+        assert_eq!(sampler_threads(4, None), 1);
+        assert_eq!(sampler_threads(12, None), 8);
+        // A server letting 32 requests wait gets 32 threads on a 2-core laptop
+        // and on a 64-core desktop, and a queue for them all.
+        for cores in [1, 2, 4, 8, 12, 64] {
+            assert_eq!(sampler_threads(cores, Some(32)), 32, "{cores} cores");
+            assert!(queued_samples(cores, Some(32)) >= 32 * 2, "{cores} cores");
+        }
+        // A machine's own sampling keeps its queue.
+        assert_eq!(queued_samples(12, None), 8 * QUEUED_PER_SAMPLER);
+    }
+
     #[test]
     fn extra_sampling_threads_only_on_large_machines() {
         // Small machines are unchanged: a quarter of their cores, never more

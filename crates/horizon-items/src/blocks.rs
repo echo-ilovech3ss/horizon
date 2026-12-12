@@ -1,6 +1,7 @@
 //! Per-state gameplay facts exported from vanilla's own block-state accessors
 //! (`gameplay-facts.json`), indexed by registry state ID.
 mod decode;
+mod snapshot;
 use crate::Result;
 use horizon_world::{
     level::{Behaviours, GameplayStateSource},
@@ -310,6 +311,46 @@ impl BlockFacts {
         Self::load_with_behaviour_json(root, registry, &behaviours)
     }
 
+    /// The facts from the game folder's snapshot (`Behaviours::set_cache_dir`)
+    /// when one matches this build, the block sources under `root` and
+    /// `registry`; `None` otherwise, and the caller loads them from the sources.
+    pub fn load_snapshot(root: &Path, registry: &BlockRegistry) -> Option<Self> {
+        snapshot::load_in(
+            horizon_world::level::data::snapshots::dir()?,
+            root,
+            registry,
+        )
+    }
+
+    /// Keep these facts, loaded from `root` and `registry`, for
+    /// [`Self::load_snapshot`]: the copy now, the key, the compression and
+    /// the write on a thread of their own. `stamps_before` is
+    /// `snapshots::source_stamps(root)` taken before the facts were loaded;
+    /// if the sources changed since, nothing is written, so the snapshot's
+    /// key cannot describe other bytes than these facts came from. Without
+    /// a cache folder, or on any error, nothing is written either.
+    pub fn store_snapshot(
+        &self,
+        root: &Path,
+        registry: &'static BlockRegistry,
+        stamps_before: &horizon_world::level::data::snapshots::SourceStamps,
+    ) {
+        if let Some(dir) = horizon_world::level::data::snapshots::dir()
+            && let Err(error) =
+                snapshot::store_in_background(dir, root, registry, self, stamps_before)
+        {
+            log::debug!("block facts snapshot not written: {error}");
+        }
+    }
+
+    /// Block until every background snapshot write from [`Self::store_snapshot`]
+    /// has finished. The game never needs this (a later start either finds the
+    /// snapshot or loads from the sources); a short-lived tool warming the
+    /// cache does, so its exit cannot abandon the write.
+    pub fn wait_for_snapshot_writes() {
+        snapshot::wait_for_writes();
+    }
+
     /// Load both tables from one resource root, sharing each JSON decode.
     /// No data is cached across calls: changes to prepared packs or mods are read again.
     pub fn load_pair(root: &Path, registry: &BlockRegistry) -> Result<(Self, Behaviours)> {
@@ -472,40 +513,7 @@ impl BlockFacts {
             }
             let state = registry.state(id).ok_or("missing registry state")?;
             let sound = &entry.sound;
-            let prop = |k: &str| state.properties.get(k).map(String::as_str);
-            let (fluid, fluid_level, fluid_falling) = match state.name.as_str() {
-                "minecraft:water" | "minecraft:lava" => {
-                    let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let kind = if state.name == "minecraft:water" {
-                        Fluid::Water
-                    } else {
-                        Fluid::Lava
-                    };
-                    // LiquidBlock: level 0 is the source; 1..7 flowing; >=8 falling.
-                    if level == 0 {
-                        (kind, 8, false)
-                    } else if level >= 8 {
-                        (kind, 8, true)
-                    } else {
-                        (kind, 8 - level, false)
-                    }
-                }
-                "minecraft:bubble_column"
-                | "minecraft:kelp"
-                | "minecraft:kelp_plant"
-                | "minecraft:seagrass"
-                | "minecraft:tall_seagrass" => (Fluid::Water, 8, false),
-                _ if prop("waterlogged") == Some("true") => (Fluid::Water, 8, false),
-                name if horizon_world::fluid::mod_fluid_named(name).is_some() => {
-                    let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
-                    match level {
-                        0 => (Fluid::Modded, 8, false),
-                        1..=7 => (Fluid::Modded, 8 - level, false),
-                        _ => (Fluid::Modded, 8, true),
-                    }
-                }
-                _ => (Fluid::None, 0, false),
-            };
+            let (fluid, fluid_level, fluid_falling) = fluid_of(state);
             let air = matches!(
                 state.name.as_str(),
                 "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
@@ -573,7 +581,7 @@ impl BlockFacts {
                 fluid,
                 fluid_level,
                 fluid_falling,
-                waterlogged: prop("waterlogged") == Some("true"),
+                waterlogged: is_waterlogged(state),
                 random_offset: entry.offset,
                 outline_offset: entry.outline_offset.unwrap_or(entry.offset),
                 legacy_solid: behaviour_states[index][1].as_u64().unwrap_or(0) & 1 != 0,
@@ -619,6 +627,49 @@ impl BlockFacts {
             "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
         )
     }
+}
+
+/// A state's fluid, its amount and whether it falls. Read from the state
+/// and the mod fluids registered now, never kept in the facts snapshot.
+fn fluid_of(state: &horizon_world::chunk::BlockState) -> (Fluid, u8, bool) {
+    let prop = |k: &str| state.properties.get(k).map(String::as_str);
+    match state.name.as_str() {
+        "minecraft:water" | "minecraft:lava" => {
+            let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let kind = if state.name == "minecraft:water" {
+                Fluid::Water
+            } else {
+                Fluid::Lava
+            };
+            // LiquidBlock: level 0 is the source; 1..7 flowing; >=8 falling.
+            if level == 0 {
+                (kind, 8, false)
+            } else if level >= 8 {
+                (kind, 8, true)
+            } else {
+                (kind, 8 - level, false)
+            }
+        }
+        "minecraft:bubble_column"
+        | "minecraft:kelp"
+        | "minecraft:kelp_plant"
+        | "minecraft:seagrass"
+        | "minecraft:tall_seagrass" => (Fluid::Water, 8, false),
+        _ if prop("waterlogged") == Some("true") => (Fluid::Water, 8, false),
+        name if horizon_world::fluid::mod_fluid_named(name).is_some() => {
+            let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
+            match level {
+                0 => (Fluid::Modded, 8, false),
+                1..=7 => (Fluid::Modded, 8 - level, false),
+                _ => (Fluid::Modded, 8, true),
+            }
+        }
+        _ => (Fluid::None, 0, false),
+    }
+}
+
+fn is_waterlogged(state: &horizon_world::chunk::BlockState) -> bool {
+    state.properties.get("waterlogged").map(String::as_str) == Some("true")
 }
 
 impl GameplayStateSource for decode::Entry<'_> {

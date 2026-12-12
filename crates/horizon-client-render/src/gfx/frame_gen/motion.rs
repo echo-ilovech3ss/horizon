@@ -7,6 +7,8 @@
 
 use crate::mesher::Vertex;
 use glam::{DVec3, Mat4, Vec3};
+
+use super::super::world_warp::WarpedMotion;
 use std::collections::HashMap;
 
 /// `motion.wgsl`'s `Params`.
@@ -16,6 +18,9 @@ struct Params {
     jittered: [[f32; 4]; 4],
     current: [[f32; 4]; 4],
     previous: [[f32; 4]; 4],
+    world_warp: super::super::world_warp::WarpUniform,
+    /// Where things were drawn last frame through a world warp (`WarpedMotion`).
+    motion: WarpedMotion,
 }
 
 /// A vertex this frame and where it was last frame, both relative to this frame's camera.
@@ -57,6 +62,11 @@ pub(in crate::gfx) struct ObjectMotion {
 
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+/// motion.wgsl with the world warp's functions: motion is measured where things are drawn.
+fn shader() -> String {
+    super::super::world_warp::with_warp(include_str!("motion.wgsl"))
+}
+
 impl ObjectMotion {
     /// `atlas`: the entities' texture atlas; `None` leaves translucent items out.
     /// `new_runs`: also draw what has no last frame (new or reshaped tagged entities, and
@@ -68,7 +78,7 @@ impl ObjectMotion {
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Frame generation motion"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("motion.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(shader().into()),
         });
         let attributes =
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32];
@@ -211,6 +221,8 @@ impl ObjectMotion {
         jittered: Mat4,
         current: Mat4,
         previous: Mat4,
+        world_warp: super::super::world_warp::WarpUniform,
+        warped: WarpedMotion,
     ) {
         if self.target.as_ref().is_none_or(|t| t.0 != size) {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -242,6 +254,8 @@ impl ObjectMotion {
             jittered: jittered.to_cols_array_2d(),
             current: current.to_cols_array_2d(),
             previous: previous.to_cols_array_2d(),
+            world_warp,
+            motion: warped,
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
     }
@@ -336,7 +350,7 @@ mod tests {
 
     #[test]
     fn shader_validates() {
-        let module = naga::front::wgsl::parse_str(include_str!("motion.wgsl")).unwrap();
+        let module = naga::front::wgsl::parse_str(&shader()).unwrap();
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
@@ -515,7 +529,16 @@ mod tests {
             entities.extend(square(4.0, 0));
             entities.extend(square(6.0, SHADOW_OVERLAY));
             motion.track(&entities, &[(0, 7), (4, 9), (8, 0), (12, 0)], DVec3::ZERO);
-            motion.prepare(&device, &queue, size, projection, projection, projection);
+            motion.prepare(
+                &device,
+                &queue,
+                size,
+                projection,
+                projection,
+                projection,
+                [[0.0; 4]; 2],
+                bytemuck::Zeroable::zeroed(),
+            );
             let mut encoder = device.create_command_encoder(&Default::default());
             let view = motion.draw(&device, &mut encoder, &depth);
             queue.submit([encoder.finish()]);

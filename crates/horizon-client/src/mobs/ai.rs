@@ -1687,12 +1687,21 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
     }
     fn inside_shape(
         &mut self,
-        _state: horizon_world::registry::BlockStateId,
-        _at: horizon_core::position::BlockPos,
+        state: horizon_world::registry::BlockStateId,
+        at: horizon_core::position::BlockPos,
     ) -> crate::block_contact::InsideShape {
-        // `getEntityInsideCollisionShape` is the whole block for every block a
-        // mob meets, as the mob's own walk always treated it.
-        crate::block_contact::InsideShape::Full
+        // `getEntityInsideCollisionShape` for the mob: the whole block but
+        // for powder snow falling fast, the filled cauldrons, tripwires and
+        // end portals.
+        match self.w.registry.state(state) {
+            Some(definition) => crate::block_contact::entity_inside_shape(
+                &definition.name,
+                &definition.properties,
+                self.m.fall_distance,
+                at,
+            ),
+            None => crate::block_contact::InsideShape::Full,
+        }
     }
     fn entity_inside(
         &mut self,
@@ -2604,14 +2613,20 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
     m.ai.xxa *= 0.98;
     m.ai.zza *= 0.98;
     // LivingEntity.isImmobile, no serverAiStep or input: a stunned ravager, a rearing horse, a paused mob.
-    let immobile = super::ai_pause::hold(m, w)
+    let paused = super::ai_pause::hold(m, w);
+    let immobile = paused
         || (m.species() == Species::Ravager && super::ravager::immobile(m))
         || super::equine::immobile(m)
         || m.species() == Species::Mannequin;
     if matches!(m.species(), Species::Piglin | Species::Hoglin) && m.alive() {
         super::piglin::before_goals(m, w, level.random(), events);
     }
-    if m.alive() && !immobile {
+    // `LivingEntity.applyInput` runs before the `isImmobile` zeroing, and a
+    // controlled mount's step only takes its rider's input (`serverAiStep`
+    // returns there), so it still steps while eating or rearing — but a
+    // mod-paused mount is no exception: its step is held and the inputs
+    // zeroed (`ai_pause`), rider or none.
+    if m.alive() && (!immobile || (super::equine::controlled(m) && !paused)) {
         super::dab::step(m, w, level, events);
     } else {
         m.ai.jumping = false;

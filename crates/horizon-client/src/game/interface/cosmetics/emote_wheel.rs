@@ -63,6 +63,7 @@ impl Game<'_> {
     pub(in crate::game) fn close_emote_wheel(&mut self, play: Option<usize>) {
         self.cosmetics.wheel = Wheel::default();
         self.screen = Screen::Playing;
+        self.audio.resume();
         self.capture(true);
         let id = play.and_then(|i| self.owned_emotes().get(i).map(|e| e.id.clone()));
         if let Some(id) = id {

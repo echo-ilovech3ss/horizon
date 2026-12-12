@@ -176,7 +176,14 @@ impl Game<'_> {
         let (xd, zd) = self.extra_knockback_direction();
         let strength = if deals_knockback {
             // causeExtraKnockback: the attacker stops sprinting.
-            let (strength, _) = self.extra_knockback("minecraft:player", 0.0);
+            let (strength, _) = self.extra_knockback(
+                "minecraft:player",
+                self.lan
+                    .as_ref()
+                    .and_then(|host| host.hub.guest(victim))
+                    .map(|g| g.position),
+                0.0,
+            );
             self.stop_sprint_after_extra_knockback();
             strength
         } else {
@@ -200,7 +207,12 @@ impl Game<'_> {
             knockback: (strength, xd, zd),
             disable_blocking,
             item: self.main_hand_custom_name(),
-            ignite: self.weapon_ignite_seconds(),
+            ignite: self.weapon_ignite_seconds(
+                self.lan
+                    .as_ref()
+                    .and_then(|host| host.hub.guest(victim))
+                    .map(|g| g.position),
+            ),
         })
     }
 
@@ -332,7 +344,7 @@ impl Game<'_> {
             if let Some(stack) = self.held().cloned() {
                 self.award_stat("used", &stack.item, 1);
                 if l.hurt {
-                    self.post_attack_bursts(&stack, "minecraft:player");
+                    self.post_attack_bursts(&stack, "minecraft:player", Some(l.feet));
                 }
                 self.weapon_wear(&stack);
             }

@@ -28,6 +28,7 @@ pub(super) struct NameTagLayouts {
     epoch: (u64, u64, bool),
     next: usize,
     lines: Vec<Option<NameTagLine>>,
+    batch: Option<HudBatch>,
 }
 
 struct NameTagLine {
@@ -642,6 +643,15 @@ impl Game<'_> {
         let mut patches = Vec::new();
         let mut layouts = std::mem::take(&mut self.name_tag_layouts);
         layouts.begin_frame(&self.gui.atlas);
+        let mut batch = layouts.batch.take().unwrap_or_else(|| {
+            HudBatch::new(
+                [1, 1],
+                horizon_client::hud::GuiScale {
+                    requested: 1,
+                    unicode: false,
+                },
+            )
+        });
         for tag in tags {
             let o = tag.at - camera;
             // `gbuffers_entities` draws name tag text (2.3); a sneaking player's faded tag, on its
@@ -649,7 +659,7 @@ impl Game<'_> {
             if tag.discrete {
                 self.mark_translucent_entity(out.len(), "minecraft:name_tag");
                 let light = vertex_light(tag.light);
-                patches.extend(self.styled_name_tag_quads(
+                self.styled_name_tag_quads_into(
                     o,
                     &tag.lines,
                     FADED,
@@ -660,14 +670,16 @@ impl Game<'_> {
                     out,
                     tag.marks,
                     Some(&mut layouts),
-                ));
+                    &mut batch,
+                    &mut patches,
+                );
                 continue;
             }
             // LightCoordsUtil.lightCoordsWithEmission(lightCoords, 2).
             let lit = (tag.light >> 4).max(2) << 4 | (tag.light & 15).max(2);
             self.mark_entity(out.len(), "minecraft:name_tag");
             let light = vertex_light(lit);
-            patches.extend(self.styled_name_tag_quads(
+            self.styled_name_tag_quads_into(
                 o,
                 &tag.lines,
                 0xFF,
@@ -678,9 +690,11 @@ impl Game<'_> {
                 out,
                 tag.marks,
                 Some(&mut layouts),
-            ));
+                &mut batch,
+                &mut patches,
+            );
             // RenderPipelines.TEXT_SEE_THROUGH: no depth test, no lightmap.
-            patches.extend(self.styled_name_tag_quads(
+            self.styled_name_tag_quads_into(
                 o,
                 &tag.lines,
                 FADED,
@@ -691,8 +705,14 @@ impl Game<'_> {
                 see_through,
                 tag.marks,
                 Some(&mut layouts),
-            ));
+                &mut batch,
+                &mut patches,
+            );
         }
+        batch.vertices.clear();
+        batch.patches.clear();
+        batch.blends.clear();
+        layouts.batch = Some(batch);
         layouts.end_frame();
         self.name_tag_layouts = layouts;
         self.map_patches.extend(patches);
@@ -713,7 +733,15 @@ impl Game<'_> {
         unit: f32,
         out: &mut Vec<Vertex>,
     ) -> Vec<horizon_client::font::Patch> {
-        self.styled_name_tag_quads(
+        let mut batch = HudBatch::new(
+            [1, 1],
+            horizon_client::hud::GuiScale {
+                requested: 1,
+                unicode: false,
+            },
+        );
+        let mut patches = Vec::new();
+        self.styled_name_tag_quads_into(
             o,
             lines,
             text_alpha,
@@ -724,14 +752,17 @@ impl Game<'_> {
             out,
             Marks::default(),
             None,
-        )
+            &mut batch,
+            &mut patches,
+        );
+        patches
     }
 
     /// [`Self::name_tag_quads`], with Horizon's marks on the last line (the name): the Horizon
     /// player's mark before the text, a name tag style's badge after it and its line under the
     /// background.
     #[allow(clippy::too_many_arguments)]
-    fn styled_name_tag_quads(
+    fn styled_name_tag_quads_into(
         &self,
         o: glam::DVec3,
         lines: &[(Text, f64)],
@@ -743,7 +774,9 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
         marks: Marks,
         mut layouts: Option<&mut NameTagLayouts>,
-    ) -> Vec<horizon_client::font::Patch> {
+        batch: &mut HudBatch,
+        patches: &mut Vec<horizon_client::font::Patch>,
+    ) {
         let text_layer = if text_layer == 0 && self.gui.atlas.text_shaders.has_normal() {
             horizon_client::gfx::WORLD_TEXT_OVERLAY
         } else {
@@ -775,20 +808,14 @@ impl Game<'_> {
             (right * cos - up * sin, right * sin + up * cos)
         };
         let away = forward.as_vec3() * 0.002;
-        let mut batch = HudBatch::new(
-            [1, 1],
-            horizon_client::hud::GuiScale {
-                requested: 1,
-                unicode: false,
-            },
-        );
+        batch.patches.clear();
         let last = lines.len().saturating_sub(1);
         for (n, (text, lift)) in lines.iter().enumerate() {
             let o = (o + glam::DVec3::new(0.0, *lift, 0.0)).as_vec3();
             let (r, u) = (right.as_vec3() * unit, up.as_vec3() * unit);
             // Text space: x right, y down (scale 0.025, -0.025).
             let at = |x: f32, y: f32| o + r * x - u * y;
-            let y0 = if text.plain() == "deadmau5" {
+            let y0 = if text.eq_plain("deadmau5") {
                 -10.0
             } else {
                 0.0
@@ -797,14 +824,9 @@ impl Game<'_> {
             // Font.prepareText, as any text: bold, italic, fonts and each
             // glyph's own box (accented.png's are 12 pixels tall).
             let behind = match layouts.as_deref_mut() {
-                Some(layouts) => layouts.name_tag(
-                    &mut batch,
-                    &self.gui.atlas,
-                    text,
-                    y0,
-                    text_alpha,
-                    background,
-                ),
+                Some(layouts) => {
+                    layouts.name_tag(batch, &self.gui.atlas, text, y0, text_alpha, background)
+                }
                 None => batch.name_tag(
                     &self.gui.atlas,
                     text,
@@ -863,7 +885,7 @@ impl Game<'_> {
             }
         }
         // Glyphs rasterized on first use (Unifont's) upload with the frame.
-        batch.patches
+        patches.append(&mut batch.patches);
     }
 }
 
