@@ -357,9 +357,12 @@ fn cem_base_textures(cem: &[(String, String)], companions: &HashSet<String>) -> 
 }
 /// The companion files of the `named` textures `kept` dropped, walked and named alike: each
 /// dropped texture's own file, its blink frames and the emissive overlay of each. A companion
-/// in `kept` leaves with its base, and its own companions leave with it.
+/// in `kept` leaves with its base, and its own companions leave with it. A named file is an
+/// orphan only when the scans paired it (`companions`): a model texture or variant whose name
+/// merely looks like a companion's stays with the budget's verdict.
 fn orphaned_companions(
     named: &HashMap<String, String>,
+    companions: &HashSet<String>,
     kept: &HashSet<String>,
     suffix: &str,
 ) -> HashSet<String> {
@@ -382,6 +385,7 @@ fn orphaned_companions(
                         [format!("{stem}{frame}.png"), format!("{stem}{frame}{png}")]
                     })
             })
+            .filter(|p| !named.contains_key(p) || companions.contains(p))
             .filter(|p| orphans.insert(p.clone()))
             .collect();
         // A companion the budget kept is dropped now, so its companions are orphans too.
@@ -1453,7 +1457,7 @@ impl HudAtlas {
             );
             // A dropped texture takes its companions with it, walked and named alike: nothing
             // would draw an overlay or a blink frame of a texture the atlas left out.
-            let orphans = orphaned_companions(&named, &kept, &emissive.suffix);
+            let orphans = orphaned_companions(&named, &companions, &kept, &emissive.suffix);
             kept.retain(|p| !orphans.contains(p));
             if kept.len() < named.len() {
                 log::warn!(
@@ -5745,18 +5749,31 @@ mod tests {
             .into_iter()
             .map(|p| (p.clone(), p))
             .collect();
+        let companions: HashSet<String> = [glow.clone(), blink.clone()].into();
         let mut kept: HashSet<String> = [glow.clone(), blink.clone()].into();
-        let orphans = orphaned_companions(&named, &kept, "_e");
-        for companion in [&base, &glow, &blink, &blink_glow] {
+        let orphans = orphaned_companions(&named, &companions, &kept, "_e");
+        for companion in [&glow, &blink, &blink_glow] {
             assert!(orphans.contains(companion), "{companion}");
         }
         kept.retain(|p| !orphans.contains(p));
         assert!(kept.is_empty());
+        // A named model texture whose name only looks like a dropped texture's companion
+        // (`a_e_blink2.png` with no `a_e_blink.png`, so no blink paired it) keeps its place.
+        let dropped_glow = "assets/minecraft/optifine/cem/a_e.png".to_owned();
+        let lookalike = "assets/minecraft/optifine/cem/a_e_blink2.png".to_owned();
+        let named: HashMap<String, String> = [dropped_glow.clone(), lookalike.clone()]
+            .into_iter()
+            .map(|p| (p.clone(), p))
+            .collect();
+        let companions: HashSet<String> = [dropped_glow.clone()].into();
+        let kept: HashSet<String> = [lookalike.clone()].into();
+        let orphans = orphaned_companions(&named, &companions, &kept, "_e");
+        assert!(!orphans.contains(&lookalike));
         // A dropped variant beside its texture: its walked companions are orphans too.
         let walked_base = "assets/minecraft/textures/entity/pig/pig2.png".to_owned();
         let named: HashMap<String, String> = [(walked_base.clone(), String::new())].into();
         let kept: HashSet<String> = HashSet::new();
-        let orphans = orphaned_companions(&named, &kept, "_e");
+        let orphans = orphaned_companions(&named, &HashSet::new(), &kept, "_e");
         for companion in [
             "assets/minecraft/textures/entity/pig/pig2_e.png",
             "assets/minecraft/textures/entity/pig/pig2_blink.png",

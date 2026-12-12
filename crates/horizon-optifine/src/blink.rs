@@ -79,7 +79,7 @@ impl Blinks {
             let frame = |path: &str| format!("{name}{}", &path[stem.len()..]);
             let blink = Blink::read(root, stem, frame);
             // Those under `textures/` are the atlas's already.
-            if !file.contains("/textures/") {
+            if !crate::paths::in_textures(file) {
                 self.files
                     .push((format!("{stem}_blink.png"), blink.shut.clone()));
                 if let Some(half) = &blink.half {

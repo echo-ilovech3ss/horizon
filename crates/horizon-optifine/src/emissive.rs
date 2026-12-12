@@ -85,7 +85,7 @@ impl Emissive {
                 let overlay_name = format!("{name}{}", self.suffix);
                 self.overlays.insert(name.to_owned(), overlay_name.clone());
                 // Those under `textures/` are the atlas's already.
-                if !overlay.contains("/textures/") {
+                if !crate::paths::in_textures(&overlay) {
                     self.files.push((overlay, overlay_name));
                 }
             }
