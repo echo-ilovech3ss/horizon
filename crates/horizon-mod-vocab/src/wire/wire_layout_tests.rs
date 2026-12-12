@@ -1327,6 +1327,27 @@ fn the_derive_compiles_where_prelude_names_are_shadowed_and_means_the_same() {
     );
 }
 
+/// A general entity type's category travels as its variant's tag: `Misc` first, as it was
+/// alone, then the spawning categories in their order. A reorder would read a mod's monster
+/// as another category.
+#[test]
+fn general_entity_category_tags_are_pinned() {
+    for (category, tag) in [
+        (GeneralEntityCategory::Misc, 0u32),
+        (GeneralEntityCategory::Monster, 1),
+        (GeneralEntityCategory::Creature, 2),
+        (GeneralEntityCategory::WaterCreature, 3),
+    ] {
+        let mut encoded = Writer::new();
+        encoded.put(&category);
+        let mut expected = Writer::new();
+        expected.put(&tag);
+        assert_eq!(encoded.bytes(), expected.bytes(), "{category:?}");
+        let mut reader = Reader::new(encoded.bytes());
+        assert_eq!(reader.take::<GeneralEntityCategory>().unwrap(), category);
+    }
+}
+
 #[test]
 fn a_node_command_is_its_command_bytes_then_its_node() {
     // `register_commands` and `register_client_commands` share `Command`, which carries no node:

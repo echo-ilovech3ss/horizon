@@ -5,6 +5,7 @@
 //! brake pulls the ring in while ticks run long and lets it out slowly once they are short again.
 
 use super::{
+    brake::{Brake, Pace},
     chunks::ChunkEncoder,
     terrain_view::{self, Faces, Neighbours, Rules},
 };
@@ -31,12 +32,6 @@ const KEPT_FOR: Duration = Duration::from_secs(300);
 const MISSING_FOR: Duration = Duration::from_secs(30);
 /// Chunks waiting for the save's writer past which nothing is read: gameplay's saves go first.
 const WRITE_BACKLOG: usize = 512;
-/// The brake: the average tick above which the ring pulls in, the one below which it may grow, the
-/// seconds of short ticks before it does, and then the seconds between its steps out.
-const HOT_MS: f64 = 50.0;
-const CALM_MS: f64 = 45.0;
-const CALM_SECONDS: u32 = 30;
-const GROW_EVERY: u32 = 5;
 const READERS: usize = 2;
 
 /// A level's place in `Far::levels`, and a chunk of it.
@@ -100,7 +95,7 @@ pub enum Saved {
 pub struct Far {
     /// `max_view_distance`.
     pub max: i32,
-    brake: Brake,
+    brake: Reach,
     levels: Vec<Level>,
     /// The level in place (`set_level`).
     here: Option<usize>,
@@ -175,9 +170,9 @@ impl Far {
         }
         Self {
             max,
-            brake: Brake {
+            brake: Reach {
                 limit: max,
-                calm: 0,
+                brake: Brake::default(),
             },
             levels: Vec::new(),
             here: None,
@@ -463,26 +458,20 @@ impl Far {
     }
 }
 
-/// How far the ring reaches, and the seconds of short ticks in a row.
-struct Brake {
+/// How far the ring reaches, and the server's brake that moves it.
+struct Reach {
     limit: i32,
-    calm: u32,
+    brake: Brake,
 }
 
-impl Brake {
-    /// While ticks take over `HOT_MS` the ring pulls in by two chunks, never inside `view`; after
-    /// `CALM_SECONDS` of ticks under `CALM_MS` it grows back by one every `GROW_EVERY` seconds.
+impl Reach {
+    /// While the brake says in the ring pulls in by two chunks, never inside `view`; and out, it
+    /// grows back by one chunk up to `max`.
     fn step(&mut self, mspt: f64, view: i32, max: i32) {
-        if mspt > HOT_MS {
-            self.calm = 0;
-            self.limit -= 2;
-        } else if mspt < CALM_MS {
-            self.calm = self.calm.saturating_add(1);
-            if self.calm >= CALM_SECONDS && (self.calm - CALM_SECONDS).is_multiple_of(GROW_EVERY) {
-                self.limit += 1;
-            }
-        } else {
-            self.calm = 0;
+        match self.brake.step(mspt) {
+            Pace::In => self.limit -= 2,
+            Pace::Out => self.limit += 1,
+            Pace::Hold => {}
         }
         self.limit = self.limit.min(max).max(view);
     }
@@ -491,13 +480,17 @@ impl Brake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lan::brake::{CALM_SECONDS, GROW_EVERY};
     use crate::save::LevelShape;
     use horizon_protocol::registry::Builtin;
 
     #[test]
     fn the_brake_pulls_in_fast_and_lets_out_slowly() {
-        let mut b = Brake { limit: 24, calm: 0 };
-        let step = |b: &mut Brake, mspt| {
+        let mut b = Reach {
+            limit: 24,
+            brake: Brake::default(),
+        };
+        let step = |b: &mut Reach, mspt| {
             b.step(mspt, 10, 24);
             b.limit
         };

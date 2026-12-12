@@ -159,14 +159,15 @@ pub fn rear_offset(m: &Mob) -> [f64; 3] {
     let scale = f64::from(if m.is_baby() { 0.5_f32 } else { 1.0 });
     [0.0, 0.15 * stand * scale, -0.7 * stand * scale]
 }
-/// `AbstractHorse.isImmobile`: no goals while it eats or rears. A mount its
-/// rider steers still takes their input (`travelRidden`). `Llama.isImmobile`:
-/// only while it eats (a loaded `EatingHaystack`; it never grazes).
+/// `AbstractHorse.isImmobile`: no goals while it eats or rears, rider or
+/// none (`applyInput` has already taken the rider's input by then, and
+/// `travelRidden` reads it again). `Llama.isImmobile`: only while it eats
+/// (a loaded `EatingHaystack`; it never grazes).
 pub fn immobile(m: &Mob) -> bool {
     if super::llama::is_llama(m.species()) {
         return m.extra.flag;
     }
-    can_rear(m.species()) && (m.extra.flag || m.extra.counter > 0) && !controlled(m)
+    can_rear(m.species()) && (m.extra.flag || m.extra.counter > 0)
 }
 /// `AbstractHorse.onElasticLeashPull`: a lead pulled taut ends the horse's
 /// grazing, and `Camel.onElasticLeashPull` stands a sitting camel up.
@@ -1672,6 +1673,24 @@ mod tests {
             m.extra.counter = 5;
             assert!(!immobile(&m), "{id} has no standing");
         }
+    }
+
+    /// `AbstractHorse.isImmobile` is `isEating() || isStanding()` with no
+    /// rider exception: a saddled horse steered by its rider is immobile
+    /// while it eats or rears all the same (its input is taken before the
+    /// zeroing, in `applyInput`).
+    #[test]
+    fn a_ridden_horse_eating_or_rearing_is_immobile() {
+        let mut m = equine(1, Species::Horse, "minecraft:horse");
+        m.rider = Some(Rider::default());
+        m.extra.set_saddled(true);
+        assert!(controlled(&m), "the rider steers it");
+        assert!(!immobile(&m), "at rest");
+        m.extra.flag = true;
+        assert!(immobile(&m), "eating under its rider");
+        m.extra.flag = false;
+        m.extra.counter = 5;
+        assert!(immobile(&m), "rearing under its rider");
     }
 
     #[test]

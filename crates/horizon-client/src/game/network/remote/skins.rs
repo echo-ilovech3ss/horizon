@@ -2,6 +2,36 @@
 
 use super::*;
 
+impl OwnProfile {
+    pub(in crate::game) fn poll(
+        &mut self,
+        auth: Option<std::sync::Arc<horizon_client::auth::AuthSession>>,
+    ) {
+        match self {
+            Self::Idle => {
+                let Some(auth) = auth else {
+                    *self = Self::Done(None);
+                    return;
+                };
+                let (send, recv) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("Own profile".into())
+                    .spawn(move || {
+                        let _ = send.send(horizon_client::auth::own_textures(auth.as_ref()));
+                    })
+                    .ok();
+                *self = Self::Fetching(recv);
+            }
+            Self::Fetching(recv) => match recv.try_recv() {
+                Ok(own) => *self = Self::Done(own),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => *self = Self::Done(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => (),
+            },
+            Self::Done(_) => {}
+        }
+    }
+}
+
 impl Game<'_> {
     /// The player list's view of the connection: the listed players (with
     /// their downloaded skins once ready), online mode, and which players
@@ -127,28 +157,7 @@ impl Game<'_> {
         let Some(r) = self.remote.as_mut() else {
             return;
         };
-        match &mut r.own_profile {
-            OwnProfile::Idle => {
-                let Some(auth) = auth else {
-                    r.own_profile = OwnProfile::Done(None);
-                    return;
-                };
-                let (send, recv) = std::sync::mpsc::channel();
-                std::thread::Builder::new()
-                    .name("Own profile".into())
-                    .spawn(move || {
-                        let _ = send.send(horizon_client::auth::own_textures(auth.as_ref()));
-                    })
-                    .ok();
-                r.own_profile = OwnProfile::Fetching(recv);
-            }
-            OwnProfile::Fetching(recv) => {
-                if let Ok(own) = recv.try_recv() {
-                    r.own_profile = OwnProfile::Done(own);
-                }
-            }
-            OwnProfile::Done(_) => {}
-        }
+        r.own_profile.poll(auth);
     }
     /// `PlayerInfo.getSkin` for every player entity, including NPCs that are
     /// never in the tab list: resolve each profile's textures and give the
@@ -250,7 +259,7 @@ impl Game<'_> {
             && !resolved.iter().any(|(u, _)| *u == local)
             && let Some((rgba, is_slim)) = horizon_client::skins::offline_skin()
         {
-            const OFFLINE: &str = "horizon/offline_skin";
+            use horizon_client::skins::OFFLINE_SKIN_LOCATION as OFFLINE;
             if !self.skin_slots.contains(OFFLINE) || !self.gui.atlas.sprites.contains_key(OFFLINE) {
                 self.store_skin(OFFLINE.into(), rgba.clone());
             }

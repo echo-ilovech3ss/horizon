@@ -55,6 +55,8 @@ impl LootData {
             open_water,
             entity: None,
             enchanted_level: None,
+            origin: None,
+            enchant_level: 0,
         };
         let mut items = Vec::new();
         c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items));
@@ -79,6 +81,8 @@ impl LootData {
             open_water: None,
             entity: None,
             enchanted_level: None,
+            origin: None,
+            enchant_level: 0,
         };
         let mut items = Vec::new();
         c.table_raw("<root>", table, &mut |c, stack| {

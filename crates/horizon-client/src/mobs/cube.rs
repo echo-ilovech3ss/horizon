@@ -370,10 +370,13 @@ fn hurt_touching_golems(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 }
 /// MagmaCubeModel.setupAnim (slimes have no animation).
 pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
+    const CUBES: [&str; 8] = [
+        "cube0", "cube1", "cube2", "cube3", "cube4", "cube5", "cube6", "cube7",
+    ];
     if m.species() == Species::MagmaCube {
         let squish = m.anim.lerp(SQUISH, s.partial).max(0.0);
-        for i in 0..8 {
-            p.get(&format!("cube{i}"))[1] = -((4 - i) as f32) * squish * 1.7;
+        for (i, name) in CUBES.into_iter().enumerate() {
+            p.get(name)[1] = -((4 - i as i32) as f32) * squish * 1.7;
         }
     }
 }

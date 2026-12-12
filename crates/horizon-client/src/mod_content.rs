@@ -1258,9 +1258,9 @@ fn read_json(path: &Path) -> Result<J> {
 
 impl Plan<'_> {
     /// `entity-types.json` with a row for each mod type: its template's, so its
-    /// size, eyes and category remain the template's (eyes, spawners and `reg.entity_types`),
-    /// with `template`, attachments and attribute bases (`MobTypes`
-    /// makes the mob from it). Template values stay raw text: rewriting a float
+    /// category remains the template's (spawners and `reg.entity_types`), and so do
+    /// its size and eyes unless it declares a box, with `template`, attachments and
+    /// attribute bases (`MobTypes` makes the mob from it). Template values stay raw text: rewriting a float
     /// such as a zombie's `movement_speed` can come back one ulp off.
     fn entity_types_json(&self, bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
         use serde_json::value::RawValue;

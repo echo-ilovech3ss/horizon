@@ -442,8 +442,12 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
     fn min_y(&mut self) -> Result<i32, PlacementQueryError> {
         Ok(self.sim.level.min_y())
     }
-    /// `Level.getHeight(type, x, z)`: one above the highest matching block.
+    /// `Level.getHeight(type, x, z)`: one above the highest matching block;
+    /// outside ±30000000 it is the sea level + 1 instead of a scan.
     fn height(&mut self, kind: HeightmapType, x: i32, z: i32) -> Result<i32, PlacementQueryError> {
+        if !(x >= -30000000 && z >= -30000000 && x < 30000000 && z < 30000000) {
+            return Ok(self.sea() + 1);
+        }
         let (min, max) = (self.sim.level.min_y(), self.sim.level.max_y());
         for y in (min..max).rev() {
             let state = self.sim.state(BlockPos::new(x, y, z));
@@ -512,5 +516,114 @@ mod dungeon_spawner_default_tests {
         );
         assert_eq!(level.loads, 0);
         assert_eq!(level.random.next_long(), before);
+    }
+}
+
+#[cfg(test)]
+mod level_get_height_tests {
+    use super::*;
+    use crate::{
+        level::{
+            Ticks,
+            tests::{TestLevel, fixture},
+        },
+        worldgen::{generator::GeneratorData, live::LiveFeatures},
+    };
+    use horizon_core::random::LegacyRandom;
+    use std::path::PathBuf;
+
+    /// A test level at a fixed sea level, so the expected answers do not
+    /// depend on the registered sea levels other tests set.
+    const SEA_LEVEL: i32 = 17;
+
+    struct FixedSeaLevel<'a> {
+        inner: &'a mut TestLevel,
+    }
+    impl crate::level::BlockEntityNeighbors for FixedSeaLevel<'_> {}
+    impl LevelAccess for FixedSeaLevel<'_> {
+        fn sea_level(&self) -> i32 {
+            SEA_LEVEL
+        }
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.inner.block_state(pos)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            self.inner.set_raw(pos, state)
+        }
+        fn is_loaded(&self, pos: BlockPos) -> bool {
+            self.inner.is_loaded(pos)
+        }
+        fn random(&mut self) -> &mut LegacyRandom {
+            self.inner.random()
+        }
+        fn game_time(&self) -> i64 {
+            self.inner.game_time()
+        }
+    }
+
+    /// `Level.getHeight`: inside -30000000 <= x,z < 30000000 the column is
+    /// scanned (height of an all-air column is the minimum Y, -64); outside
+    /// it the answer is the sea level + 1, for every heightmap type.
+    /// Needs the prepared resources, like the other level tests.
+    #[test]
+    fn height_outside_the_world_edge_is_sea_level_plus_one() {
+        let Some(f) = fixture() else { return };
+        let root = std::env::var_os("HORIZON_RESOURCES")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION)
+            });
+        if !root.join("worldgen").is_dir() {
+            eprintln!(
+                "skipping level height tests: no worldgen at {}",
+                root.display()
+            );
+            return;
+        }
+        let data = GeneratorData::load(&root.join("worldgen"), &f.registry).expect("worldgen data");
+        let features = LiveFeatures::new(&data)
+            .expect("features")
+            .expect("feature bundle");
+        let mut level = TestLevel::new(&f.behaviours);
+        let mut ticks = Ticks::new(0);
+        let mut wrapper = FixedSeaLevel { inner: &mut level };
+        let mut sim = f.behaviours.sim(&mut wrapper, &mut ticks);
+        let mut world = LevelFeatureWorld {
+            sim: &mut sim,
+            features: &features,
+            entities: Vec::new(),
+            placed: Vec::new(),
+        };
+        for kind in [
+            HeightmapType::WorldSurface,
+            HeightmapType::OceanFloor,
+            HeightmapType::MotionBlocking,
+            HeightmapType::MotionBlockingNoLeaves,
+        ] {
+            for (x, z) in [
+                (30_000_000, 0),
+                (0, 30_000_000),
+                (30_000_000, 30_000_000),
+                (-30_000_001, 0),
+                (0, -30_000_001),
+            ] {
+                assert_eq!(
+                    world.height(kind, x, z).expect("height"),
+                    SEA_LEVEL + 1,
+                    "{kind:?} at ({x}, {z})"
+                );
+            }
+        }
+        for (x, z) in [(-30_000_000, -30_000_000), (29_999_999, 29_999_999), (0, 0)] {
+            assert_eq!(
+                world
+                    .height(HeightmapType::WorldSurface, x, z)
+                    .expect("height"),
+                -64,
+                "all-air column at ({x}, {z}) scans to the minimum Y"
+            );
+        }
     }
 }

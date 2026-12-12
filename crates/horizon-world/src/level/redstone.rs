@@ -1114,12 +1114,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.set_block_and_update(pos, b.table.set_bool(state, b.props.powered, signal));
         }
     }
-    /// `TntBlock.prime` then `removeBlock`.
+    /// `TntBlock.onPlace` / `neighborChanged`: `removeBlock` only once
+    /// `TntBlock.prime` lit the fuse. It refuses on a client (a piston replay
+    /// leaves priming and removal to the server) and with `tnt_explodes` off,
+    /// and the TNT stays.
     pub(crate) fn tnt_check(&mut self, pos: BlockPos) {
-        // TntBlock.prime succeeds only on a ServerLevel. A client's piston
-        // replay must leave priming and block removal to the server.
-        if !self.level.is_client_side() && self.has_neighbor_signal(pos) {
-            self.prime_tnt(pos);
+        if !self.level.is_client_side() && self.has_neighbor_signal(pos) && self.prime_tnt(pos) {
             self.remove_block(pos, false);
         }
     }

@@ -290,6 +290,11 @@ pub struct ItemInfo {
     /// behaviour it has where Horizon follows the template (`ItemInfo::is`).
     /// None for vanilla's items.
     pub template: Option<Arc<str>>,
+    /// `Item.requiredFeatures`: the feature flags the item needs a level to
+    /// enable (`ItemStack.isItemEnabled`). Empty is vanilla's default set,
+    /// `FeatureFlags.VANILLA_SET` (`minecraft:vanilla`), which every item the
+    /// resource tables load declares.
+    pub required_features: Vec<String>,
 }
 impl ItemInfo {
     /// Whether this item is the vanilla item `vanilla`, or a content mod's item
@@ -572,6 +577,12 @@ pub struct Items {
     pub block_tag_order: HashMap<String, Vec<String>>,
     /// Fluid tags in the same order.
     pub fluid_tag_order: HashMap<String, Vec<String>>,
+    /// Biome tags in the same order: what a `location_check`'s `biomes`
+    /// `#tag` reads (`LocationPredicate.biomes`).
+    pub biome_tag_order: HashMap<String, Vec<String>>,
+    /// Structure tags in the same order: what a `location_check`'s
+    /// `structures` `#tag` reads.
+    pub structure_tag_order: HashMap<String, Vec<String>>,
     /// Entity type tag name -> member type ids, a world's data packs' over the game's own
     /// (`TagLoader.loadTagsForExistingRegistries`): what `Entity.is(TagKey)` reads.
     pub entity_type_tags: Arc<HashMap<String, HashSet<String>>>,
@@ -1177,6 +1188,9 @@ impl Items {
                         .map(|(_, rest)| (*rest).to_owned())
                         .or_else(|| mod_remainders.get(name).cloned()),
                     template: mod_templates.get(name).map(|t| Arc::from(t.as_str())),
+                    // The resource tables record no required features: every
+                    // loaded item declares vanilla's default set when empty.
+                    required_features: Vec::new(),
                     villager_food: c["minecraft:villager_food"]["nutrition"]
                         .as_i64()
                         .map(|n| n as i32),
@@ -1271,6 +1285,8 @@ impl Items {
             item_tag_order: load_tag_lists(root, "item", overlay)?,
             block_tag_order: load_tag_lists(root, "block", overlay)?,
             fluid_tag_order: load_tag_lists(root, "fluid", overlay)?,
+            biome_tag_order: load_tag_lists(root, "worldgen/biome", overlay)?,
+            structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
             entity_type_tags: Arc::new(entity_tags),
             loot,
             predicates: Arc::new(predicates),
@@ -1338,6 +1354,8 @@ impl Items {
             item_tag_order: HashMap::new(),
             block_tag_order: HashMap::new(),
             fluid_tag_order: HashMap::new(),
+            biome_tag_order: HashMap::new(),
+            structure_tag_order: HashMap::new(),
             entity_type_tags: Default::default(),
             loot: Default::default(),
             predicates: Default::default(),
@@ -1413,22 +1431,24 @@ impl Items {
         }
     }
     /// A published HolderSet (`#tag`, an id or a list of ids) resolved from
-    /// the tags this engine holds: blocks, items and fluids. No biome or
-    /// structure tags are loaded here, so those resolve to nothing and a
-    /// location check that asks for one fails.
+    /// the tags this engine holds: blocks, items, fluids, and the biomes and
+    /// structures a `location_check` names. Any other registry resolves to
+    /// nothing, so a location check that asks for one fails.
     fn holder_set(&self, registry: &str, v: &Value) -> Vec<String> {
         match v {
             Value::String(s) => match s.strip_prefix('#') {
                 Some(tag) => {
-                    let registry = match registry {
-                        "block" => TagRegistry::Block,
-                        "item" => TagRegistry::Item,
-                        "fluid" => TagRegistry::Fluid,
-                        _ => return Vec::new(),
+                    let members = match registry {
+                        "block" => self.tag_members(TagRegistry::Block, tag),
+                        "item" => self.tag_members(TagRegistry::Item, tag),
+                        "fluid" => self.tag_members(TagRegistry::Fluid, tag),
+                        "worldgen/biome" => self.biome_tag_order.get(tag).map(Vec::as_slice),
+                        "worldgen/structure" => {
+                            self.structure_tag_order.get(tag).map(Vec::as_slice)
+                        }
+                        _ => None,
                     };
-                    self.tag_members(registry, tag)
-                        .map(<[String]>::to_vec)
-                        .unwrap_or_default()
+                    members.map(<[String]>::to_vec).unwrap_or_default()
                 }
                 None => vec![s.clone()],
             },
@@ -1871,8 +1891,33 @@ impl Items {
         random: &mut R,
         keep_empty: bool,
     ) -> Vec<ItemStack> {
-        self.table_raw(id, killed_by_player, held, false, random, keep_empty)
+        self.table_raw(id, killed_by_player, held, false, None, random, keep_empty)
             .unwrap_or_default()
+    }
+    /// `LootTable.getRandomItems` of table `id` with `target` as THIS_ENTITY
+    /// (an advancement reward's player, `LootParams` with ORIGIN and
+    /// THIS_ENTITY): `entity_properties` on `this` asks `matcher`, as
+    /// [`Self::entity_drops_with_target`] does for a death's table. The
+    /// stacks come after the stack splitter. Empty when there is no table.
+    pub fn loot_table_with_target<R: RandomSource>(
+        &self,
+        id: &str,
+        killed_by_player: bool,
+        held: Option<&ItemStack>,
+        target: &horizon_world::loot::LootEntity,
+        matcher: &dyn Fn(&Value, &horizon_world::loot::LootEntity) -> bool,
+        random: &mut R,
+    ) -> Vec<ItemStack> {
+        self.table_raw(
+            id,
+            killed_by_player,
+            held,
+            true,
+            Some((target, matcher)),
+            random,
+            false,
+        )
+        .unwrap_or_default()
     }
     /// `LootTable.getRandomItems(LootParams)` of table `id` with an ORIGIN,
     /// `held` as the TOOL and, when `this_entity`, a THIS_ENTITY: the context
@@ -1886,7 +1931,7 @@ impl Items {
         this_entity: bool,
         random: &mut R,
     ) -> Option<Vec<ItemStack>> {
-        self.table_raw(id, false, held, this_entity, random, false)
+        self.table_raw(id, false, held, this_entity, None, random, false)
     }
     /// `LootTable.getRandomItems` of table `id` with no block (split stacks).
     fn table_raw<R: RandomSource>(
@@ -1895,6 +1940,7 @@ impl Items {
         killed_by_player: bool,
         held: Option<&ItemStack>,
         this_entity: bool,
+        target: Option<EntityTarget<'_>>,
         random: &mut R,
         keep_empty: bool,
     ) -> Option<Vec<ItemStack>> {
@@ -1911,7 +1957,7 @@ impl Items {
             this_entity,
             entity_levels: None,
             block_levels: None,
-            target: None,
+            target,
             location: None,
             keep_empty,
         };
@@ -4450,6 +4496,177 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An advancement reward's roll (`AdvancementRewards.grant`):
+    /// THIS_ENTITY is the player and ORIGIN their position, so an
+    /// `entity_properties` distance gate on `this` and a `location_check`
+    /// dimension gate both read the captured place. Without a place the
+    /// entity gate fails closed (vanilla has no entity to test) while the
+    /// location gate keeps this engine's no-place answer.
+    #[test]
+    fn advancement_target_and_place_gate_entity_and_location_conditions() {
+        use horizon_world::loot::{LootData, LootLevel, LootPlace, with_native_loot_place};
+        let root =
+            std::env::temp_dir().join(format!("items-advancement-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
+        std::fs::write(root.join("items.json"), "{}").unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let data = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let matcher =
+            |p: &Value, e: &horizon_world::loot::LootEntity| data.entity_matches(p, Some(e));
+        let mut items = Items::for_tests(HashMap::new());
+        items.loot = Arc::new(
+            [(
+                "minecraft:test/advancement".into(),
+                json!({"pools":[
+                    {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond",
+                        "condition":{"type":"minecraft:entity_properties","entity":"this","predicate":{
+                            "minecraft:distance":{"absolute":{"max":1.0}}}}}]},
+                    {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_ingot",
+                        "condition":{"type":"minecraft:location_check","predicate":{
+                            "dimension":"minecraft:overworld"}}}]}
+                ]}),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let mut player = horizon_world::loot::LootEntity::new("minecraft:player");
+        player.position = Some([0.5, 64.0, 0.5]);
+        let place = |origin: [f64; 3]| LootPlace {
+            origin: Some(origin),
+            level: Some(LootLevel {
+                dimension: "minecraft:overworld".to_owned(),
+                ..LootLevel::default()
+            }),
+            ..LootPlace::default()
+        };
+        let roll = |place: Option<LootPlace>| {
+            let mut random = LegacyRandom::new(35);
+            match place {
+                Some(place) => with_native_loot_place(place, || {
+                    items.loot_table_with_target(
+                        "minecraft:test/advancement",
+                        false,
+                        None,
+                        &player,
+                        &matcher,
+                        &mut random,
+                    )
+                }),
+                None => items.loot_table_with_target(
+                    "minecraft:test/advancement",
+                    false,
+                    None,
+                    &player,
+                    &matcher,
+                    &mut random,
+                ),
+            }
+            .iter()
+            .map(|s| s.item.to_string())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            roll(Some(place([0.5, 64.0, 0.5]))),
+            ["minecraft:diamond", "minecraft:iron_ingot"]
+        );
+        assert_eq!(
+            roll(Some(place([10.5, 64.0, 0.5]))),
+            ["minecraft:iron_ingot"]
+        );
+        assert_eq!(roll(None), ["minecraft:iron_ingot"]);
+    }
+
+    /// An advancement reward roll now carries the player's place, so its
+    /// `location_check` biomes and structures `#tag`s must resolve against
+    /// that place (`LocationPredicate.biomes` / `.structures`): a tag the
+    /// player is a member of passes, a literal id still passes, and both
+    /// fail outside the tag. Before the place was captured these passed
+    /// vacuously through the no-place answer.
+    #[test]
+    fn advancement_reward_biome_and_structure_tags_match_the_place() {
+        use horizon_world::loot::{LootLevel, LootPlace, LootStructure, with_native_loot_place};
+        let mut items = Items::for_tests(HashMap::new());
+        items.biome_tag_order = [(
+            "minecraft:is_jungle".to_owned(),
+            vec!["minecraft:jungle".to_owned()],
+        )]
+        .into_iter()
+        .collect();
+        items.structure_tag_order = [(
+            "minecraft:villages".to_owned(),
+            vec!["minecraft:village_plains".to_owned()],
+        )]
+        .into_iter()
+        .collect();
+        let entry = |name: &str, predicate: Value| {
+            json!({"type": "minecraft:item", "name": name,
+                "condition": {"type": "minecraft:location_check", "predicate": predicate}})
+        };
+        items.loot = Arc::new(
+            [(
+                "minecraft:test/advancement-biome".into(),
+                json!({"pools":[
+                    {"rolls":1,"entries":[entry("minecraft:diamond",
+                        json!({"biomes": "#minecraft:is_jungle"}))]},
+                    {"rolls":1,"entries":[entry("minecraft:emerald",
+                        json!({"biomes": "minecraft:jungle"}))]},
+                    {"rolls":1,"entries":[entry("minecraft:iron_ingot",
+                        json!({"structures": "#minecraft:villages"}))]}
+                ]}),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let player = horizon_world::loot::LootEntity::new("minecraft:player");
+        let matcher = |_p: &Value, _e: &horizon_world::loot::LootEntity| true;
+        let place = |biome: &str, structures: Vec<LootStructure>| LootPlace {
+            origin: Some([0.5, 64.0, 0.5]),
+            level: Some(LootLevel {
+                dimension: "minecraft:overworld".to_owned(),
+                ..LootLevel::default()
+            }),
+            biome: Some(biome.to_owned()),
+            structures: Some(structures),
+            ..LootPlace::default()
+        };
+        let roll = |place: LootPlace| {
+            let mut random = LegacyRandom::new(35);
+            with_native_loot_place(place, || {
+                items.loot_table_with_target(
+                    "minecraft:test/advancement-biome",
+                    false,
+                    None,
+                    &player,
+                    &matcher,
+                    &mut random,
+                )
+            })
+            .iter()
+            .map(|s| s.item.to_string())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            roll(place(
+                "minecraft:jungle",
+                vec![LootStructure {
+                    name: "minecraft:village_plains".to_owned(),
+                    piece: true,
+                }],
+            )),
+            [
+                "minecraft:diamond",
+                "minecraft:emerald",
+                "minecraft:iron_ingot"
+            ]
+        );
+        assert_eq!(
+            roll(place("minecraft:desert", vec![])),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

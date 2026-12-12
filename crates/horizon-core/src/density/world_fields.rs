@@ -93,6 +93,18 @@ impl ContextBoundSampler {
     }
 }
 impl DensitySampler for ContextBoundSampler {
+    fn cell_range(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        memo: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        context.fields.samplers[self.field as usize]
+            .as_ref()
+            .unwrap_or(&self.fallback)
+            .cell_range_shared(context, cell, memo)
+    }
+
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -115,6 +127,23 @@ pub struct BlendDensitySampler {
     pub input: Arc<dyn DensitySampler>,
 }
 impl DensitySampler for BlendDensitySampler {
+    fn cell_range(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        memo: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        if context
+            .fields
+            .blender
+            .as_ref()
+            .is_some_and(|b| !b.is_empty())
+        {
+            return None;
+        }
+        self.input.cell_range_shared(context, cell, memo)
+    }
+
     fn sample_value(
         &self,
         context: &mut SamplerContext,

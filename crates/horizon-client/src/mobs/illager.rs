@@ -697,6 +697,13 @@ impl Goal for CrossbowAttack {
         }
     }
 }
+/// `CrossbowItem.shootProjectile`'s aim offset: a third of the way up the
+/// target (`Entity.getY(0.3333333333333333)`), lifted by a fifth of the
+/// horizontal distance (`distanceToTarget * 0.2F`).
+fn crossbow_aim_dy(start_y: f64, target_min_y: f64, target_max_y: f64, dist: f64) -> f64 {
+    let third = target_min_y + (target_max_y - target_min_y) * 0.3333333333333333;
+    third - start_y + dist * f64::from(0.2_f32)
+}
 /// `CrossbowAttackMob.performCrossbowAttack` at power 1.6: one arrow aimed a
 /// third of the way up the target, lifted by a fifth of the distance.
 fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
@@ -716,9 +723,12 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
     let dx = t.position.x - m.position.x;
     let dz = t.position.z - m.position.z;
     let dist = (dx * dx + dz * dz).sqrt();
-    let third =
-        t.bounds.min_position().y + (t.bounds.max_position().y - t.bounds.min_position().y) / 3.0;
-    let dy = third - start.y + dist * 0.2;
+    let dy = crossbow_aim_dy(
+        start.y,
+        t.bounds.min_position().y,
+        t.bounds.max_position().y,
+        dist,
+    );
     let mut p = Projectile::new(
         ProjectileKind::Arrow {
             base_damage: 2.0,
@@ -804,11 +814,16 @@ fn arm_pose(m: &Mob) -> ArmPose {
 fn celebrating(m: &Mob) -> bool {
     super::raider::state(m).is_some_and(|s| s.celebrating)
 }
-/// Whether the held item shows (vindicators only draw their axe when angry).
+/// Whether the held item shows: vindicators only draw their axe when angry,
+/// illusioners while casting or aggressive, and evokers only while casting
+/// (`IllagerRenderer`'s variants gate their `ItemInHandLayer` the same way;
+/// for an evoker, on `SpellcasterIllager.isCastingSpell`, the spell data
+/// above 0).
 pub fn shows_item(m: &Mob) -> bool {
     match m.species() {
         Species::Vindicator => m.ai.aggressive,
         Species::Illusioner => m.extra.variant2 != 0 || m.ai.aggressive,
+        Species::Evoker => m.extra.variant2 != 0,
         _ => true,
     }
 }
@@ -1016,6 +1031,29 @@ mod tests {
             let (dx, dz) = (hands[0].0[0] - 10.0, hands[0].0[2] + 5.0);
             assert!((dx.hypot(dz) - 0.6).abs() < 1e-6);
         }
+    }
+
+    /// `EvokerRenderer`'s `ItemInHandLayer` submits the held item only while
+    /// `isCastingSpell` (the casting data above 0): an equipped evoker at
+    /// rest shows empty hands.
+    #[test]
+    fn an_evoker_shows_its_item_only_while_casting() {
+        assert!(!shows_item(&evoker(0)));
+        assert!(shows_item(&evoker(2)));
+    }
+
+    /// `CrossbowItem.shootProjectile`: `distanceToTarget * 0.2F` widens the
+    /// float (at 16 blocks the lift is 3.200000047683716, not 3.2), and the
+    /// aim point is `getY(0.3333333333333333)`, a multiply, not a divide.
+    #[test]
+    fn crossbow_aim_matches_vanilla_widening() {
+        let lift = crossbow_aim_dy(0.0, 0.0, 0.0, 16.0);
+        assert_eq!(lift.to_bits(), 0x4009_9999_a000_0000);
+        assert_eq!(lift, 3.200000047683716);
+        // Height 0.01: vanilla's multiply by 0.3333333333333333 lands one ulp
+        // below the division by 3.
+        let third = crossbow_aim_dy(0.0, 0.0, 0.01, 0.0);
+        assert_eq!(third.to_bits(), 0x3f6b_4e81_b4e8_1b4e);
     }
 
     #[test]

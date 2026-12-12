@@ -1,109 +1,61 @@
-//! Far terrain for a server's Horizon clients (`horizon_client::lod_net`): a
-//! `horizon:lod` request is checked against the player's limits and position,
-//! then sampled from the level the player is in on the far terrain thread.
-//! The replies come back here and leave with the tick's other packets. A
-//! refused request is answered at once, so the client knows to ask again.
+//! Far terrain for a server's Horizon clients (`horizon_client::lod_net`): each
+//! `horizon:lod` request is checked on its connection's network thread, and each
+//! finished tile leaves from the thread that sampled it. All the tick does is
+//! tell each player's seat where the player is: its position, its level and
+//! that level's far terrain, unless the player's view of the terrain is
+//! protected, at the end of every tick. A player about to be told of another
+//! level (`Guest::send` of a `Respawn` or `Login`) is unsettled first, and
+//! settled again here.
 use super::{Dim, Game};
-use horizon_client::{
-    lan::conn::PlayerSender,
-    lod_net::{CHANNEL, Delivery, Job, Verdict, refusal, reply_id},
-};
-use horizon_protocol::{
-    packets::{configuration::CustomPayload, play},
-    text::translatable,
-};
-use std::sync::atomic::Ordering;
 
-/// Bytes a player's connection may have waiting before far terrain holds its
-/// replies back: a client that reads slowly gets the game's packets first.
-const BACKLOG: usize = 1 << 20;
-
-fn send(sender: &PlayerSender, data: Vec<u8>) {
-    let packet = play::Clientbound::CustomPayload(CustomPayload {
-        channel: CHANNEL.into(),
-        data,
-    });
-    match packet.try_encode() {
-        Ok(body) => sender.send(body),
-        Err(error) => eprintln!("[lan] far terrain send refused: {error}"),
+impl Game<'_> {
+    /// Where each Horizon player is, for the requests and tiles of its seat.
+    pub(super) fn settle_far_terrain(&mut self) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        if host.far.is_none() {
+            return;
+        }
+        let hub = &host.hub;
+        let players: Vec<_> = hub
+            .guests
+            .iter()
+            .filter_map(|g| {
+                let seat = g.sender.far_seat()?;
+                let protected = hub.terrain_protected(g.conn, &g.dimension);
+                Some((seat, g.position, Dim::from_name(g.dimension), protected))
+            })
+            .collect();
+        for (seat, position, dim, protected) in players {
+            let source = if protected {
+                None
+            } else {
+                self.lod_source_in(dim)
+            };
+            seat.settle(position, dim.id(), source);
+        }
     }
 }
 
 impl Game<'_> {
-    /// A `horizon:lod` payload from `conn`.
-    pub(super) fn guest_far_terrain(&mut self, conn: u32, data: &[u8]) {
+    /// Once a second, whatever kind of server this is, the average tick (the server's own clock)
+    /// goes to the two things that give way to it: the far ring's reach (dedicated servers) and the
+    /// number of far terrain's sampling threads that may work (`lan::brake`).
+    pub(super) fn brake_far_work(&mut self) {
+        let mspt = self.clock.average_nanos() as f64 / 1e6;
         let Some(host) = self.lan.as_mut() else {
             return;
         };
-        let Some(far) = host.far.as_mut() else {
+        if host.braked.elapsed() < std::time::Duration::from_secs(1) {
             return;
-        };
-        // Only the clients that heard the offer (lan::conn) may ask.
-        let Some(guest) = host.hub.guest(conn).filter(|g| g.brand == "horizon") else {
-            return;
-        };
-        // Players who left are forgotten once they could matter.
-        if far.players() > host.hub.online_count() + 8 {
-            let guests = &host.hub.guests;
-            far.retain(|c| guests.iter().any(|g| g.conn == c));
         }
-        let dim = Dim::from_id(&guest.dimension);
-        let position = guest.position;
-        let protected = host.hub.terrain_protected(conn, &guest.dimension);
-        let source = if protected {
-            None
-        } else {
-            self.lod_source_in(dim)
-        };
-        let Some(host) = self.lan.as_mut() else {
-            return;
-        };
-        let Some(far) = host.far.as_mut() else {
-            return;
-        };
-        let Some(guest) = host.hub.guest(conn) else {
-            return;
-        };
-        let now = std::time::Instant::now();
-        match far.request(conn, data, position, source.is_some(), now) {
-            Verdict::Serve(request) => far.push(Job {
-                conn,
-                level: dim.id().to_owned(),
-                source: source.expect("served when open"),
-                request,
-            }),
-            Verdict::Refuse(reply) => send(&guest.sender, reply),
-            Verdict::Ignore => {}
-            Verdict::Kick => host.hub.kick(
-                conn,
-                translatable("multiplayer.disconnect.invalid_packet", &[]),
-            ),
+        host.braked = std::time::Instant::now();
+        if let Some(ring) = host.hub.far.as_mut() {
+            ring.brake(mspt, host.hub.config.view_distance);
         }
-    }
-
-    /// The tiles the far terrain thread finished go to their players, once
-    /// their connections have room.
-    pub(super) fn flush_far_terrain(&mut self) {
-        let Some(host) = self.lan.as_mut() else {
-            return;
-        };
-        let Some(far) = host.far.as_mut() else {
-            return;
-        };
-        let guests = &host.hub.guests;
-        far.deliver_in_level(|conn, level, data| {
-            let Some(guest) = guests.iter().find(|g| g.conn == conn) else {
-                return Delivery::Gone;
-            };
-            if guest.sender.pending.load(Ordering::Relaxed) > BACKLOG {
-                return Delivery::Busy;
-            }
-            if guest.dimension == level && !host.hub.terrain_protected(conn, level) {
-                send(&guest.sender, std::mem::take(data));
-            } else if let Some(id) = reply_id(data) {
-                send(&guest.sender, refusal(id));
-            }
-            Delivery::Sent
-        });
+        if let Some(service) = host.far.as_mut() {
+            service.brake(mspt);
+        }
     }
 }

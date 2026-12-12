@@ -633,7 +633,7 @@ impl Game<'_> {
             ),
         )?;
         let m = self.mobs.iter_mut().find(|m| m.id == id)?;
-        m.invulnerable = TRAP_INVULNERABLE;
+        m.invulnerable_time = TRAP_INVULNERABLE;
         if m.extra.head_id().is_none() {
             m.extra.set_slot_id(
                 horizon_items::equipment::HEAD,
@@ -641,6 +641,21 @@ impl Game<'_> {
             );
         }
         let special = self.local_difficulty(at).special();
+        // `SkeletonTrapGoal.enchant` first empties both slots' enchantments,
+        // so the provider's picks replace the finalize rolls, not stack on
+        // them.
+        if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+            for slot in [
+                horizon_client::mobs::finalize::MAINHAND,
+                horizon_client::mobs::finalize::HEAD,
+            ] {
+                horizon_client::mobs::gear::set(
+                    m,
+                    horizon_client::mobs::finalize::gear_slot(slot),
+                    Vec::new(),
+                );
+            }
+        }
         // `SkeletonTrapGoal.enchant`: the weapon and the helmet, always.
         for slot in [
             horizon_client::mobs::finalize::MAINHAND,
@@ -2585,6 +2600,55 @@ mod trap_scatter_tests {
         for (h, (dx, dz)) in extra_horses.iter().zip(expected_pushes) {
             assert_eq!((h.velocity.x, h.velocity.z), (dx, dz));
             assert!(h.extra.rider.is_some());
+        }
+    }
+
+    /// `SkeletonTrapGoal.createSkeleton` calls `setInvulnerableTime(60)` on
+    /// each rider skeleton (and on each of the three extra horses): the
+    /// entity-level window `isInvulnerable` reads, not the hurt cooldown
+    /// beside it, which the base tick then counts down
+    /// (`invulnerable_time_tests` covers the countdown and the refusal).
+    #[test]
+    #[ignore = "daily"]
+    fn spring_skeleton_trap_makes_its_skeletons_invulnerable_for_sixty_ticks() {
+        use horizon_client::chunk::Chunk;
+        use std::sync::Arc;
+
+        let mut resources = None;
+        let mut game = super::super::game_tests::tests::server_game(&mut resources);
+        game.native_lifecycle
+            .begin_open(super::super::native_lifecycle::Authority::IntegratedServer);
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        let trap_id = game
+            .spawn_mob_raw("minecraft:skeleton_horse", [8.5, 64.0, 8.5], false)
+            .unwrap();
+        if let Some(horse) = game.mobs.iter_mut().find(|m| m.id == trap_id) {
+            horse.extra.trap = true;
+        }
+        game.spring_skeleton_trap(trap_id);
+
+        let skeletons: Vec<&horizon_client::mobs::Mob> = game
+            .mobs
+            .iter()
+            .filter(|m| m.species() == Species::Skeleton)
+            .collect();
+        assert_eq!(skeletons.len(), 4, "one rider per horse");
+        for s in &skeletons {
+            assert_eq!(s.invulnerable_time, 60, "setInvulnerableTime(60)");
+            assert_eq!(s.invulnerable, 0, "not the hurt cooldown");
+            assert!(s.is_invulnerable());
+        }
+        let extra_horses: Vec<&horizon_client::mobs::Mob> = game
+            .mobs
+            .iter()
+            .filter(|m| m.species() == Species::SkeletonHorse && m.id != trap_id)
+            .collect();
+        assert_eq!(extra_horses.len(), 3);
+        for h in &extra_horses {
+            assert_eq!(h.invulnerable_time, 60);
+            assert!(h.is_invulnerable());
         }
     }
 

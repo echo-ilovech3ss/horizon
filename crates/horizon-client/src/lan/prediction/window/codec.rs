@@ -433,6 +433,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         border,
         collision_exclusions,
         collision_reads: _,
+        inside_quiet: _,
     } = body;
     for v in [
         *swimming,

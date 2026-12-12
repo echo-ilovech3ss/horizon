@@ -29,6 +29,34 @@ impl RangeChoiceSampler {
     }
 }
 impl DensitySampler for RangeChoiceSampler {
+    fn cell_range(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        memo: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        let a = self.input.cell_range_shared(context, cell, memo)?;
+        if context.tiles.is_some() && a.min() >= self.min_inclusive && a.max() < self.max_exclusive
+        {
+            return self.when_in_range.cell_range_shared(context, cell, memo);
+        }
+        if context.tiles.is_some()
+            && (a.max() < self.min_inclusive || a.min() >= self.max_exclusive)
+        {
+            return self
+                .when_out_of_range
+                .cell_range_shared(context, cell, memo);
+        }
+        let inside = self.when_in_range.cell_range_shared(context, cell, memo)?;
+        let outside = self
+            .when_out_of_range
+            .cell_range_shared(context, cell, memo)?;
+        if a.is_nai() || inside.is_nai() || outside.is_nai() {
+            return Some(Interval::NAI);
+        }
+        Some(Interval::encapsulating(&[inside, outside]).ok()?.widened())
+    }
+
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -165,6 +193,25 @@ fn interpolate(alpha: f32, first: f32, second: f32) -> f32 {
     }
 }
 impl DensitySampler for LerpSampler {
+    fn cell_range(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        memo: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        let bound = |v: &DensityValue, memo: &mut CellRangeMemo| match v {
+            DensityValue::Constant(c) => Some(Interval::exact(*c).ok()?.widened()),
+            DensityValue::Sampler(s) => s.cell_range_shared(context, cell, memo),
+        };
+        let alpha = self.alpha.cell_range_shared(context, cell, memo)?;
+        let first = bound(&self.first, memo)?;
+        let second = bound(&self.second, memo)?;
+        // Follow the bulk expression, including its intermediate rounding.
+        let delta = second.subtract_range(first).widened();
+        let product = alpha.multiply_range(delta).widened();
+        Some(first.add_range(product).widened())
+    }
+
     fn sample_value(
         &self,
         context: &mut SamplerContext,

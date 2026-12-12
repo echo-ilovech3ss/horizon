@@ -542,6 +542,10 @@ impl Game<'_> {
             self.remote_close_container();
         }
         self.book = None;
+        if self.screen == super::Screen::Playing && !self.screen_over_playing() {
+            // Back to no screen (`Gui.setScreen(null)`): resume with the grab.
+            self.audio.resume();
+        }
         self.capture(self.screen == super::Screen::Playing && !self.screen_over_playing());
     }
     /// `BookEditScreen.saveChanges` (Done) and `BookSignScreen.saveChanges`
@@ -570,6 +574,7 @@ impl Game<'_> {
             }));
         }
         self.write_book(slot, pages, title);
+        self.audio.resume();
         self.capture(true);
     }
     /// The book and quill at `slot` takes the pages, or with a title becomes

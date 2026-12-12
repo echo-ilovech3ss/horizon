@@ -52,23 +52,10 @@ impl Game<'_> {
         // point's level: the Overworld, where the world spawn and beds are,
         // or another one's anchor or forced point, which its block resolves
         // once the level has loaded around it.
-        let server = self.options.dedicated.is_some();
-        let own = host.hub.guests[i]
+        let elsewhere = host.hub.guests[i]
             .respawn_elsewhere
             .as_ref()
             .map(RespawnConfig::from_saved);
-        let elsewhere = own.filter(|_| server);
-        // In the window's world a guest has no level of its own to wait in:
-        // its bed is resolved at once when its chunk is there, else it
-        // comes back on the bed.
-        let in_frame_bed = own.filter(|c| !server && c.dim == crate::game::Dim::Overworld);
-        let spawn = in_frame_bed.map_or(spawn, |c| {
-            [
-                f64::from(c.pos[0]) + 0.5,
-                f64::from(c.pos[1]) + 0.6,
-                f64::from(c.pos[2]) + 0.5,
-            ]
-        });
         let level = elsewhere.map_or(crate::game::Dim::Overworld, |c| c.dim);
         let spawn = elsewhere.map_or(spawn, |c| {
             [
@@ -92,7 +79,7 @@ impl Game<'_> {
             yaw: 0.0,
             pitch: 0.0,
         };
-        let decision = (server && elsewhere.is_none() && forced_spawn.is_some())
+        let decision = (elsewhere.is_none() && forced_spawn.is_some())
             .then(|| self.respawn_position(conn, found, None))
             .flatten();
         let keep_point = decision.is_none_or(|d| d.copy);
@@ -100,16 +87,24 @@ impl Game<'_> {
             Some(d) => (d.to.dim, [d.to.at.x, d.to.at.y, d.to.at.z]),
             None => (level, spawn),
         };
+        // A `PlayerRespawnPosition` listener may have removed a fake guest
+        // ahead of this one, shifting its row: find it again by connection
+        // before indexing the guest list with the stale row.
+        let Some(i) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+        else {
+            return;
+        };
         let Some(host) = self.lan.as_mut() else {
             return;
         };
         let rotation = decision.map(|d| [d.to.yaw, d.to.pitch]);
         let back = self.dim;
-        let left = crate::game::Dim::from_id(&host.hub.guests[i].dimension);
-        let away = server && host.hub.guests[i].dimension != level.id();
-        if server {
-            self.server_trips.retain(|t| !t.is(conn));
-        }
+        let left = crate::game::Dim::from_name(host.hub.guests[i].dimension);
+        let away = host.hub.guests[i].dimension != level.id();
+        self.server_trips.retain(|t| !t.is(conn));
         if away && let Err(e) = self.enter_level(level) {
             log::error!("could not open {}: {e}", level.id());
             return;
@@ -255,7 +250,7 @@ impl Game<'_> {
                 let value = None;
                 host.hub.guests.update(i, |guest| guest.spawn = value);
             }
-        } else if let Some(point) = copied_respawn_point(own.is_some(), forced_spawn) {
+        } else if let Some(point) = copied_respawn_point(elsewhere.is_some(), forced_spawn) {
             let g = &host.hub.guests[i];
             let (uuid, id, name) = (g.uuid, g.entity_id, g.name.clone());
             let mut cancel = false;
@@ -277,45 +272,10 @@ impl Game<'_> {
         }
         if let Some(config) = elsewhere {
             self.respawn_trip(conn, config);
-        } else if in_frame_bed.is_none() && forced_spawn.is_none() {
+        } else if forced_spawn.is_none() {
             // TeleportTransition.createDefault: no point of its own, so the
             // world spawn's free column once its chunks have loaded.
             self.world_spawn_trip(conn, None);
-        }
-        if let Some(c) = in_frame_bed
-            && self.dim == crate::game::Dim::Overworld
-            && self.world.loaded(c.pos[0], c.pos[2])
-        {
-            let found = self
-                .as_guest(conn, |g| g.resolve_server_respawn(c, true))
-                .flatten();
-            let world = self
-                .level
-                .world_spawn
-                .map_or([0.5, 80.0, 0.5], |[x, y, z]| {
-                    [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5]
-                });
-            let Some(host) = self.lan.as_mut() else {
-                return;
-            };
-            let at = found.map_or(world, |(at, yaw, pitch)| {
-                {
-                    let value = yaw;
-                    host.hub.guests.update(i, |guest| {
-                        guest.yaw = value;
-                        guest.pitch = pitch;
-                    });
-                }
-                [at.x, at.y, at.z]
-            });
-            if found.is_none() {
-                // TeleportTransition.missingRespawnBlock.
-                host.hub.missing_respawn_block(conn);
-                self.world_spawn_trip(conn, None);
-            }
-            if let Some(host) = self.lan.as_mut() {
-                host.hub.teleport(i, Some(at));
-            }
         }
         // PlayerRespawnEvent, at the end of PlayerList.respawn: the player is
         // placed, in their respawn level, with their state swapped in so the
@@ -380,7 +340,10 @@ impl Game<'_> {
         if g.health <= 0.0 && !g.dead {
             host.hub.guests.update(gi, |g| {
                 g.dead = true;
-                g.last_death = Some((g.dimension.clone(), g.position.map(|v| v.floor() as i32)));
+                g.last_death = Some((
+                    g.dimension.to_string(),
+                    g.position.map(|v| v.floor() as i32),
+                ));
             });
             let g = &host.hub.guests[gi];
             let (id, at) = (g.entity_id, g.position);

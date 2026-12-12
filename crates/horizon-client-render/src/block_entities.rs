@@ -120,6 +120,11 @@ pub struct BlockEntities {
     retiring: Option<Vec<(Pos, u64, Attachments)>>,
     /// `Level.blockEntityTickers`: positions and the slot each was given.
     tickers: Arc<Vec<(Pos, u32)>>,
+    /// The live tickers that already warned their block entity's type is
+    /// invalid for the block state at their position
+    /// (`BoundTickingBlockEntity.loggedInvalidBlockState`, once per ticker
+    /// until a valid tick resets it).
+    invalid_warned: FxHashSet<(Pos, u32)>,
     /// Monotonic insertion order aligned 1:1 with `tickers` so mid-pass wakes resume by
     /// list order even when `u32` slot IDs wrap.
     ticker_orders: Vec<u64>,
@@ -574,6 +579,7 @@ impl BlockEntities {
         if let Some(slot) = self.live.remove(pos) {
             self.freed = true;
             self.released.insert(*pos, slot);
+            self.invalid_warned.remove(&(*pos, slot));
         }
         if let Some(token) = self.pending.remove(pos) {
             self.withdrawn.insert(*pos, token);
@@ -884,15 +890,20 @@ impl BlockEntities {
         }
     }
     /// `LevelChunk.setBlockEntity` (+ `addAndRegisterBlockEntity`): a new
-    /// block entity may get a slot; one replacing another keeps its slot.
-    /// One of the same type rewrites it in place (a jukebox taking a disc,
-    /// `/data merge block`), where vanilla keeps the object, so its
-    /// attachments stay; any other replacement starts them over.
+    /// block entity may get a slot. One of the same type rewrites it in
+    /// place (a jukebox taking a disc, `/data merge block`), where vanilla
+    /// loads into the existing object (`loadWithComponents`), so its slot,
+    /// generation and attachments stay. A replacement of another type is a
+    /// new instance: the old one is removed (generation and attachments
+    /// retired), and its slot stays only while the block state at `pos`
+    /// ticks, decided at the next promotion as `updateBlockEntityTicker`
+    /// rebinds or drops the ticker.
     pub fn insert(&mut self, pos: Pos, entity: BlockEntity) -> Option<BlockEntity> {
         self.insert_impl(pos, entity, false)
     }
-    /// Attach a different instance, even when its type matches the old instance.
-    /// Payload-only writes use `insert` and retain their identity instead.
+    /// Attach a different instance, even when its type matches the old
+    /// instance: the old one is removed as above. Payload-only writes use
+    /// `insert` and retain their identity instead.
     pub fn replace(&mut self, pos: Pos, entity: BlockEntity) -> Option<BlockEntity> {
         self.insert_impl(pos, entity, true)
     }
@@ -920,6 +931,12 @@ impl BlockEntities {
         self.wake(&pos);
         index_chunk(&mut self.by_chunk, pos);
         let old = self.map.insert(pos, entity);
+        if new_identity && old.is_some() {
+            // `setBlockEntity` removed the old instance: its ticker slot is
+            // decided by the block state at the next promotion, as a loaded
+            // chunk's replacement is (`replaced`).
+            self.replaced.insert(pos);
+        }
         if new_is_sign || matches!(old, Some(BlockEntity::Sign(_))) {
             self.bump_sign_revision();
         }
@@ -1436,6 +1453,11 @@ impl BlockEntities {
         self.awake_tickers = None;
         // The freed slots left the list with the sweep.
         self.released.clear();
+        if !self.invalid_warned.is_empty() {
+            let live = &self.live;
+            self.invalid_warned
+                .retain(|(pos, slot)| live.get(pos) == Some(slot));
+        }
         Arc::clone(&self.tickers)
     }
     /// Monotonic counter bumped whenever any sleeping entity wakes (`wake` / `wake_all`).
@@ -1482,6 +1504,17 @@ impl BlockEntities {
     pub fn forget(&mut self, pos: &Pos) {
         self.cancel(pos);
     }
+    /// `BoundTickingBlockEntity.tick`'s once-only invalid-state warning:
+    /// true only the first time this live ticker is reported invalid (a
+    /// removed or replaced ticker warns afresh under its own slot).
+    pub fn warn_invalid_once(&mut self, ticker: (Pos, u32)) -> bool {
+        self.invalid_warned.insert(ticker)
+    }
+    /// A valid tick resets the warning (`loggedInvalidBlockState = false`),
+    /// so the next invalid state warns again.
+    pub fn clear_invalid_warned(&mut self, ticker: (Pos, u32)) {
+        self.invalid_warned.remove(&ticker);
+    }
 }
 
 #[cfg(test)]
@@ -1511,6 +1544,22 @@ mod tests {
             .iter()
             .map(|(p, _)| *p)
             .collect()
+    }
+
+    /// `BoundTickingBlockEntity.loggedInvalidBlockState`: one warning per
+    /// live ticker, reset by a valid tick, fresh again for a new slot.
+    #[test]
+    fn an_invalid_state_warns_once_per_ticker() {
+        let mut b = level();
+        let states: HashMap<Pos, u32> = [((1, 64, 1), 1)].into();
+        b.insert((1, 64, 1), hopper());
+        let ticker = b.tickers(|p| states.get(&p).copied().unwrap_or(0))[0];
+        assert!(b.warn_invalid_once(ticker));
+        assert!(!b.warn_invalid_once(ticker));
+        b.clear_invalid_warned(ticker);
+        assert!(b.warn_invalid_once(ticker));
+        b.forget(&(1, 64, 1));
+        assert!(b.warn_invalid_once(ticker), "a freed slot warns afresh");
     }
 
     #[test]
@@ -1998,6 +2047,51 @@ mod tests {
         s.insert(p, 1);
         b.state_changed(p, 2, 1);
         assert_eq!(order(&mut b, &s), [q, p]);
+    }
+
+    /// A new instance (`replace`, or another type by `insert`) removes the old
+    /// one: the slot stays only while the block state ticks, as
+    /// `updateBlockEntityTicker` rebinds or drops the ticker. A same-type
+    /// `insert` loads in place: slot and generation stay.
+    #[test]
+    fn replacement_keeps_its_slot_only_while_the_state_ticks() {
+        let mut b = level();
+        let (p, q, r, w) = ((0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0));
+        let mut s: HashMap<Pos, u32> = [(p, 1), (q, 1), (r, 1), (w, 1)].into();
+        for pos in [p, q, r, w] {
+            b.insert(pos, hopper());
+        }
+        assert_eq!(order(&mut b, &s), [p, q, r, w]);
+        let slots = |b: &BlockEntities, pos: Pos| {
+            b.ticker_slots()
+                .iter()
+                .find(|(p2, _)| *p2 == pos)
+                .map(|&(_, slot)| slot)
+        };
+        // Replaced by a new instance where the state still ticks: the slot
+        // stays in its place, under a new generation.
+        let (slot_p, generation_p) = (slots(&b, p), b.generation(&p));
+        b.replace(p, hopper());
+        assert_ne!(b.generation(&p), generation_p);
+        assert_eq!(order(&mut b, &s), [p, q, r, w]);
+        assert_eq!(slots(&b, p), slot_p);
+        // A same-type insert rewrites in place: generation and slot stay.
+        let generation_q = b.generation(&q);
+        b.insert(q, hopper());
+        assert_eq!(b.generation(&q), generation_q);
+        assert_eq!(order(&mut b, &s), [p, q, r, w]);
+        // Replaced where the state has no ticker: the slot is freed.
+        s.insert(r, 0);
+        let generation_r = b.generation(&r);
+        b.replace(r, BlockEntity::Chest(vec![None; 27]));
+        assert_ne!(b.generation(&r), generation_r);
+        assert_eq!(order(&mut b, &s), [p, q, w]);
+        assert_eq!(slots(&b, r), None);
+        // Another type by insert is a replacement too.
+        s.insert(w, 0);
+        b.insert(w, BlockEntity::Jukebox(Default::default()));
+        assert_eq!(order(&mut b, &s), [p, q]);
+        assert_eq!(slots(&b, w), None);
     }
 
     #[test]

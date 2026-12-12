@@ -630,6 +630,9 @@ pub struct PlayerMotion {
     /// recorder, whose window has the blocks a replay read): a move's swept box, and an edge
     /// back-off's probes as one box.
     pub collision_reads: Option<Vec<Aabb>>,
+    /// The box this body stood in when its block sweep found nothing but air around it, with what that was
+    /// worked out from (`block_contact::QuietBox`).
+    pub inside_quiet: Option<Box<crate::block_contact::QuietBox>>,
 }
 impl PlayerMotion {
     /// `ServerGamePacketListenerImpl.handleMovePlayer`: the movement the client
@@ -1033,6 +1036,14 @@ impl PlayerMotion {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The block sweeps of this thread left out for a body that stood still in air.
+    pub(crate) static QUIET_SKIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test sets this to sweep a standstill every tick, the reference the quiet box is compared with.
+    pub(crate) static QUIET_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Which `Entity.applyEffectsFromBlocks` a sweep of the moves stands for.
@@ -2022,6 +2033,30 @@ impl MotionWorld<'_, '_, '_> {
         }
         Ok(())
     }
+    /// The parts of a standstill's quiet box that do not move with the body: the block
+    /// table's identity (the registry is leaked once per process, so its address names it) and the position's bits.
+    fn inside_quiet_key(&self, at: Vec3) -> ([u64; 3], (usize, usize)) {
+        (
+            [at.x, at.y, at.z].map(f64::to_bits),
+            (std::ptr::from_ref(self.assets.registry) as usize, 0),
+        )
+    }
+    /// Whether the quiet box kept for this body holds for a standstill at `at`.
+    fn inside_quiet_holds(&mut self, at: Vec3) -> bool {
+        let (key, facts) = self.inside_quiet_key(at);
+        let bounds = self.player.dimensions.bounds(at);
+        match self.player.inside_quiet.as_mut() {
+            Some(quiet) => quiet.holds(&*self.scene, bounds, key, facts),
+            None => false,
+        }
+    }
+    /// Keeps that the cells around this body's box at `at` hold only air.
+    fn keep_inside_quiet(&mut self, at: Vec3) {
+        let (key, facts) = self.inside_quiet_key(at);
+        let bounds = self.player.dimensions.bounds(at);
+        self.player.inside_quiet =
+            crate::block_contact::QuietBox::learn(&*self.scene, bounds, key, facts).map(Box::new);
+    }
     fn effects_from_blocks(&mut self, pass: BlockPass) -> Result<()> {
         use horizon_world::entity_move::MovementRecord;
         thread_local! {
@@ -2150,6 +2185,17 @@ impl MotionWorld<'_, '_, '_> {
         #[cfg(not(test))]
         let shared = true;
         let share_on = pass != BlockPass::Client && shared;
+        // A body whose one move is a standstill, in a box that was found to be air all around and whose cells were
+        // not written since, finds no block to be inside of: the sweep is left out.
+        #[cfg(test)]
+        let quiet_allowed = !QUIET_OFF.get();
+        #[cfg(not(test))]
+        let quiet_allowed = true;
+        let still_at = match movements.as_slice() {
+            [m] if pass != BlockPass::Client && quiet_allowed && m.from == m.to => Some(m.to),
+            _ => None,
+        };
+        let quiet = still_at.is_some_and(|at| self.inside_quiet_holds(at));
         let mut kept = if share_on && pass == BlockPass::ServerDamage {
             KEPT_WALKS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
         } else {
@@ -2166,7 +2212,24 @@ impl MotionWorld<'_, '_, '_> {
         } else {
             Vec::new()
         };
-        let sweep_result = {
+        let sweep_result = if quiet {
+            // The old way sweeps the same cells and visits none: a debug build checks it.
+            #[cfg(debug_assertions)]
+            {
+                let inside = PlayerInside {
+                    m: &mut *self,
+                    pass,
+                    melt_step: None,
+                };
+                debug_assert!(
+                    crate::block_contact::finds_nothing(&inside, &movements),
+                    "a body swept as quiet has a block to be inside of"
+                );
+            }
+            #[cfg(test)]
+            QUIET_SKIPPED.set(QUIET_SKIPPED.get() + 1);
+            Ok(())
+        } else {
             let mut inside = PlayerInside {
                 m: self,
                 pass,
@@ -2190,6 +2253,19 @@ impl MotionWorld<'_, '_, '_> {
                 &mut share,
             )
         };
+        // The early pass's sweep of a standstill found no block at all: kept.
+        if let Some(at) = still_at
+            && !quiet
+            && pass == BlockPass::ServerStuck
+            && share_on
+            && sweep_result.is_ok()
+            && !recorded.is_empty()
+            && recorded
+                .iter()
+                .all(crate::block_contact::KeptWalk::found_nothing)
+        {
+            self.keep_inside_quiet(at);
+        }
         if share_on && pass == BlockPass::ServerStuck {
             KEPT_WALKS.with(|cell| *cell.borrow_mut() = recorded);
         } else if share_on && pass == BlockPass::ServerDamage {
@@ -2263,13 +2339,13 @@ impl MotionWorld<'_, '_, '_> {
         precise: bool,
         effects: &mut mod_api::InsideEffects,
     ) {
-        let Some(dimension) = crate::block_contact::current_level() else {
+        let (Some((dimension, client_side)), Some(hooks)) = (
+            crate::block_contact::inside_level(),
+            crate::block_contact::HOOKS.get(),
+        ) else {
             return;
         };
-        if !crate::block_contact::HOOKS
-            .get()
-            .is_some_and(|hooks| (hooks.inside_listens)(state))
-        {
+        if !(hooks.inside_listens)(state) {
             return;
         }
         // The part is told mid-walk, on the level random host, its whole callback
@@ -2284,33 +2360,37 @@ impl MotionWorld<'_, '_, '_> {
             self.tag_items,
             self.block_registries,
             self.damage_hooks,
+        )
+        .on_client(client_side);
+        debug_assert_eq!(level.client_side(), client_side);
+        (hooks.inside_fire)(
+            &mut level,
+            dimension,
+            crate::block_contact::Contact {
+                entity: self.player.entity_id,
+                kind: "minecraft:player",
+                state,
+                position: p,
+            },
+            precise,
+            &mod_api::SweptEntity::new(
+                self.player.position,
+                self.player.old_position,
+                self.player.velocity,
+                self.player.pose == crate::pose::Pose::Crouching,
+                self.player.shift_key_down,
+                self.player.fall_distance,
+                true,
+            ),
+            &mut staged,
+            &mut writes,
         );
-        if let Some(hooks) = crate::block_contact::HOOKS.get() {
-            (hooks.inside_fire)(
-                &mut level,
-                dimension,
-                crate::block_contact::Contact {
-                    entity: self.player.entity_id,
-                    kind: "minecraft:player",
-                    state,
-                    position: p,
-                },
-                precise,
-                &mod_api::SweptEntity::new(
-                    self.player.position,
-                    self.player.old_position,
-                    self.player.velocity,
-                    self.player.pose == crate::pose::Pose::Crouching,
-                    self.player.shift_key_down,
-                    self.player.fall_distance,
-                    true,
-                ),
-                &mut staged,
-                &mut writes,
-            );
-            effects.absorb_step(staged);
+        if client_side {
+            staged.retain_player_movement();
+        } else {
             crate::block_contact::inside_written(state, p, writes);
         }
+        effects.absorb_step(staged);
     }
 
     /// A typed entity write an `entity_inside` part queued, applied to this

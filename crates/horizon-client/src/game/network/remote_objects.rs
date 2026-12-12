@@ -399,6 +399,14 @@ impl Game<'_> {
                     c.position = step(c.id, c.position);
                 }
                 c.accumulate_rotation();
+                // `AbstractMinecart.tick` on the client: the hurt counters
+                // count down while positive.
+                if c.hurt_time > 0 {
+                    c.hurt_time -= 1;
+                }
+                if c.damage > 0.0 {
+                    c.damage -= 1.0;
+                }
                 // MinecartTNT.tick on the client: the fuse counts down in smoke.
                 let fuse = c.kind == super::minecarts::CartKind::Tnt && c.fuse > 0;
                 if fuse {
@@ -443,6 +451,14 @@ impl Game<'_> {
                 // step toward the server's with the position.
                 b.yaw = turn(b.id, b.yaw);
                 b.position = step(b.id, b.position);
+                // `AbstractBoat.tick` on the client: the hurt counters
+                // count down while positive.
+                if b.hurt_time > 0 {
+                    b.hurt_time -= 1;
+                }
+                if b.damage > 0.0 {
+                    b.damage -= 1.0;
+                }
                 (b.id, from, b.position)
             });
             if from != to {

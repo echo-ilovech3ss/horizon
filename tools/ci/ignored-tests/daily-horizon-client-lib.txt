@@ -429,6 +429,7 @@ horizon-client-lib motion::tests::a_server_player_sinking_in_powder_snow_takes_n
 horizon-client-lib motion::tests::a_spectator_entering_water_makes_no_splash lib daily resources
 horizon-client-lib motion::tests::a_sprint_jump_keeps_its_impulse_when_the_sprint_key_comes_up lib daily resources
 horizon-client-lib motion::tests::a_sprint_survives_the_sprint_key_coming_up_while_swimming lib daily resources
+horizon-client-lib motion::tests::a_standing_players_block_sweeps_left_out_end_as_the_swept_ones_do lib daily resources
 horizon-client-lib motion::tests::a_swimming_passenger_sits_up_even_when_standing_does_not_fit lib daily resources
 horizon-client-lib motion::tests::a_water_cauldron_puts_out_a_burning_player lib daily resources
 horizon-client-lib motion::tests::an_item_in_use_stops_a_sprint_from_starting_unless_it_allows_sprinting lib daily resources

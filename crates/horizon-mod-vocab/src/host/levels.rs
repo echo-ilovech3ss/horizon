@@ -366,6 +366,15 @@ pub trait LevelsBackend {
     /// O(n log n), followed by one authoritative handle lookup per candidate.
     #[access(WorldOnly)]
     fn level_all_entities(&self, level: LevelRef) -> Option<Vec<EntityRef>>;
+    /// Side: server.
+    /// Every dropped item entity of the level with its complete stack, in the order
+    /// `level_all_entities` walks (`Level.getEntitiesOfClass(ItemEntity.class, ...)` over
+    /// the whole level, without a box). An item held out while it ticks is left out, and a
+    /// stack's `ItemEntity` handle is not needed: the entity ID names the item. None for a
+    /// stale handle, a level not in place and a client. A mod that needs the items near a
+    /// point should use `level_entities_in` and `item_entity`, which return less.
+    #[access(WorldOnly)]
+    fn level_item_entities(&self, level: LevelRef) -> Option<Vec<(EntityRef, ItemStack)>>;
     /// Side: both.
     /// Entities whose bounding boxes intersect this box (`Level.getEntities`).
     /// Face-only contact does not intersect; spectator players are excluded.
@@ -961,6 +970,43 @@ pub trait LevelsBackendMut {
         reason: SpawnReason,
     ) -> Option<EntityRef>;
     /// Side: server.
+    /// Spawns an entity of `kind` at `pos` in the level as `spawn` describes
+    /// ([`EntitySpawn`]); its [`SpawnBody`] names the family, and a kind of
+    /// another family answers None.
+    /// - `General`: a general entity type a mod declared (`mymod:hull`, from
+    ///   `declare_general_entity`), made as a mod's `new Entity(type, level)`,
+    ///   `setPos` and `Level.addFreshEntity` make one: a new random UUID, the
+    ///   spawn's velocity and rotation (yaw and pitch 0 for `None`), no payload
+    ///   bytes at the type's declared payload version. The type creates it
+    ///   (`entity_constructing`), it joins the level (`entity_join_level`, not
+    ///   loaded from disk) and ticks through its `general_entity_tick` from the
+    ///   level's next entity pass; a `Save` type is saved with its chunk. Its
+    ///   own state goes into attachments on the returned handle, in the same
+    ///   call or transaction. Any mod may spawn any declared type.
+    /// - `Living`: a mob, as [`level_spawn_mob`](Self::level_spawn_mob) makes it
+    ///   with the body's reason; a velocity or rotation is then set on it, as a
+    ///   mod's own `setDeltaMovement` and `setYRot` after the spawn would.
+    /// - `Thrown`: not backed by Horizon yet; always None with nothing spawned.
+    ///
+    /// The new entity as a handle. None, with nothing spawned, for a kind not
+    /// of the body's family (a vanilla kind or a mob for `General`), an owner
+    /// (no family spawned here keeps one yet), a velocity or rotation that
+    /// isn't finite, a position that isn't finite or is outside the spawnable
+    /// bounds (`Level.isInSpawnableBounds`), an unloaded chunk, a stale handle,
+    /// a level not in place, a client, the entity ids exhausted, a
+    /// `finalize_spawn` that cancelled a mob, or an entity a mod kept out.
+    /// Inside a transaction (an `EntityPart` tick's included) its join waits for the root commit,
+    /// so a mod keeping it out is not known at the call: the handle is returned and reads stale
+    /// from the commit on.
+    #[access(WorldOnly)]
+    fn level_spawn_entity(
+        &mut self,
+        level: LevelRef,
+        kind: &str,
+        pos: [f64; 3],
+        spawn: &EntitySpawn,
+    ) -> Option<EntityRef>;
+    /// Side: server.
     /// Sets the level's natural spawning limits ([`SpawnLimits`]), from the next
     /// spawn pass on. They hold until the world closes, while the level is
     /// parked and across its closing and opening again, and are not saved: the
@@ -1541,6 +1587,22 @@ pub trait LevelsBackendMut {
     /// True means queued, not drawn.
     #[access(WorldOnly)]
     fn level_send_particles(
+        &mut self,
+        level: LevelRef,
+        options: &ParticleOptions,
+        state: Option<BlockState>,
+        at: [f64; 3],
+        spread: [f64; 3],
+        speed: f64,
+        count: i32,
+    ) -> bool;
+    /// Side: server.
+    /// `level_send_particles` with `ServerLevel.sendParticles`' `force` set: the same
+    /// particle, validation and answer, sent to the players within 512 blocks instead of 32
+    /// and drawn whatever their particle setting (vanilla's `overrideLimiter`). True means
+    /// queued, not drawn.
+    #[access(WorldOnly)]
+    fn level_send_particles_forced(
         &mut self,
         level: LevelRef,
         options: &ParticleOptions,

@@ -762,3 +762,32 @@ fn dragon_part_constructor_first_read_indexes_payload_and_same_id_replacement_re
         });
     });
 }
+
+/// A constructing listener that panics unwinds out of `initialize_entity`, and the holder it was
+/// told about is no longer the active one afterwards: a later attachment access is not taken as
+/// part of a construction that ended.
+#[test]
+#[ignore = "daily"]
+fn a_panicking_constructor_leaves_no_holder_active() {
+    struct Boom;
+    #[mod_api::__subscriptions]
+    impl Hooks for Boom {
+        fn entity_constructing(&self, _: HostSide<'_>, _: &mut EntityConstructingEvent) {
+            panic!("constructor boom");
+        }
+    }
+    mod_platform::testing::with_mods(
+        vec![mod_api::ModEntry::new("boom", Box::new(Boom))].into(),
+        || {
+            with_game(|game| {
+                game.options.dedicated = Some(Vec::new());
+                game.native_level_opened(Dim::Overworld);
+                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    game.initialize_entity(Holder::Entity(4242), "minecraft:marker");
+                }));
+                assert!(unwound.is_err(), "the listener's panic reaches the caller");
+                assert_eq!(game.entity_initialization.active, None);
+            });
+        },
+    );
+}

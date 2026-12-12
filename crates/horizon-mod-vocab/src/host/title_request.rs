@@ -24,4 +24,12 @@ pub trait TitleRequestClientHost {
     /// title frame, or a world entry is already waiting for its resources).
     #[access(ClientSetup)]
     fn request_title(&mut self, request: TitleRequest) -> NativeTitleResult;
+
+    /// Side: client.
+    /// Queues a built-in Options page from the title's main page for the next title frame.
+    /// Use a page name from `options_page()`, such as `"main"`, `"controls"` or `"key_binds"`.
+    /// An unknown page returns `InvalidRequest`. Another queued title request or a pending world
+    /// entry returns `Busy`. Outside the title's main page this returns `NotTitle`.
+    #[access(ClientSetup)]
+    fn request_title_options_page(&mut self, page: String) -> NativeTitleResult;
 }

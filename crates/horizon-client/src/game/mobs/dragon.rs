@@ -5340,6 +5340,10 @@ mod tests;
 #[cfg(test)]
 #[path = "dragon/egg_tests.rs"]
 mod egg_tests;
+
+#[cfg(test)]
+#[path = "dragon/gateway_tests.rs"]
+mod gateway_tests;
 #[cfg(test)]
 #[path = "dragon/residency_tests.rs"]
 mod residency_tests;

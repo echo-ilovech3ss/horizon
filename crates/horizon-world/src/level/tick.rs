@@ -885,6 +885,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 self.remove_block(pos, false);
                 burned = true;
             }
+            // The block is already replaced, whatever `TntBlock.prime` answers.
             if burned && b.instance_of(old, Class::Tnt) {
                 self.prime_tnt(pos);
             }

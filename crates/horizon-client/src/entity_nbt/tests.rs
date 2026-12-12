@@ -895,6 +895,36 @@ fn a_compound_mob_name_flattens_and_a_bucket_keeps_its_style() {
     assert_eq!(saved, Some(name_text(&styled)));
 }
 
+/// `WanderingTrader.readAdditionalSaveData` ends with
+/// `setAge(Math.max(0, getAge()))`: a trader saved as a baby loads as an
+/// adult, unlike a villager's negative age.
+#[test]
+fn a_wandering_trader_loads_as_an_adult() {
+    // `Math.max(0, getAge())`: a negative age clamps to an adult, zero
+    // and positive ages load unchanged.
+    for (age, adult) in [(-100, 0), (0, 0), (250, 250)] {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let def = Arc::make_mut(&mut kind);
+        def.id = "minecraft:wandering_trader".into();
+        def.species = crate::mobs::Species::WanderingTrader;
+        let types = [("minecraft:wandering_trader".into(), kind)].into();
+        let tag = Tag::compound([
+            ("id", string("minecraft:wandering_trader")),
+            (
+                "Pos",
+                Tag::List(
+                    [4.5_f64, 220.0, 6.5]
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .to_vec(),
+                ),
+            ),
+            ("Age", Tag::Int(age)),
+        ]);
+        let mob = mob_from_nbt(&tag, &types, 7, None).unwrap();
+        assert_eq!(mob.extra.age, adult, "saved Age {age}");
+    }
+}
+
 #[test]
 fn other_mob_command_names_keep_their_type_and_custom_name() {
     use crate::mobs::Species;

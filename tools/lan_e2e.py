@@ -1835,19 +1835,9 @@ def check_deaths(host, guest, out):
             f'a raw template in the {case} chat: {lines}'
     return said
 
-def dead_players(game, want, ticks=60):
-    """The other players `game`'s client draws dead, once that is `want` (empty or not) or after `ticks`."""
-    for _ in range(ticks // 5):
-        dead = remote(game)['dead_players']
-        if bool(dead) == want:
-            return dead
-        game.wait(5)
-    return dead
-
-
 def check_respawn(host, guest, out):
-    # ServerLevel.removePlayerImmediately and addRespawnedPlayer: a respawned player is removed
-    # from the other players and paired again as a new entity, so their clients drop the body.
+    # LivingEntity.tickDeath removes the body at tick 20, before the death screen's
+    # Respawn button is ready. Observe the death first, then the replacement player.
     # The host window only has a client's view of the guest on the server thread.
     for g in (host, guest):
         back_to_game(g)
@@ -1855,22 +1845,28 @@ def check_respawn(host, guest, out):
     sides = [('host', host, guest), ('guest', guest, host)]
     for name, dying, watching in sides:
         face_each_other(host, guest)
+        entity = remote(dying)['entity_id']
         dying('command', command='kill @s')
-        dying.wait(30)
-        dead = dead_players(watching, True)
+        for _ in range(12):
+            dead = remote(watching)['dead_players']
+            if entity in dead:
+                break
+            watching.wait(5)
         watching.shot(out, f'respawn-{name}-dead')
-        dying.raw('respawn')
+        dying.wait(20)
+        respawn_when_ready(dying)
         dying.wait(40)
         back_to_game(dying)
         # Back within tracking range of the other player, wherever the respawn point is.
         x, y, z = pos_of(dying)
         watching('command', command=f'tp @s {x + 3:.2f} {y:.2f} {z:.2f}')
         watching.wait(40)
-        alive = dead_players(watching, False)
+        view = remote(watching)
         watching.shot(out, f'respawn-{name}-alive')
-        results[name] = {'dead': dead, 'after_respawn': alive}
-        assert dead, f'the {name} was not drawn dead: {results}'
-        assert not alive, f'the {name} still lies dead after respawning: {results}'
+        results[name] = {'dead': dead, 'after_respawn': view['dead_players']}
+        assert entity in dead, f'the {name} was not drawn dead: {results}'
+        assert any(p['id'] == entity for p in view['player_equipment']), f'the {name} did not reappear: {results}'
+        assert not view['dead_players'], f'the {name} still lies dead after respawning: {results}'
     return results
 
 

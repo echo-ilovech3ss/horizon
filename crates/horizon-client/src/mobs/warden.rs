@@ -1101,17 +1101,16 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Anim
     p.xrot("left_tendril", tendril);
     p.xrot("right_tendril", -tendril);
     for (slot, name) in [
-        (ATTACK, "WARDEN_ATTACK"),
-        (SONIC_BOOM, "WARDEN_SONIC_BOOM"),
-        (DIGGING, "WARDEN_DIG"),
-        (EMERGE, "WARDEN_EMERGE"),
-        (ROAR, "WARDEN_ROAR"),
-        (SNIFF, "WARDEN_SNIFF"),
+        (ATTACK, "WardenAnimation.WARDEN_ATTACK"),
+        (SONIC_BOOM, "WardenAnimation.WARDEN_SONIC_BOOM"),
+        (DIGGING, "WardenAnimation.WARDEN_DIG"),
+        (EMERGE, "WardenAnimation.WARDEN_EMERGE"),
+        (ROAR, "WardenAnimation.WARDEN_ROAR"),
+        (SNIFF, "WardenAnimation.WARDEN_SNIFF"),
     ] {
-        if let (Some(ms), Some(a)) = (
-            m.anim.states[slot].millis(s.age),
-            animations.get(&format!("WardenAnimation.{name}")),
-        ) {
+        if let Some(ms) = m.anim.states[slot].millis(s.age)
+            && let Some(a) = animations.get(name)
+        {
             a.apply(ms, 1.0, p);
         }
     }

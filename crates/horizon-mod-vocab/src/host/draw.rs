@@ -324,6 +324,29 @@ pub trait DrawContext {
     ) {
         unimplemented!("DrawContext::gui_draw_item_decorations_with")
     }
+    /// Draws a player preview with the normal skin layers and the same lighting, look and
+    /// clipping as [`Self::entity`]. Works on the title screen once the player model is loaded,
+    /// with no player entity or world. `texture` must name a 64 by 64 dynamic RGBA texture created
+    /// by the calling mod. `model` selects the wide or slim arms.
+    fn player_skin(
+        &mut self,
+        texture: &Identifier,
+        model: PlayerModel,
+        view: GuiEntityView,
+    ) -> Result<(), GuiPlayerSkinError> {
+        Err(GuiPlayerSkinError::Unavailable)
+    }
+    /// Draws a Minecraft player profile without a world, with the skin and arm width chosen
+    /// by the profile. The client resolves names and UUIDs through its bounded profile cache.
+    /// Until resolution and upload finish, returns [`GuiPlayerProfileError::Pending`].
+    /// An offline local profile uses the launcher's local skin or its usual default model.
+    fn player_profile(
+        &mut self,
+        profile: &GuiPlayerProfile,
+        view: GuiEntityView,
+    ) -> Result<(), GuiPlayerProfileError> {
+        Err(GuiPlayerProfileError::Unavailable)
+    }
 }
 /// What a block entity, mob or player submit hook draws with, in blocks under a pose stack (`PoseStack`): one per hook call.
 pub trait BlockEntityDrawContext {

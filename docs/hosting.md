@@ -393,15 +393,23 @@ Horizon clients can get their far terrain (Video Settings → LOD Distance) from
 `horizon-lod-distance` under `[properties]` to how far, in chunks (1024 at most), and the server samples the
 tiles each player's client asks for out to there. It is off (0) by default: far tiles show the world's terrain
 far past the view distance, which helps players find the seed. A player's own LOD Distance applies when it is
-shorter. Each player may have 8 tiles waiting and ask for 64 a second on average, and a few background threads
-(a sixth of the logical CPUs, 1 to 3; `HORIZON_FAR_WORKERS` sets the number) sample them for everyone in turn, behind the
-ticks, so far terrain never slows the server down; a tile past the
+shorter. Each player may have 16 tiles waiting and ask for 256 a second on average (a client reads these limits from the server's offer, so an older server's 8 and 64 hold for it), and background threads
+(the logical CPUs less two, at least one and at most 64; `HORIZON_FAR_WORKERS=n` sets the number, clamped to 1–64) sample them for everyone in turn, behind the
+ticks. Far terrain gives way to the ticks like the far ring does (`[properties] max_view_distance`): once a
+second the average tick sets how many of the threads may take a tile. Over 50 ms (under 20 TPS) the number halves
+each second down to one thread, and past 100 ms none works; after 30 seconds of ticks under 45 ms one more thread
+works every 5 seconds, back to all of them. Between 45 and 50 ms it stays as it is. With many players filling at
+once the ticks run a little longer, and the threads settle at the number the ticks can bear. A request is checked as it arrives and a tile
+leaves the moment it is sampled, neither waiting for a tick; a tile past the
 distance or over a player's limits is refused, and a client that keeps breaking the limits is disconnected.
+A player's waiting tiles are sampled nearest to where the player is now first, and one the player has left behind
+(a /tp, a new level) before a thread comes to it is refused without a sample.
 A tile is the same for every player in its level, so the server keeps the tiles it sampled in memory (up to
 32 MiB, about 4,000 tiles; the least recently asked for go first) and answers the next player who asks for one
 with it: players looking at the same land cost one sample, even when they ask while it is being sampled. Vanilla clients never hear of it. Start the server with
 `HORIZON_FAR_TIMING=1` and it logs a `[far]` line every 10 seconds while tiles are served: tiles sent, how long
-they waited in the queue, took to sample, and waited for the tick that sends them, and how busy each thread was.
+they waited in the queue, took to sample, and waited to be sent (a player's connection with a backlog waits, as does one
+that just changed level), how busy each thread was and how many may work now. The console also says when that number changes.
 
 `horizon-server report` records the running server for 60 seconds (`report 300` for five minutes, up to 600) into
 `reports/profile-<time>Z.hzperf`, a capture the performance tools read ([perf-platform.md](perf-platform.md)), and

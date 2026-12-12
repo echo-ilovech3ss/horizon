@@ -1,13 +1,30 @@
 //! The camera's view frustum, as camera-relative clip planes.
 
+use super::world_warp::WorldWarp;
 use glam::{Vec3, Vec4};
 
 /// Camera-relative clip planes (`Frustum`).
 #[derive(Clone, Copy, Debug)]
 pub struct Frustum {
     pub(super) planes: [Vec4; 6],
+    /// The world warp the world is drawn with (`world_warp`): each test bends its box or point
+    /// first, so what is culled matches what the shaders draw.
+    pub(super) warp: Option<WorldWarp>,
 }
 impl Frustum {
+    /// The same planes, testing what `warp` bends.
+    pub fn warped(self, warp: Option<WorldWarp>) -> Self {
+        Self {
+            warp: warp.filter(WorldWarp::is_valid),
+            ..self
+        }
+    }
+    fn bent(&self, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
+        match &self.warp {
+            Some(w) => w.envelope(min, max),
+            None => (min, max),
+        }
+    }
     /// The camera-relative box `min..max` as six planes, each facing in.
     pub fn boxed(min: Vec3, max: Vec3) -> Self {
         let axis = |i: usize| Vec3::AXES[i].extend(0.0);
@@ -15,7 +32,7 @@ impl Frustum {
             0 => axis(i / 2) + Vec4::W * -min[i / 2],
             _ => -axis(i / 2) + Vec4::W * max[i / 2],
         });
-        Self { planes }
+        Self { planes, warp: None }
     }
     /// Evaluates the four planes `[p0, p1, p2, p3]` against the box corners chosen
     /// by each plane normal's sign (`positive_for_ge == true` picks `max` for `n >= 0`,
@@ -55,6 +72,7 @@ impl Frustum {
     /// Whether the camera-relative box `min..max` is at least partly inside.
     #[inline]
     pub fn intersects(&self, min: Vec3, max: Vec3) -> bool {
+        let (min, max) = self.bent(min, max);
         let d03 = Self::eval4(
             [
                 self.planes[0],
@@ -90,6 +108,10 @@ impl Frustum {
         if !center.is_finite() || !radius.is_finite() || radius < 0.0 {
             return true;
         }
+        if let Some(w) = &self.warp {
+            let (min, max) = w.envelope(center - radius, center + radius);
+            return self.warped(None).intersects(min, max);
+        }
         let limit = Vec4::splat(-radius);
         let d03 = Self::eval4_point(
             [
@@ -121,6 +143,7 @@ impl Frustum {
         if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
             return true;
         }
+        let (min, max) = self.bent(min, max);
         let d45 = Self::eval4(
             [
                 self.planes[4],
@@ -140,6 +163,7 @@ impl Frustum {
     /// rounding keeps that order.
     #[inline]
     pub fn contains(&self, min: Vec3, max: Vec3) -> bool {
+        let (min, max) = self.bent(min, max);
         let d03 = Self::eval4(
             [
                 self.planes[0],
@@ -175,6 +199,7 @@ impl Frustum {
         if !point.is_finite() {
             return true;
         }
+        let point = self.warp.map_or(point, |w| w.point(point));
         let d03 = Self::eval4_point(
             [
                 self.planes[0],
@@ -221,13 +246,14 @@ impl Frustum {
         for plane in &mut planes {
             plane.w += blocks * plane.truncate().dot(axis);
         }
-        Frustum { planes }
+        Frustum { planes, ..*self }
     }
     /// The frustum of a camera-relative `view_proj`, for tests outside this module.
     #[cfg(test)]
     pub(crate) fn from_view_projection(view_proj: glam::Mat4) -> Frustum {
         Frustum {
             planes: super::frustum(view_proj),
+            warp: None,
         }
     }
 }

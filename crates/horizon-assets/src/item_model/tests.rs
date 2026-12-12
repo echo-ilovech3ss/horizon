@@ -41,10 +41,7 @@ fn custom_condition_is_evaluated_per_stack_at_branch_selection() {
     models.definitions.insert("example:tool".into(), definition);
     Arc::make_mut(&mut models.prototypes).insert(
         "example:tool".into(),
-        BTreeMap::from([(
-            "minecraft:item_model".into(),
-            Value::String("example:tool".into()),
-        )]),
+        serde_json::json!({"minecraft:item_model": "example:tool"}),
     );
     let context = Context {
         display: DisplayContext::Gui,
@@ -153,10 +150,7 @@ fn registered_range_property_thresholds_on_the_mods_number_per_stack() {
         );
         Arc::make_mut(&mut models.prototypes).insert(
             "rangetest:cell".into(),
-            BTreeMap::from([(
-                "minecraft:item_model".into(),
-                Value::String("rangetest:cell".into()),
-            )]),
+            serde_json::json!({"minecraft:item_model": "rangetest:cell"}),
         );
         let chosen = |count: i32, env: &dyn ItemEnv| {
             let resolved = models.resolve(&StackView::new("rangetest:cell", count), &context, env);
@@ -288,10 +282,7 @@ fn registered_select_property_picks_the_case_the_mod_answers_per_stack() {
         );
         Arc::make_mut(&mut models.prototypes).insert(
             "selecttest:tool".into(),
-            BTreeMap::from([(
-                "minecraft:item_model".into(),
-                Value::String("selecttest:tool".into()),
-            )]),
+            serde_json::json!({"minecraft:item_model": "selecttest:tool"}),
         );
         let chosen = |count: i32, env: &dyn ItemEnv| {
             let resolved = models.resolve(&StackView::new("selecttest:tool", count), &context, env);
@@ -313,14 +304,7 @@ fn a_patched_stack_reads_its_patch_over_its_items_defaults() {
     let mut models = ItemModels::default();
     Arc::make_mut(&mut models.prototypes).insert(
         "minecraft:diamond_sword".into(),
-        Components::from_iter([
-            (
-                "minecraft:item_model".into(),
-                json!("minecraft:diamond_sword"),
-            ),
-            ("minecraft:max_damage".into(), json!(1561)),
-            ("minecraft:rarity".into(), json!("common")),
-        ]),
+        json!({"minecraft:item_model": "minecraft:diamond_sword", "minecraft:max_damage": 1561, "minecraft:rarity": "common"}),
     );
     let mut stack = StackView::new("minecraft:diamond_sword", 1);
     stack.patch.insert(
@@ -574,7 +558,7 @@ fn component_select_normalizes_text_components_books_and_entity_ids() {
             .insert(item_id.into(), ClientItem::from_json(definition).unwrap());
         Arc::make_mut(&mut models.prototypes).insert(
             item_id.into(),
-            BTreeMap::from([("minecraft:item_model".into(), json!(item_id))]),
+            serde_json::json!({"minecraft:item_model": item_id}),
         );
     }
 
@@ -636,12 +620,9 @@ fn static_item_classification_and_resolution_match_uncached_resolve() {
         models
             .definitions
             .insert(model_id.into(), ClientItem::decode(&definition).unwrap());
-        let mut proto = BTreeMap::from([(
-            "minecraft:item_model".into(),
-            Value::String(model_id.into()),
-        )]);
+        let mut proto = serde_json::json!({"minecraft:item_model": model_id});
         for (k, v) in extra {
-            proto.insert(k.into(), v);
+            proto[k] = v;
         }
         Arc::make_mut(&mut models.prototypes).insert(item.into(), proto);
     };

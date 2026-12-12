@@ -1534,6 +1534,46 @@ impl<'a> Game<'a> {
             |(cx, cz)| levels.loaded_ticking(cx, cz) && super::ticking_chunk(&self.world, cx, cz),
         )
     }
+    /// The entities `NaturalSpawner.createState` looks at in the level in place: its mobs,
+    /// then its general rows, each under its type's category. A general row is no `Mob`, so
+    /// it is never persistent and adds to no player's local cap, as vanilla's own non-mob
+    /// entities; a `Misc` one is skipped by the count itself.
+    pub(super) fn natural_counted(&self) -> Vec<Counted<'_>> {
+        let mobs = self.mobs.iter().map(|m| Counted {
+            entity: &m.kind.id,
+            category: Category::from_name(&m.kind.category),
+            block: [
+                m.position.x.floor() as i32,
+                m.position.y.floor() as i32,
+                m.position.z.floor() as i32,
+            ],
+            is_mob: true,
+            persistent: m.persistent || horizon_client::mobs::ai::requires_custom_persistence(m),
+        });
+        let catalog = crate::game::general::general_type_catalog();
+        let general = self.resident_entities.general.rows.iter().map(|row| {
+            use mod_api::MobCategory as M;
+            let category = match crate::game::general::mob_category(catalog.category(row.type_slot))
+            {
+                M::Monster => Category::Monster,
+                M::Creature => Category::Creature,
+                M::WaterCreature => Category::WaterCreature,
+                _ => Category::Misc,
+            };
+            Counted {
+                entity: catalog.key(row.type_slot),
+                category,
+                block: [
+                    row.position.x.floor() as i32,
+                    row.position.y.floor() as i32,
+                    row.position.z.floor() as i32,
+                ],
+                is_mob: false,
+                persistent: false,
+            }
+        });
+        mobs.chain(general).collect()
+    }
     /// `NaturalSpawner.createState` for a pass over the level in place, under
     /// its spawn limits (`SpawnPolicy`).
     pub(super) fn natural_spawn_state(
@@ -1638,22 +1678,7 @@ impl<'a> Game<'a> {
         let extras = {
             let level = self.natural_level();
             laps.lap("sn_level");
-            let counted: Vec<Counted> = self
-                .mobs
-                .iter()
-                .map(|m| Counted {
-                    entity: &m.kind.id,
-                    category: Category::from_name(&m.kind.category),
-                    block: [
-                        m.position.x.floor() as i32,
-                        m.position.y.floor() as i32,
-                        m.position.z.floor() as i32,
-                    ],
-                    is_mob: true,
-                    persistent: m.persistent
-                        || horizon_client::mobs::ai::requires_custom_persistence(m),
-                })
-                .collect();
+            let counted = self.natural_counted();
             let players = players
                 .iter()
                 .map(|p| SpawnPlayer {

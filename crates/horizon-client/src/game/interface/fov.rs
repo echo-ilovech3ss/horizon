@@ -39,6 +39,45 @@ fn valid_fov_modifier(modifier: f32, fallback: f32) -> f32 {
 /// on-foot movement step refreshes here: a passenger's is stale, and a player
 /// made anew in its boat by a dimension change keeps 0, half the field of view
 /// (#19117). It stands in only for a map without the attribute.
+/// `Abilities.DEFAULT_WALKING_SPEED`: the server never sends a remote
+/// player's abilities (`RemotePlayer.abilities` keeps the constructed
+/// defaults), so a spectated player's field of view divides by this.
+const REMOTE_PLAYER_WALKING_SPEED: f32 = 0.1;
+
+/// What `AbstractClientPlayer.getFieldOfViewModifier` reads for another
+/// player the camera follows (`Camera.tickFov`'s `AbstractClientPlayer`
+/// branch): never flying (the defaults above), its synced movement speed
+/// (the speed attribute as the server sent it, with sprint and effects),
+/// and its use item and ticks as the living flags count them. `None` for
+/// any other entity, whose modifier stays 1.
+fn spectated_player_fov(m: &horizon_client::mobs::Mob) -> Option<FovPlayer> {
+    if &*m.kind.id != "minecraft:player" {
+        return None;
+    }
+    let using = (m.extra.using_item > 0).then(|| {
+        let slot = if m.extra.using_off_hand {
+            horizon_items::equipment::OFFHAND
+        } else {
+            horizon_items::equipment::MAINHAND
+        };
+        let item = m
+            .extra
+            .slot_stack(slot)
+            .map_or(UseItem::Other, |stack| match &*stack.item {
+                "minecraft:bow" => UseItem::Bow,
+                "minecraft:spyglass" => UseItem::Spyglass,
+                _ => UseItem::Other,
+            });
+        (item, m.extra.using_item)
+    });
+    Some(FovPlayer {
+        flying: false,
+        walking_speed: REMOTE_PLAYER_WALKING_SPEED,
+        movement_speed: m.movement_speed(),
+        using,
+    })
+}
+
 fn fov_movement_speed(attributes: &Live, kept: f32) -> f64 {
     attributes
         .key("minecraft:movement_speed")
@@ -110,12 +149,19 @@ impl Game<'_> {
             valid_fov_modifier(modifier, base)
         });
         let target = self.zoomed_fov_target(target);
-        // A server's spectator camera on a mob or an armor stand: its eye
-        // height. Its modifier stays 1 (another player's own modifier is not
-        // modelled here); the zoom extra still narrows it.
+        // A server's spectator camera on another entity: its eye height,
+        // and its own field-of-view modifier when it is a player (vanilla's
+        // `AbstractClientPlayer` branch), else 1; the zoom extra still
+        // narrows it.
         if let Some(e) = self.spectated_camera_snapshot() {
+            let target = self
+                .camera_mob()
+                .and_then(spectated_player_fov)
+                .map_or(1.0, |player| {
+                    field_of_view_modifier(&player, first_person, effect)
+                });
             self.view
-                .tick(Some(e.eye_height), self.zoomed_fov_target(1.0));
+                .tick(Some(e.eye_height), self.zoomed_fov_target(target));
             return;
         }
         let eye = self.player.as_ref().map(|p| {
@@ -337,8 +383,57 @@ impl Game<'_> {
 mod tests {
     use super::{
         FovPlayer, camera_effects_enabled, field_of_view_modifier, fov_movement_speed,
-        studio_draws_hand, valid_fov_modifier,
+        spectated_player_fov, studio_draws_hand, valid_fov_modifier,
     };
+
+    /// A mob of `kind`: the player type the game itself builds, renamed
+    /// (`minecraft:player` gets no loaded type).
+    fn mob(kind: &str) -> horizon_client::mobs::Mob {
+        use std::sync::Arc;
+        let mut t = (*super::super::perspective::server_player_type()).clone();
+        t.id = kind.to_owned();
+        horizon_client::mobs::Mob::new(9, Arc::new(t), horizon_core::geometry::Vec3::ZERO, 0.0)
+    }
+
+    /// `Camera.tickFov` on a spectated player: the modifier is the
+    /// spectated player's own (`AbstractClientPlayer.getFieldOfViewModifier`
+    /// over a `RemotePlayer`'s default abilities), not the local player's
+    /// and not 1: sprinting at twice the walking speed is
+    /// (0.2 × 1.3 / 0.1 + 1) / 2 = 1.8. A mob is never a player: no modifier.
+    #[test]
+    fn a_spectated_players_own_modifier_drives_the_field_of_view() {
+        let mut player = mob("minecraft:player");
+        player.attrs.speed = 0.2;
+        player.extra.sprinting = true;
+        let fov = spectated_player_fov(&player).expect("a player");
+        assert!(!fov.flying);
+        assert_eq!(fov.walking_speed, 0.1);
+        let modifier = field_of_view_modifier(&fov, true, 1.0);
+        assert!((modifier - 1.8).abs() < 1e-6, "{modifier}");
+
+        let zombie = mob("minecraft:zombie");
+        assert!(spectated_player_fov(&zombie).is_none());
+    }
+
+    /// The spectated player's spyglass narrows the view in first person
+    /// (0.1, as the local player's does) and not in third, where its
+    /// movement speed alone counts.
+    #[test]
+    fn a_spectated_players_spyglass_narrows_only_in_first_person() {
+        let mut player = mob("minecraft:player");
+        player.attrs.speed = 0.1;
+        player.extra.using_item = 5;
+        player.extra.set_slot_stack(
+            horizon_items::equipment::MAINHAND,
+            Some(horizon_client::items::ItemStack::new(
+                "minecraft:spyglass",
+                1,
+            )),
+        );
+        let fov = spectated_player_fov(&player).expect("a player");
+        assert_eq!(field_of_view_modifier(&fov, true, 1.0), 0.1);
+        assert_eq!(field_of_view_modifier(&fov, false, 1.0), 1.0);
+    }
     #[test]
     fn a_player_made_anew_in_its_boat_keeps_its_field_of_view() {
         // A dimension change makes the player anew in its boat: its movement speed attribute is

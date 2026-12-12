@@ -920,7 +920,12 @@ impl Game<'_> {
                     .position(|m| m.id == id)
                     .ok_or("the target is gone")?;
                 let kind = self.mobs[index].kind.id.clone();
-                let bonus = self.smash_damage_bonus(&kind);
+                let origin = Some([
+                    self.mobs[index].position.x,
+                    self.mobs[index].position.y,
+                    self.mobs[index].position.z,
+                ]);
+                let bonus = self.smash_damage_bonus(&kind, origin);
                 let hurt = self.hurt_by_player(index, base + bonus, source);
                 // The hurt sound the mob raised, where it stands.
                 for event in std::mem::take(&mut self.mobs[index].outbox) {
@@ -940,7 +945,12 @@ impl Game<'_> {
                     .iter()
                     .position(|s| s.id == id)
                     .ok_or("the target is gone")?;
-                let bonus = self.smash_damage_bonus("minecraft:armor_stand");
+                let origin = Some([
+                    self.armor_stands[index].position.x,
+                    self.armor_stands[index].position.y,
+                    self.armor_stands[index].position.z,
+                ]);
+                let bonus = self.smash_damage_bonus("minecraft:armor_stand", origin);
                 (bonus, self.hit_armor_stand(index, |_, _, _| {}))
             }
             _ => return Err("an attack case has a living target or armor stand".into()),

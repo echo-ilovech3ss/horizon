@@ -149,6 +149,7 @@ impl PlayerMotion {
             border: None,
             collision_exclusions: Default::default(),
             collision_reads: None,
+            inside_quiet: None,
         })
     }
 }

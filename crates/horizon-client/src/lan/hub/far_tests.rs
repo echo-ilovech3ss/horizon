@@ -212,3 +212,63 @@ fn wrapped_far_scan_removes_only_sent_columns_and_keeps_the_near_quota() {
     );
     assert!(hub.guests[0].far_queue.is_empty());
 }
+
+#[test]
+fn wrapped_far_batch_resumes_at_the_next_unsent_column() {
+    let (mut hub, rx) = far_hub(|_, _| None);
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    hub.guests.update(0, |g| {
+        g.far_queue = (12..18).map(|x| (x, 0)).collect();
+        g.far_cursor = 3;
+    });
+    for x in [13, 16] {
+        lit(&mut world, (x, 0));
+    }
+    for (ready, expected) in [
+        (&[][..], vec![13, 16]),
+        (&[12, 14, 15, 17], vec![14, 15]),
+        (&[], vec![12, 17]),
+    ] {
+        for &x in ready {
+            lit(&mut world, (x, 0));
+        }
+        hub.guests.update(0, |g| g.unacknowledged = 0);
+        send_chunks(&mut hub, &mut world);
+        assert_eq!(
+            received(&rx).iter().map(|p| p.x).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    assert!(hub.guests[0].far_queue.is_empty());
+}
+
+#[test]
+fn rapid_moves_across_large_views_deliver_each_ready_chunk_once() {
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.ticks = 3;
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    for x in -4..=4 {
+        lit(&mut world, (x, 0));
+    }
+    // All nine columns stay in range as the nearest end changes each tick.
+    for (center, expected) in [
+        (24, vec![4, 3, 2]),
+        (-24, vec![-4, -3, -2]),
+        (16, vec![1, 0, -1]),
+        (-16, vec![]),
+    ] {
+        hub.guests.update(0, |g| {
+            g.view_distance = 32;
+            g.position[0] = f64::from(center * 16);
+            g.position[2] = 0.0;
+            g.chunks_per_tick = 3.0;
+            g.unacknowledged = 0;
+        });
+        send_chunks(&mut hub, &mut world);
+        assert_eq!(
+            received(&rx).iter().map(|p| p.x).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    assert_eq!(hub.guests[0].sent_chunks.len(), 9);
+}

@@ -1088,8 +1088,7 @@ impl H {
         }
         if self == H::Preset {
             let preset = step(&Preset::ALL, s.horizon.preset, back);
-            crate::graphics::apply_preset(preset, s);
-            s.horizon.preset = preset;
+            select_preset(s, preset);
             return;
         }
         let g = &mut s.horizon;
@@ -1139,18 +1138,12 @@ impl H {
                     usize::from(g.fxaa)
                 };
                 let i = (i + if back { modes - 1 } else { 1 }) % modes;
-                (g.fxaa, g.taa, g.msaa4x) = (i == 1, i == 2, i == 3);
-                if !g.taa {
-                    g.upscaling = Upscaling::Native;
-                }
+                set_antialiasing(g, i == 1, i == 2, i == 3);
             }
             // Upscaling is TAA's: picking a ratio turns it on.
             H::Upscaling => {
-                g.upscaling = step(&Upscaling::ALL, g.upscaling, back);
-                if g.upscaling != Upscaling::Native {
-                    (g.fxaa, g.taa) = (false, true);
-                    g.msaa4x = false;
-                }
+                let next = step(&Upscaling::ALL, g.upscaling, back);
+                set_upscaling(g, next);
             }
             H::ScreenshotQuality => {
                 g.screenshot_quality = step(
@@ -1164,21 +1157,19 @@ impl H {
             }
             // Any choice tries HDR output again on a driver a start failed on.
             H::Hdr => {
-                g.hdr_failed_start = None;
-                g.safe_start = None;
-                g.hdr = step(&HdrMode::ALL, g.hdr, back);
-                if g.hdr == HdrMode::On && !out.hdr_offered() {
-                    g.hdr = step(&HdrMode::ALL, g.hdr, back);
+                let mut next = step(&HdrMode::ALL, g.hdr, back);
+                if next == HdrMode::On && !out.hdr_offered() {
+                    next = step(&HdrMode::ALL, next, back);
                 }
+                set_hdr(g, next);
             }
             H::HdrLook => g.hdr_look = step(&HdrLook::ALL, g.hdr_look, back),
             H::BatteryMode => g.battery = !g.battery,
             H::ShadowCache => g.shadow_cache = !g.shadow_cache,
             H::RayTracing => g.ray_tracing = step(&RayTracingMode::ALL, g.ray_tracing, back),
             H::GraphicsApi => {
-                g.api = step(GraphicsApi::choices(), g.api, back);
-                g.watchdog_api = None;
-                g.watchdog_driver = None;
+                let next = step(GraphicsApi::choices(), g.api, back);
+                set_graphics_api(s, next);
             }
             H::TranslucentBatching => g.translucent_batching = !g.translucent_batching,
             H::Pacing => {
@@ -1198,6 +1189,181 @@ impl H {
         }
     }
 }
+fn select_preset(s: &mut Settings, preset: Preset) {
+    crate::graphics::apply_preset(preset, s);
+    s.horizon.preset = preset;
+}
+
+fn set_antialiasing(g: &mut crate::graphics::Graphics, fxaa: bool, taa: bool, msaa4x: bool) {
+    (g.fxaa, g.taa, g.msaa4x) = (fxaa, taa, msaa4x);
+    if !g.taa {
+        g.upscaling = Upscaling::Native;
+    }
+}
+
+fn set_upscaling(g: &mut crate::graphics::Graphics, upscaling: Upscaling) {
+    g.upscaling = upscaling;
+    if g.upscaling != Upscaling::Native {
+        (g.fxaa, g.taa, g.msaa4x) = (false, true, false);
+    }
+}
+
+fn set_hdr(g: &mut crate::graphics::Graphics, hdr: HdrMode) {
+    g.hdr_failed_start = None;
+    g.safe_start = None;
+    g.hdr = hdr;
+}
+
+fn set_graphics_api(s: &mut Settings, api: GraphicsApi) {
+    s.horizon.api = api;
+    s.horizon.watchdog_api = None;
+    s.horizon.watchdog_driver = None;
+    s.file.set_name(
+        "preferredGraphicsBackend",
+        match api {
+            GraphicsApi::OpenGl => "opengl",
+            GraphicsApi::Vulkan => "vulkan",
+            _ => "default",
+        },
+    );
+}
+
+fn graphics_key_item(key: &str) -> Option<H> {
+    Some(match key {
+        "preset" => H::Preset,
+        "lodDistance" => H::LodDistance,
+        "farDetail" => H::FarDetail,
+        "caveCulling" => H::CaveCulling,
+        "gpuCulling" => H::GpuCulling,
+        "entityCulling" => H::EntityCulling,
+        "entityCullingPrecheck" => H::EntityCullingPrecheck,
+        "particleCulling" => H::ParticleCulling,
+        "leafCulling" => H::LeafCulling,
+        "opaqueIce" => H::OpaqueIce,
+        "blockEntityCacheShulkerBoxes" => H::CacheShulkerBoxes,
+        "blockEntityCacheSigns" => H::CacheSigns,
+        "blockEntityCacheDecoratedPots" => H::CacheDecoratedPots,
+        "blockEntityCacheBells" => H::CacheBells,
+        "blockEntityCacheChests" => H::CacheChests,
+        "blockEntityCacheBanners" => H::CacheBanners,
+        "blockEntityCacheCopperGolemStatues" => H::CacheCopperGolemStatues,
+        "chunkUpdates" => H::ChunkUpdates,
+        "uploadBudgetKiB" => H::UploadBudget,
+        "sky" => H::Sky,
+        "fog" => H::Fog,
+        "weather" => H::Weather,
+        "animatedTextures" => H::AnimatedTextures,
+        "ditherCutoutMips" => H::DitherCutoutMips,
+        "presentMode" => H::PresentMode,
+        "framePacing" => H::Pacing,
+        "workers" => H::Workers,
+        "parallelTick" => H::ParallelTick,
+        "overlay" => H::Overlay,
+        "resolutionScale" => H::ResolutionScale,
+        "dynamicResolution" => H::DynamicResolution,
+        "targetFps" => H::TargetFps,
+        "fxaa" | "taa" | "msaa4x" => H::Antialiasing,
+        "upscaling" => H::Upscaling,
+        "upscalingSharpness" => H::UpscalingSharpness,
+        "screenshotQuality" => H::ScreenshotQuality,
+        "frameGeneration" => H::FrameGeneration,
+        "hdr" => H::Hdr,
+        "hdrPaperWhite" => H::HdrPaperWhite,
+        "hdrPeak" => H::HdrPeak,
+        "hdrBlackLevel" => H::HdrBlackLevel,
+        "hdrUiNits" => H::HdrUiBrightness,
+        "hdrColorBoost" => H::HdrColorBoost,
+        "hdrLook" => H::HdrLook,
+        "batteryMode" => H::BatteryMode,
+        "shadowCache" => H::ShadowCache,
+        "rayTracing" => H::RayTracing,
+        "graphicsApi" => H::GraphicsApi,
+        "batchTranslucent" => H::TranslucentBatching,
+        _ => return None,
+    })
+}
+
+/// Applies one `horizon-graphics.txt` key (`horizon-ctl options-set`) through the same side-effect
+/// paths as the Graphics settings screen (`preset`, anti-aliasing/upscaling invariants, HDR and
+/// graphics API hold clears, and marking `preset` custom when a preset-controlled setting changes).
+pub fn set_key(s: &mut Settings, key: &str, value: &str) -> Result<(), String> {
+    let invalid = || {
+        format!(
+            "unknown option {key}, or a value horizon-graphics.txt doesn't take; options-get lists options.txt's"
+        )
+    };
+    // A `:` or a line break would make the line below another key's (`safeStart:x y` sets
+    // `safeStart`), past these names.
+    if key.contains([':', '\n', '\r'])
+        || matches!(
+            key,
+            "hdrFailedStart" | "safeStart" | "watchdogApi" | "watchdogDriver" | "pickedShaderPack"
+        )
+    {
+        return Err(invalid());
+    }
+    let line = format!("{key}:{value}");
+    let text = s.horizon.serialize();
+    // `Graphics::parse` clears `(fxaa, taa, upscaling)` when `msaa4x:true` is present; omit a
+    // stale `msaa4x` when explicitly turning another AA or upscaling mode on.
+    let drop_msaa = matches!((key, value), ("fxaa" | "taa", "true"))
+        || (key == "upscaling" && value != "native");
+    let others = text.lines().filter(|l| {
+        l.split_once(':').is_none_or(|(k, _)| {
+            let k = k.trim();
+            k != key && !(drop_msaa && k == "msaa4x")
+        })
+    });
+    let parsed = crate::graphics::Graphics::parse(
+        &others.chain([line.as_str()]).collect::<Vec<_>>().join("\n"),
+    );
+    if !parsed.serialize().lines().any(|l| l == line) {
+        return Err(invalid());
+    }
+    match key {
+        "preset" => select_preset(s, parsed.preset),
+        "fxaa" => {
+            if parsed.fxaa {
+                set_antialiasing(&mut s.horizon, true, false, false);
+            } else {
+                set_antialiasing(&mut s.horizon, false, parsed.taa, parsed.msaa4x);
+            }
+        }
+        "taa" => {
+            if parsed.taa {
+                set_antialiasing(&mut s.horizon, false, true, false);
+            } else {
+                set_antialiasing(&mut s.horizon, parsed.fxaa, false, parsed.msaa4x);
+            }
+        }
+        "msaa4x" => {
+            if parsed.msaa4x {
+                set_antialiasing(&mut s.horizon, false, false, true);
+            } else {
+                set_antialiasing(&mut s.horizon, parsed.fxaa, parsed.taa, false);
+            }
+        }
+        "upscaling" => set_upscaling(&mut s.horizon, parsed.upscaling),
+        "hdr" => set_hdr(&mut s.horizon, parsed.hdr),
+        "graphicsApi" => set_graphics_api(s, parsed.api),
+        _ => {
+            // The screen's Workers slider goes past what the file takes (`max_workers` over
+            // `Graphics::parse`'s 64): one option set leaves it as it is.
+            // shortcut: workers is the one field the screen sets past parse's range; another
+            // such field needs the same.
+            let workers = s.horizon.workers;
+            s.horizon = parsed;
+            if key != "workers" {
+                s.horizon.workers = workers;
+            }
+        }
+    }
+    if let Some(h) = graphics_key_item(key) {
+        Item::Horizon(h).touched(s);
+    }
+    Ok(())
+}
+
 fn max_workers() -> u32 {
     horizon_threads::available_parallelism().map_or(8, |n| n.get() as u32)
 }
@@ -3193,6 +3359,69 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn set_key_runs_the_graphics_screen_side_effects() {
+        let mut s = Settings::default();
+        // Preset applies its table (vanilla and Horizon settings) just like cycling Preset.
+        set_key(&mut s, "preset", "performance").unwrap();
+        assert_eq!(s.horizon.preset, Preset::Performance);
+        let mut expected = Settings::default();
+        crate::graphics::apply_preset(Preset::Performance, &mut expected);
+        assert_eq!(s.render_distance, expected.render_distance);
+        assert_eq!(s.horizon.lod_distance, expected.horizon.lod_distance);
+
+        // Changing a presetless setting keeps the preset; a preset-controlled one marks Custom.
+        set_key(&mut s, "shadowCache", "false").unwrap();
+        assert!(!s.horizon.shadow_cache);
+        assert_eq!(s.horizon.preset, Preset::Performance);
+        set_key(&mut s, "fog", "false").unwrap();
+        assert!(!s.horizon.fog);
+        assert_eq!(s.horizon.preset, Preset::Custom);
+
+        // Upscaling turns TAA on and clears FXAA/MSAA; turning TAA off resets upscaling.
+        set_key(&mut s, "msaa4x", "true").unwrap();
+        assert!(s.horizon.msaa4x && !s.horizon.fxaa && !s.horizon.taa);
+        set_key(&mut s, "upscaling", "quality").unwrap();
+        assert_eq!(s.horizon.upscaling, Upscaling::Quality);
+        assert!(s.horizon.taa && !s.horizon.fxaa && !s.horizon.msaa4x);
+        set_key(&mut s, "fxaa", "true").unwrap();
+        assert!(s.horizon.fxaa && !s.horizon.taa && !s.horizon.msaa4x);
+        assert_eq!(s.horizon.upscaling, Upscaling::Native);
+
+        // HDR and GraphicsApi clear their startup/watchdog holds, and GraphicsApi syncs options.txt.
+        s.horizon.hdr_failed_start = Some("driver".into());
+        s.horizon.safe_start = Some("driver".into());
+        set_key(&mut s, "hdr", "auto").unwrap();
+        assert_eq!(s.horizon.hdr, HdrMode::Auto);
+        assert!(s.horizon.hdr_failed_start.is_none());
+        assert!(s.horizon.safe_start.is_none());
+
+        s.horizon.watchdog_api = Some(GraphicsApi::OpenGl);
+        s.horizon.watchdog_driver = Some("driver".into());
+        set_key(&mut s, "graphicsApi", "vulkan").unwrap();
+        assert_eq!(s.horizon.api, GraphicsApi::Vulkan);
+        assert!(s.horizon.watchdog_api.is_none());
+        assert!(s.horizon.watchdog_driver.is_none());
+        assert_eq!(s.file.name("preferredGraphicsBackend"), "vulkan");
+
+        // Unknown keys, invalid values, and internal hold keys are rejected.
+        assert!(set_key(&mut s, "notAKey", "true").is_err());
+        assert!(set_key(&mut s, "fog", "maybe").is_err());
+        assert!(set_key(&mut s, "watchdogApi", "vulkan").is_err());
+        assert!(set_key(&mut s, "pickedShaderPack", "pack.zip").is_err());
+        // Nor through a `:` in the key, which would make the line another key's.
+        assert!(set_key(&mut s, "safeStart:x", "y").is_err());
+        assert!(set_key(&mut s, "pickedShaderPack:horizon", "x").is_err());
+        assert!(s.horizon.safe_start.is_none());
+
+        // One option set leaves the others as they are, a Workers value past the file's 64
+        // (the screen's slider goes to the machine's threads) too.
+        s.horizon.workers = 128;
+        set_key(&mut s, "fog", "true").unwrap();
+        assert!(s.horizon.fog);
+        assert_eq!(s.horizon.workers, 128);
     }
 }
 

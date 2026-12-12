@@ -285,15 +285,21 @@ impl Game<'_> {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(id, _)| id)
     }
-    /// `LevelRenderer`: the camera entity is not drawn from its own eyes.
+    /// `LevelRenderer`: a camera entity is hidden while the view stays attached to it.
     pub(super) fn hides_as_camera(&self, id: u32) -> bool {
-        self.camera_type.is_first_person() && self.remote_camera_id() == Some(id)
+        hides_camera_entity(self.view.detached, self.remote_camera_id(), id)
     }
+}
+
+fn hides_camera_entity(view_detached: bool, remote_camera_id: Option<u32>, id: u32) -> bool {
+    !view_detached && remote_camera_id == Some(id)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{camera_after_packet, entity_post_effect, stand_camera_entity};
+    use super::{
+        camera_after_packet, entity_post_effect, hides_camera_entity, stand_camera_entity,
+    };
     use horizon_client::entities::ArmorStand;
     use horizon_core::geometry::Vec3;
 
@@ -346,5 +352,12 @@ mod tests {
         assert_eq!(camera_after_packet(Some(9), 5, 5, false), None);
         assert_eq!(camera_after_packet(Some(9), 5, 12, false), Some(9));
         assert_eq!(camera_after_packet(None, 5, 12, false), None);
+    }
+
+    #[test]
+    fn a_detached_camera_keeps_its_entity_visible() {
+        assert!(hides_camera_entity(false, Some(31), 31));
+        assert!(!hides_camera_entity(true, Some(31), 31));
+        assert!(!hides_camera_entity(false, Some(31), 32));
     }
 }

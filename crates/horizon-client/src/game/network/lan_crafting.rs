@@ -84,6 +84,18 @@ pub(super) fn load_player(menu: &mut Menu, g: &Guest) {
     menu.carried = g.carried.clone();
 }
 
+/// The guest's 2x2 crafting grid (`craft_grid`) into their kept inventory menu: only the slots
+/// that differ. In vanilla the grid lives in the menu, so a click on an unchanged grid makes no
+/// result again; writing the same stacks back would, with no recipe hint, and replace what a
+/// recipe-book placement made (`InventoryMenu.finishPlacingRecipe`) with the first match.
+fn load_craft_grid(menu: &mut Menu, env: &Env, grid: [Option<ItemStack>; 4]) {
+    for (k, stack) in grid.into_iter().enumerate() {
+        if menu.slot(1 + k) != stack.as_ref() {
+            menu.set_slot(env, 1 + k, stack);
+        }
+    }
+}
+
 /// The vanilla menu engine's kind for a guest's menu over block entity `entity`, with the
 /// container's slots: a furnace's, a brewing stand's, a crafter's, or a content mod's menu type
 /// with its slots' rules. None for the others, whose clicks the hub runs.
@@ -427,9 +439,7 @@ impl Game<'_> {
         let mut observation = self.provenance_click_before(conn, p);
         let mut transformed = false;
         let Some(changed) = self.guest_menu_op(gi, &mut menu, |menu, env| {
-            for (k, s) in grid.into_iter().enumerate() {
-                menu.set_slot(env, 1 + k, s);
-            }
+            load_craft_grid(menu, env, grid);
             let before: Vec<_> = (0..menu.slot_count())
                 .map(|s| menu.slot(s).cloned())
                 .collect();
@@ -568,8 +578,9 @@ impl Game<'_> {
         let Some(mut changed) = self.guest_menu_op(gi, &mut menu, |menu, env| {
             if matches!(kind, Kind::Mod(_)) {
                 menu.load_container(env, &items);
-                if let Some((slot, result)) = shown {
+                if let Some((slot, result, recipe)) = shown {
                     menu.set_slot(env, slot, result);
+                    menu.restore_recipe_used(recipe);
                 }
             } else {
                 for (k, s) in items.iter().enumerate() {
@@ -1151,8 +1162,9 @@ impl Game<'_> {
             menu.sources = sources.into_iter().map(|(_, items)| items).collect();
             load_player(&mut menu, &host.hub.guests[gi]);
             menu.load_container(&env, &items);
-            if let Some((slot, result)) = shown {
+            if let Some((slot, result, recipe)) = shown {
                 menu.set_slot(&env, slot, result);
+                menu.restore_recipe_used(recipe);
             }
             menu
         } else if container == 0 {
@@ -1205,9 +1217,7 @@ impl Game<'_> {
                 .unwrap_or_else(|| Box::new(Menu::new(Kind::Inventory)));
             let grid = host.hub.guests[gi].craft_grid.clone();
             let placed = self.guest_menu_op(gi, &mut menu, |menu, env| {
-                for (k, s) in grid.into_iter().enumerate() {
-                    menu.set_slot(env, 1 + k, s);
-                }
+                load_craft_grid(menu, env, grid);
                 apply(menu, env)
             })?;
             let host = self.lan.as_mut()?;
@@ -1466,8 +1476,9 @@ impl Game<'_> {
         menu.sources = sources.iter().map(|(_, items)| items.clone()).collect();
         let out = self.guest_menu_op(gi, &mut menu, |menu, env| {
             menu.load_container(env, &items);
-            if let Some((slot, result)) = shown {
+            if let Some((slot, result, recipe)) = shown {
                 menu.set_slot(env, slot, result);
+                menu.restore_recipe_used(recipe);
             }
             apply(menu, env)
         })?;
@@ -1600,18 +1611,19 @@ impl Game<'_> {
         }
     }
 
-    /// The result guest `gi`'s mod crafting menu shows, with its slot, while
-    /// the block entity's grid (`items`) is the one it was made from.
+    /// The result guest `gi`'s mod crafting menu shows, with its slot and
+    /// its `recipeUsed`, while the block entity's grid (`items`) is the one
+    /// it was made from.
     fn lan_mod_craft_shown(
         host: &super::lan::LanHost,
         gi: usize,
         items: &[Option<ItemStack>],
-    ) -> Option<(usize, Option<ItemStack>)> {
+    ) -> Option<(usize, Option<ItemStack>, Option<String>)> {
         let menu = host.hub.guests[gi].menu.as_ref()?;
         let c = menu.mod_type?.crafting?;
         let craft = menu.craft.as_ref()?;
         (items.get(c.grid_slots()) == Some(&craft.grid[..]))
-            .then(|| (c.result, craft.result.clone()))
+            .then(|| (c.result, craft.result.clone(), craft.recipe.clone()))
     }
 
     /// After the menu engine ran on guest `gi`'s mod crafting menu at `pos`:
@@ -1635,9 +1647,14 @@ impl Game<'_> {
         if changed {
             menu.set_slot(&self.menu_env(), c.result, result.clone());
         }
+        let recipe = menu.recipe_used().map(str::to_owned);
         self.lan.as_mut()?.hub.guests.update(gi, |guest| {
             if let Some(m) = guest.menu.as_mut() {
-                m.craft = Some(ModCraft { grid, result });
+                m.craft = Some(ModCraft {
+                    grid,
+                    result,
+                    recipe,
+                });
             }
         });
         changed.then_some(c.result)
@@ -2512,6 +2529,10 @@ mod lending_tests;
 #[cfg(test)]
 #[path = "lan_crafting/stonecutter_stat_tests.rs"]
 mod stonecutter_stat_tests;
+
+#[cfg(test)]
+#[path = "lan_crafting/recipe_hint_tests.rs"]
+mod recipe_hint_tests;
 
 #[cfg(test)]
 #[path = "lan_crafting/furnace_take_tests.rs"]

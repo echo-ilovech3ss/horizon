@@ -830,10 +830,14 @@ runtime or new dependency. Server-sent events can replace the polling later if a
 - **MCP** (built, `mcp.rs`). `horizon-server mcp` is an MCP server on stdio, for Claude Code or any MCP client
   run as the same OS user. It reads the token itself, and its tools map one to one onto the API: `status`,
   `players`, `run_command`, `logs`, `events`, `kick`, `ban`, `pardon`, `ban_ip`, `pardon_ip`, `op`, `deop`,
-  `whitelist`, `list_backups`, `backup`, `delete_backup` and `restore` (both need `confirm: true`), `get_config`,
-  `set_config`, `start`, `restart` and `stop` (needs `confirm: true`). Tools that send someone away or can't be
-  undone carry MCP's `destructiveHint`. It's the same idea as the game's `horizon-ctl`
-  (docs/agent-control.md): an AI can run and diagnose a server, and every action it takes shows in the log.
+  `whitelist`, `list_backups`, `backup`, `delete_backup` and `restore`, `get_config`,
+  `set_config`, `start`, `restart` and `stop`. Every tool that sends someone away, can't be undone,
+  runs as the console or grants op (`run_command`, `kick`, `ban`, `ban_ip`, `op`, `deop`,
+  `delete_backup`, `restore`, `restart`, `stop`) needs `confirm: true` and carries MCP's
+  `destructiveHint`. While No AI is on in the server folder's `horizon-extras.txt` (`noAi:true`),
+  `mcp` refuses to start and a running session refuses each call (docs/agent-control.md). It's the
+  same idea as the game's `horizon-ctl` (docs/agent-control.md): an AI can run and diagnose a
+  server, and every action it takes shows in the log.
 - **RCON.** `enable-rcon`, `rcon.port` and `rcon.password` turn on vanilla's remote console, for the hosting panels,
   Discord bridges and scripts written for it. The supervisor serves it (`rcon.rs`, std only like `http.rs`), so it
   answers while the game restarts (a command then says the game isn't running), and it reads its settings as

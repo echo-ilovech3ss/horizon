@@ -62,6 +62,11 @@ pub trait ExternalPipeline: Send + std::any::Any {
     fn sun_path_rotation(&self) -> f32 {
         0.0
     }
+    /// Its moon's sky angle in degrees this frame: Minecraft's, or its own orbit (`[sky]
+    /// moon_period`).
+    fn moon_angle(&self, frame: &super::Frame) -> f32 {
+        frame.sky.moon_angle
+    }
     /// Every section is gone (a new world, a new dimension).
     fn world_cleared(&mut self) {}
     /// Forget what was kept from earlier frames: the next is drawn as a fresh pipeline's first.
@@ -407,6 +412,8 @@ pub struct DisplacementPrepare<'a, I> {
 pub struct EntityLayers<'a> {
     pub entities: &'a wgpu::RenderPipeline,
     pub retained: &'a wgpu::RenderPipeline,
+    /// `entities` writing the colour alone (the same pipeline without `[entity] surface`).
+    pub colour: &'a wgpu::RenderPipeline,
     /// Their group 3: the pack's frame, with this frame's version of the kept resources the
     /// stage reads where it reads any.
     pub frame: &'a wgpu::BindGroup,
@@ -416,6 +423,18 @@ pub struct EntityLayers<'a> {
     /// The stage names `EntityInput.entity_material`: both pipelines read the entity buffer's
     /// per-quad ids at `native_entity::QUADS_GROUP` (`EntityQuads`).
     pub materials: bool,
+}
+
+impl EntityLayers<'_> {
+    /// As drawn after the entities, where the pass has the colour target alone: the
+    /// translucent items.
+    pub fn colour_only(self) -> Self {
+        Self {
+            entities: self.colour,
+            surface: None,
+            ..self
+        }
+    }
 }
 
 /// A section the grid may draw from this frame: its arena page, the base vertex of its solid
@@ -546,7 +565,7 @@ pub(super) fn shadow_box(view: &ShadowView) -> Frustum {
         planes[4] = Vec4::W;
         planes[5] = Vec4::W;
     }
-    Frustum { planes }
+    Frustum { planes, warp: None }
 }
 
 /// Where a section comes in the shadow pass's draw order, nearest the light first: a key that

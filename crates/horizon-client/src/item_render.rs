@@ -2120,10 +2120,7 @@ mod tests {
                 let mut models = ItemModels::default();
                 Arc::make_mut(&mut models.prototypes).insert(
                     "minecraft:diamond".into(),
-                    BTreeMap::from([(
-                        "minecraft:item_model".into(),
-                        serde_json::json!("minecraft:diamond"),
-                    )]),
+                    serde_json::json!({"minecraft:item_model": "minecraft:diamond"}),
                 );
                 models.definitions.insert("minecraft:diamond".into(), ClientItem::decode(&serde_json::json!({
                     "model": {"type": "minecraft:condition", "property": "minecraft:custom_model_data", "index": index,
@@ -2231,10 +2228,8 @@ mod tests {
             "minecraft:written_book",
             "minecraft:frog_spawn_egg",
         ] {
-            Arc::make_mut(&mut models.prototypes).insert(
-                id.into(),
-                BTreeMap::from([("minecraft:item_model".into(), Value::String(id.into()))]),
-            );
+            Arc::make_mut(&mut models.prototypes)
+                .insert(id.into(), serde_json::json!({"minecraft:item_model": id}));
         }
         let ctx = Context {
             display: DisplayContext::Gui,
@@ -2545,16 +2540,7 @@ mod tests {
         for default in [false, true] {
             Arc::make_mut(&mut models.prototypes).insert(
                 "minecraft:diamond".into(),
-                BTreeMap::from([
-                    (
-                        "minecraft:item_model".into(),
-                        serde_json::json!("horizon:fixture"),
-                    ),
-                    (
-                        "minecraft:enchantment_glint_override".into(),
-                        Value::Bool(default),
-                    ),
-                ]),
+                serde_json::json!({"minecraft:item_model": "horizon:fixture", "minecraft:enchantment_glint_override": default}),
             );
             for (tag, flag) in [
                 (Tag::Byte(1), true),

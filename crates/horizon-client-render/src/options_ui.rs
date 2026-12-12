@@ -485,6 +485,12 @@ impl Opt {
                 "options.textureFiltering.rgss",
                 "options.textureFiltering.anisotropic",
             ][s.file.int("textureFiltering").clamp(0, 2) as usize],
+            // `MusicToastDisplayState`: a tooltip per value.
+            Opt::MusicToast => [
+                "options.musicToast.never",
+                "options.musicToast.pauseMenu",
+                "options.musicToast.pauseMenuAndToast",
+            ][s.file.int("musicToast").clamp(0, 2) as usize],
             // InputQuirks.REPLACE_CTRL_KEY_WITH_CMD_KEY: Cmd+B on macOS.
             Opt::NarratorHotkey if cfg!(target_os = "macos") => {
                 "options.accessibility.narrator_hotkey.mac"
@@ -1649,6 +1655,13 @@ enum WKind {
         color: u32,
         centered: bool,
     },
+    /// `OptionsList.HeaderEntry`'s `FocusableTextWidget` (also
+    /// `KeyBindsList.CategoryEntry`): centred bold-underlined text in a
+    /// focusable widget — Tab lands on it, and focused it fills black with
+    /// a white border (`BackgroundFill.ON_FOCUS`, no border unfocused).
+    Header {
+        text: Text,
+    },
     LanguageRow {
         label: Text,
         selected: bool,
@@ -1934,6 +1947,8 @@ pub struct OptionsUi {
     /// Splitscreen: another player's options. Language and resource packs are the whole
     /// process's (every player's text and textures), so they're P1's to change.
     pub split_guest: bool,
+    /// Splitscreen: the first player's sound device, the one a guest's row shows.
+    split_output: String,
     /// The list's rows as last laid out: each row's top and bottom (GUI
     /// pixels), for the narration's row under the mouse.
     row_bands: Vec<[f32; 2]>,
@@ -2020,6 +2035,7 @@ impl Default for OptionsUi {
             size: (427.0, 240.0),
             framebuffer: [1280, 720],
             split_guest: false,
+            split_output: String::new(),
             row_bands: Vec::new(),
             wide_extras: Vec::new(),
             rev: 0,
@@ -2503,6 +2519,12 @@ impl OptionsUi {
         if page == Page::Studio {
             self.studio.refresh();
         }
+    }
+    /// Picks a shader pack (empty for none) through the Shader Packs screen's path: saves any
+    /// unsaved options of the outgoing pack, updates `s.horizon.shader_pack`, and returns the
+    /// events the screen emits.
+    pub fn pick_shader_pack(&mut self, s: &mut Settings, key: String) -> Vec<Event> {
+        self.shader.screen.pick_pack(s, key)
     }
     /// A controller's or the keyboard's focus landed on `rect`: a row of a shell screen's list
     /// that is partly hidden scrolls all into view. How far it moved down, when it moved.
@@ -3104,7 +3126,9 @@ impl OptionsUi {
             }
         }
     }
-    /// A section heading of a list (`Row::Header`, `Row::Heading`), at `y`.
+    /// `OptionsList.addHeader` (and `KeyBindsList.CategoryEntry`): a section
+    /// heading of a list (`Row::Header`, `Row::Heading`), at `y` — a
+    /// focusable text widget, centred, 18 tall with its top padding.
     fn heading_row(&self, out: &mut Vec<Widget>, label: Text, y: &mut f32, w: f32, top: f32) {
         let padding = if *y + self.scroll <= top + 2.0 {
             0.0
@@ -3118,14 +3142,11 @@ impl OptionsUi {
         });
         out.push(Widget {
             x: 0.0,
-            y: *y + 2.0 + padding + 4.0,
+            y: *y + 2.0 + padding,
             w,
-            h: 9.0,
-            kind: WKind::Text {
-                text: label,
-                color: u32::MAX,
-                centered: true,
-            },
+            // The widget's rect: 4 pixels of padding round the 9-tall text.
+            h: 17.0,
+            kind: WKind::Header { text: label },
             list: false,
             row: 0,
         });
@@ -4412,6 +4433,7 @@ impl OptionsUi {
             match &wd.kind {
                 WKind::Button { active: true, .. }
                 | WKind::Slider { .. }
+                | WKind::Header { .. }
                 | WKind::LanguageRow { .. } => {
                     focusables.push((focus_id(i, wd), [wd.x, wd.y, wd.w, wd.h], wd.list));
                 }
@@ -4559,6 +4581,17 @@ impl OptionsUi {
                     return events;
                 }
                 Some(FocusId::Act(act)) => {
+                    // A retained focus can name a button Reset All (or a
+                    // per-row Reset) made inactive since: it is no longer
+                    // among the focusable (active) widgets, so Enter must
+                    // not dispatch it, as the mouse path already refuses
+                    // inactive buttons.
+                    if !focusables
+                        .iter()
+                        .any(|(id, ..)| matches!(id, FocusId::Act(a) if a == act))
+                    {
+                        return Vec::new();
+                    }
                     let mut events = vec![Event::ButtonClick];
                     let act = act.clone();
                     match act {
@@ -5396,7 +5429,8 @@ mod tests {
                     match w.kind {
                         WKind::Button { label: t, .. }
                         | WKind::Slider { label: t, .. }
-                        | WKind::Text { text: t, .. } => texts.push(t.plain()),
+                        | WKind::Text { text: t, .. }
+                        | WKind::Header { text: t } => texts.push(t.plain()),
                         _ => {}
                     }
                 }
@@ -6609,6 +6643,18 @@ mod tests {
             Opt::MenuBlur.tooltip_key(&s),
             "options.accessibility.menu_background_blurriness.tooltip"
         );
+        // `MusicToastDisplayState`: a tooltip per value.
+        for (value, name) in ["never", "pauseMenu", "pauseMenuAndToast"]
+            .iter()
+            .enumerate()
+        {
+            s.file
+                .set("musicToast", crate::options_file::V::Int(value as i32));
+            assert_eq!(
+                Opt::MusicToast.tooltip_key(&s),
+                format!("options.musicToast.{name}.tooltip")
+            );
+        }
     }
 
     #[test]
@@ -7752,6 +7798,207 @@ mod tests {
     }
 
     #[test]
+    fn reset_all_is_active_only_after_a_binding_moves() {
+        // `KeyBindsScreen.extractRenderState`: Reset All is active only while
+        // a mapping differs from its default.
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.show(Page::KeyBinds);
+        let reset_all_active = |ui: &mut OptionsUi, s: &Settings| {
+            let (widgets, ..) = ui.layout(s, 480.0, 800.0);
+            widgets.iter().any(|w| {
+                matches!(
+                    &w.kind,
+                    WKind::Button {
+                        act: Act::ResetKeys,
+                        active: true,
+                        ..
+                    }
+                )
+            })
+        };
+        assert!(!reset_all_active(&mut ui, &s), "at the defaults, inactive");
+        s.keys.set("key.jump", "key.keyboard.z");
+        assert!(
+            reset_all_active(&mut ui, &s),
+            "a moved binding activates it"
+        );
+        s.reset_bindings();
+        assert!(
+            !reset_all_active(&mut ui, &s),
+            "back at the defaults, inactive"
+        );
+        // Reset All also clears the native mods' bindings, so one of those
+        // differing from its registered default (key, or modifiers alone)
+        // activates it too.
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "sample".into(),
+            title: "Sample".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(crate::mod_list::NativePage {
+                mappings: vec![crate::mod_list::KeyMapping {
+                    id: "zoom".into(),
+                    label: "controls.reset".into(),
+                    category: "controls.keybinds.title".into(),
+                    key: "key.keyboard.z".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        });
+        assert!(
+            !reset_all_active(&mut ui, &s),
+            "a mod mapping at its registered default leaves it inactive"
+        );
+        s.mods.set_binding("sample", "zoom", "key.keyboard.z", 1);
+        assert!(
+            reset_all_active(&mut ui, &s),
+            "a mod mapping differing only in modifiers activates it"
+        );
+        s.mods.set_binding("sample", "zoom", "key.keyboard.x", 0);
+        assert!(
+            reset_all_active(&mut ui, &s),
+            "a moved mod mapping activates it"
+        );
+        s.mods.keys.clear();
+        assert!(
+            !reset_all_active(&mut ui, &s),
+            "mod bindings cleared: inactive again"
+        );
+    }
+
+    #[test]
+    fn enter_does_not_redispatch_a_reset_all_made_inactive() {
+        // The first Enter resets and disables Reset All but keeps its
+        // focus; a second Enter must not dispatch the inactive button.
+        use winit::keyboard::KeyCode;
+        let atlas = atlas();
+        let mut s = Settings::default();
+        s.keys.set("key.jump", "key.keyboard.z");
+        let mut ui = OptionsUi::default();
+        ui.show(Page::KeyBinds);
+        let _ = ui.layout(&s, 480.0, 800.0);
+        ui.focus = Some(FocusId::Act(Act::ResetKeys));
+        let events = ui.key(&mut s, &atlas, KeyCode::Enter, None);
+        assert!(
+            events.contains(&Event::ButtonClick) && events.contains(&Event::Changed),
+            "the first Enter resets: {events:?}"
+        );
+        assert!(s.keys.is_default("key.jump"), "the binding was reset");
+        let events = ui.key(&mut s, &atlas, KeyCode::Enter, None);
+        assert!(
+            events.is_empty(),
+            "the second Enter dispatches nothing: {events:?}"
+        );
+    }
+
+    #[test]
+    fn tab_reaches_a_section_header() {
+        // `OptionsList.addHeader`'s `FocusableTextWidget` is a child of the
+        // list entry: keyboard focus lands on it between the options.
+        use winit::keyboard::KeyCode;
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.show(Page::Video);
+        let (widgets, ..) = ui.layout(&s, 480.0, 800.0);
+        assert!(
+            widgets
+                .iter()
+                .any(|w| matches!(w.kind, WKind::Header { .. })),
+            "the Video page has headers"
+        );
+        let mut saw_header = false;
+        for _ in 0..60 {
+            ui.key(&mut s, &atlas, KeyCode::Tab, None);
+            let (widgets, ..) = ui.layout(&s, 480.0, 800.0);
+            if let Some(FocusId::Index(i)) = ui.focus
+                && matches!(widgets.get(i).map(|w| &w.kind), Some(WKind::Header { .. }))
+            {
+                saw_header = true;
+                break;
+            }
+        }
+        assert!(saw_header, "Tab focus reaches a header widget");
+    }
+
+    #[test]
+    fn tab_reaches_a_keybinds_category_header() {
+        // `KeyBindsList.CategoryEntry` is the same `FocusableTextWidget` as
+        // `OptionsList.HeaderEntry`: in its 20-tall entry it is
+        // bottom-aligned in the content box (`getContentBottom()` is
+        // entryY+18), so the 17-tall widget sits at entry y+1 (its text,
+        // 4 down, at y+5).
+        use winit::keyboard::KeyCode;
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.show(Page::KeyBinds);
+        let (widgets, top, ..) = ui.layout(&s, 480.0, 8000.0);
+        let header = widgets
+            .iter()
+            .find(|w| matches!(w.kind, WKind::Header { .. }))
+            .expect("the vanilla categories are header widgets");
+        assert_eq!(header.y, top + 2.0 + 1.0);
+        assert_eq!(header.h, 17.0);
+        let mut saw_header = false;
+        for _ in 0..60 {
+            ui.key(&mut s, &atlas, KeyCode::Tab, None);
+            let (widgets, ..) = ui.layout(&s, 480.0, 8000.0);
+            if let Some(FocusId::Index(i)) = ui.focus
+                && matches!(widgets.get(i).map(|w| &w.kind), Some(WKind::Header { .. }))
+            {
+                saw_header = true;
+                break;
+            }
+        }
+        assert!(saw_header, "Tab focus reaches a category header");
+    }
+
+    #[test]
+    fn online_headers_register_as_keyboard_focus_targets() {
+        // The shared keyboard handler tabs through the last drawn frame's
+        // registered targets (`key_focus::drawn_targets`), not through this
+        // screen's own keys: a header registered only for narration is
+        // skipped wherever the handler takes Tab first (the Online page
+        // has an enabled Done). Drawing it must register its padded text
+        // rect as a target, and its focused fill must follow the focus.
+        let atlas = atlas();
+        let s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.show(Page::Online);
+        let mut batch = HudBatch::scratch([854, 480]);
+        let (widgets, ..) = ui.layout(&s, batch.width, batch.height);
+        let header = widgets
+            .iter()
+            .position(|w| matches!(w.kind, WKind::Header { .. }))
+            .expect("the Online page has headers");
+        let header_y = widgets[header].y;
+        ui.draw_test_frame(&s, NONE, &mut batch, &atlas, (-1.0, -1.0), &mut |_, _| {});
+        let unfocused = batch.vertices.len();
+        crate::widgets::end_frame(21709);
+        let targets = crate::widgets::last_targets();
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.kind == crate::widgets::Kind::Button
+                    && t.rect[3] == 17.0
+                    && (t.rect[1] - header_y).abs() < 0.5),
+            "a header target at the header's row: {targets:?}"
+        );
+        ui.focus = Some(FocusId::Index(header));
+        let mut focused = HudBatch::scratch([854, 480]);
+        ui.draw_test_frame(&s, NONE, &mut focused, &atlas, (-1.0, -1.0), &mut |_, _| {});
+        assert!(
+            focused.vertices.len() > unfocused,
+            "focused header draws its fill ({} vs {unfocused})",
+            focused.vertices.len()
+        );
+    }
+
+    #[test]
     fn classic_pages_without_overflow_do_not_scroll() {
         let s = Settings::default();
         for page in [Page::Main, Page::Font, Page::Mouse] {
@@ -8115,6 +8362,24 @@ mod tests {
             rows.iter().any(|r| matches!(r, Row::Big(Opt::SoundDevice))),
             "Sound page should contain Row::Big(Opt::SoundDevice)"
         );
+        // The output is P1's: another splitscreen player's row is greyed.
+        for guest in [false, true] {
+            ui.split_guest = guest;
+            ui.set_split_output("P1's Speakers");
+            s.sound_device = "Own Headphones".into();
+            let (widgets, ..) = ui.layout(&s, 480.0, 480.0);
+            let row = widgets.iter().find_map(|widget| match &widget.kind {
+                WKind::Button {
+                    act: Act::Cycle(Opt::SoundDevice),
+                    active,
+                    label,
+                    ..
+                } => Some((*active, format!("{label:?}").contains("P1's Speakers"))),
+                _ => None,
+            });
+            assert_eq!(row, Some((!guest, guest)));
+        }
+        s.sound_device.clear();
         assert_eq!(s.sound_device, "");
         let devices = crate::audio::output_devices();
         let count = 1 + devices.len();

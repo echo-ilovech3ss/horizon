@@ -288,6 +288,11 @@ fn horizon_material_solid_sampled(in: HorizonMaterialOut, multisampled: bool) ->
     return HorizonMaterialMsaa(vec4(0.0), vec4(0u), coverage);
 }
 @fragment fn horizon_material_fs_translucent(in: HorizonMaterialOut) -> @location(0) vec4<f32> {
+    // Under `coverage = engine` the texture's alpha cuts: before the material, which would shade
+    // the texel for nothing.
+    if !horizon_material_coverage_pack && horizon_terrain_sprite(in.uv, in.layer & 0x7fffu).a < 0.01 {
+        discard;
+    }
     let color = horizon_material_faded(in, horizon_material_color(in, true));
     if !horizon_material_covers(in, color, 0.01) { discard; }
     return horizon_material_fogged(color, in.spherical, in.cylindrical);
@@ -476,13 +481,13 @@ pub(super) fn terrain_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 }
 
 /// terrain.wgsl's terrain section (its globals, bindings, sampling, lighting and fog), with
-/// every name it declares prefixed.
+/// every name it declares prefixed, and the world warp's functions it calls.
 fn vanilla_terrain() -> String {
-    prefixed(
+    super::world_warp::with_warp(&prefixed(
         &(super::wgsl_prefix::HDR_LIGHT.to_owned()
             + section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)")),
         PREFIX,
-    )
+    ))
 }
 
 /// The function `name(layer)`, the value of each sprite layer in `table` and 0 for the rest:
@@ -2349,9 +2354,11 @@ struct TestOut {{
 "
             )
         };
-        let engine = super::super::wgsl_prefix::HDR_LIGHT.to_owned()
-            + section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)")
-            + &entries("");
+        let engine = super::super::world_warp::with_warp(
+            &(super::super::wgsl_prefix::HDR_LIGHT.to_owned()
+                + section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)")
+                + &entries("")),
+        );
         let stage = stage(
             "override gain: f32 = 1.0;\n\
              fn material(input: MaterialInput) -> Surface { return Surface(input.albedo * gain); }\n",

@@ -55,6 +55,11 @@ impl Game<'_> {
     /// (`arrivals::StopWait`), every login refused, the server ticking on. A second `stop` ends the
     /// wait; a second signal ends the process (`horizon_threads::catch_stop_signals`).
     pub(super) fn stop_now(&mut self, state: &super::ServerState) -> bool {
+        // A panic on another thread ends the process once this run has saved
+        // (`dedicated::EmergencyStop`): no transfer wait holds it back.
+        if self.stopped_by_a_crash() {
+            return true;
+        }
         let asked = std::mem::take(&mut state.lists.lock().unwrap().stop);
         let stop = asked || horizon_threads::stop_requests() > 0;
         let Some(host) = self.lan.as_mut() else {
@@ -374,7 +379,7 @@ impl Game<'_> {
         // The menu closes in the player's own level, as when it leaves (`game/network/lan/mod.rs`'s close of
         // every guest): a chest's lid, a villager's trade and a dropped cursor stack belong there.
         let back = self.dim;
-        let level = Dim::from_id(&host.hub.guests[i].dimension);
+        let level = Dim::from_name(host.hub.guests[i].dimension);
         if let Err(e) = self.enter_level(level) {
             return json!({ "error": format!("the player's level could not be opened: {e}") });
         }

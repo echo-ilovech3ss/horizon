@@ -107,7 +107,9 @@ pub fn par_chunks_mut_with<T: Send>(
     let pending: std::sync::Mutex<Vec<&mut [T]>> =
         std::sync::Mutex::new(items.chunks_mut(chunk).collect());
     let work = || {
-        while let Some(slice) = pending.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        loop {
+            let next = pending.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let Some(slice) = next else { break };
             f(slice);
         }
     };
@@ -152,6 +154,37 @@ mod par_chunks_tests {
             );
             assert_eq!(items, (1..=10_000).collect::<Vec<_>>(), "{parallel}");
         }
+    }
+
+    #[test]
+    fn two_chunk_callbacks_can_run_at_the_same_time() {
+        let mut items = [0, 0];
+        let entered = std::sync::Mutex::new(0);
+        let ready = std::sync::Condvar::new();
+
+        par_chunks_mut_with(
+            &mut items,
+            1,
+            |chunk| {
+                let mut count = entered.lock().unwrap();
+                *count += 1;
+                ready.notify_all();
+                // Let a broken serial path time out instead of hanging the test.
+                let (count, _) = ready
+                    .wait_timeout_while(count, std::time::Duration::from_secs(5), |count| {
+                        *count < 2
+                    })
+                    .unwrap();
+                chunk[0] = *count;
+            },
+            true,
+        );
+
+        assert_eq!(
+            items,
+            [2, 2],
+            "one callback finished before the other entered"
+        );
     }
 
     /// A slice one chunk long never starts a helper, whichever way it is

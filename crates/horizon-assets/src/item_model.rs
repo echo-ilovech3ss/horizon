@@ -1068,7 +1068,7 @@ impl NumericProperty {
 
 /// The item components a stack carries: a prototype plus an explicit patch
 /// (`None` removes a prototype component).
-pub type Components = BTreeMap<String, Value>;
+pub type Components = serde_json::Map<String, Value>;
 
 /// A stack's components read in place: its patch first, then its item's defaults. Reading one copies
 /// nothing, where [`ItemModels::components`] clones the defaults for a stack with a patch (an enchanted
@@ -1367,15 +1367,22 @@ pub struct ResolvedItem {
 #[derive(Default)]
 pub struct ItemModels {
     pub definitions: BTreeMap<String, ClientItem>,
-    pub prototypes: Arc<BTreeMap<String, Components>>,
+    pub prototypes: Arc<BTreeMap<String, Value>>,
 }
 
 impl ItemModels {
+    fn prototype(&self, item: &str) -> &Components {
+        static NONE: std::sync::LazyLock<Components> = std::sync::LazyLock::new(Components::new);
+        self.prototypes
+            .get(item)
+            .and_then(Value::as_object)
+            .unwrap_or(&NONE)
+    }
+
     /// The stack's components: its item's defaults with the stack's patch on top. A stack
     /// with no patch (most stacks a screen draws) borrows the defaults instead of copying them.
     pub fn components(&self, stack: &StackView) -> std::borrow::Cow<'_, Components> {
-        static NONE: Components = BTreeMap::new();
-        let prototype = self.prototypes.get(&stack.item).unwrap_or(&NONE);
+        let prototype = self.prototype(&stack.item);
         if stack.patch.is_empty() {
             return std::borrow::Cow::Borrowed(prototype);
         }
@@ -1383,9 +1390,8 @@ impl ItemModels {
     }
     /// The stack's components, read in place (see [`ComponentsView`]).
     pub fn components_view<'a>(&'a self, stack: &'a StackView) -> ComponentsView<'a> {
-        static NONE: Components = BTreeMap::new();
         ComponentsView {
-            prototype: self.prototypes.get(&stack.item).unwrap_or(&NONE),
+            prototype: self.prototype(&stack.item),
             patch: &stack.patch,
         }
     }
@@ -1435,7 +1441,7 @@ impl ItemModels {
         if item == "minecraft:air" {
             return None;
         }
-        let prototype = self.prototypes.get(item)?;
+        let prototype = self.prototypes.get(item)?.as_object()?;
         if prototype_has_foil(item, prototype) {
             return None;
         }

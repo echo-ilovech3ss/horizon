@@ -48,8 +48,7 @@ impl Game<'_> {
     pub(super) fn tnt_prime_allowed(&mut self, pos: BlockPos) -> bool {
         let mut cancel = false;
         self.native_tnt_primed(self.lan_acting_uuid, [pos.x, pos.y, pos.z], &mut cancel);
-        // `TntBlock.prime` leaves the block alone with `tnt_explodes` off, for
-        // redstone, fire and an unstable block breaking alike.
+        // `TntBlock.prime` lights no fuse with `tnt_explodes` off.
         !cancel
             && self
                 .ui
@@ -76,7 +75,9 @@ impl Game<'_> {
     }
 
     /// Primes TNT a level event announced, or, when the mods refuse, puts
-    /// back the block the fire or signal had already taken out.
+    /// back the block the fire, signal or break had already taken out. With
+    /// `tnt_explodes` off the level announces no prime (`Sim::prime_tnt`), so
+    /// burnt or broken TNT stays gone as in vanilla.
     #[allow(dead_code)] // mod-facing signature; the game path uses _checked
     pub(super) fn prime_tnt_event(&mut self, pos: BlockPos, rot: f64) {
         if self.tnt_prime_allowed(pos) {

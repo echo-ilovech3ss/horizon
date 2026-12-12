@@ -125,7 +125,8 @@ impl SlotDisplay {
     }
 
     /// Whether this shows an item `has` rejects: a recipe holding one cannot be written for a client that
-    /// lacks the item (a list of items counts when none of them is one the client has).
+    /// lacks the item (a list of items, or a composite of displays, counts when none of its alternatives is
+    /// one the client has).
     pub fn lacks_item(&self, has: &dyn Fn(i32) -> bool) -> bool {
         match self {
             Self::Empty | Self::AnyFuel | Self::Tag(HolderSet::Tag(_)) => false,
@@ -145,7 +146,33 @@ impl SlotDisplay {
                 input: a,
                 remainder: b,
             } => a.lacks_item(has) || b.lacks_item(has),
-            Self::Composite(list) => list.iter().any(|d| d.lacks_item(has)),
+            Self::Composite(list) => !list.is_empty() && list.iter().all(|d| d.lacks_item(has)),
+        }
+    }
+
+    /// Drops the alternatives of every composite that show an item `has` rejects, so the display can be
+    /// written for a client that lacks them ([`Self::lacks_item`] says whether anything is left to show).
+    pub fn retain_available(&mut self, has: &dyn Fn(i32) -> bool) {
+        match self {
+            Self::Composite(list) => {
+                list.retain(|d| !d.lacks_item(has));
+                list.iter_mut().for_each(|d| d.retain_available(has));
+            }
+            Self::WithAnyPotion(d) | Self::OnlyWithComponent(d, _) => d.retain_available(has),
+            Self::Dyed { dye: a, target: b }
+            | Self::SmithingTrim {
+                base: a,
+                material: b,
+                ..
+            }
+            | Self::WithRemainder {
+                input: a,
+                remainder: b,
+            } => {
+                a.retain_available(has);
+                b.retain_available(has);
+            }
+            _ => {}
         }
     }
 
@@ -156,7 +183,14 @@ impl SlotDisplay {
         if depth > MAX_DEPTH {
             return Err(crate::Error::new("slot displays nest too deep"));
         }
-        let inner = |r: &mut Reader| Self::read_at(r, depth + 1).map(Box::new);
+        // Each boxed child is charged like a counted element before it is allocated:
+        // a composite of depth-bounded `Dyed` trees fits the compressed frame limit in
+        // far more boxes than the packet budget holds (the inline composite elements
+        // are charged by their `vec_for` instead, so they are not counted twice).
+        let inner = |r: &mut Reader| {
+            r.charge(size_of::<Self>())?;
+            Self::read_at(r, depth + 1).map(Box::new)
+        };
         Ok(match crate::adapter::ids::slot_display(r.varint()?) {
             0 => Self::Empty,
             1 => Self::AnyFuel,
@@ -222,8 +256,9 @@ impl SlotDisplay {
             },
             10 => {
                 let n = r.count(r.remaining())?;
-                let mut out = Vec::with_capacity(n.min(256));
+                let mut out = r.vec_for(n)?;
                 for _ in 0..n {
+                    Reader::grow_charged(&mut out, n);
                     out.push(Self::read_at(r, depth + 1)?);
                 }
                 Self::Composite(out)
@@ -363,8 +398,9 @@ impl SlotDisplay {
 
 fn read_list(r: &mut Reader) -> Result<Vec<SlotDisplay>> {
     let n = r.count(r.remaining())?;
-    let mut out = Vec::with_capacity(n.min(256));
+    let mut out = r.vec_for(n)?;
     for _ in 0..n {
+        Reader::grow_charged(&mut out, n);
         out.push(SlotDisplay::read(r)?);
     }
     Ok(out)
@@ -445,6 +481,50 @@ impl RecipeDisplay {
                 result,
                 station,
             } => any(&[template, base, addition, result, station]),
+        }
+    }
+    /// [`SlotDisplay::retain_available`] on every slot of this recipe.
+    pub fn retain_available(&mut self, has: &dyn Fn(i32) -> bool) {
+        let mut each = |d: &mut SlotDisplay| d.retain_available(has);
+        match self {
+            Self::Shapeless {
+                ingredients,
+                result,
+                station,
+            }
+            | Self::Shaped {
+                ingredients,
+                result,
+                station,
+                ..
+            } => {
+                ingredients.iter_mut().for_each(&mut each);
+                each(result);
+                each(station);
+            }
+            Self::Furnace {
+                ingredient,
+                fuel,
+                result,
+                station,
+                ..
+            } => [ingredient, fuel, result, station]
+                .into_iter()
+                .for_each(each),
+            Self::Stonecutter {
+                input,
+                result,
+                station,
+            } => [input, result, station].into_iter().for_each(each),
+            Self::Smithing {
+                template,
+                base,
+                addition,
+                result,
+                station,
+            } => [template, base, addition, result, station]
+                .into_iter()
+                .for_each(each),
         }
     }
     pub fn result(&self) -> &SlotDisplay {
@@ -603,8 +683,9 @@ impl RecipeBookEntry {
         let category = r.varint()?;
         let requirements = if r.bool()? {
             let k = r.count(r.remaining())?;
-            let mut list = Vec::with_capacity(k.min(64));
+            let mut list = r.vec_for(k)?;
             for _ in 0..k {
+                Reader::grow_charged(&mut list, k);
                 list.push(HolderSet::read(r)?);
             }
             Some(list)
@@ -624,8 +705,9 @@ impl RecipeBookEntry {
 impl Codec<RecipeBookAdd> for RecipeBookAdd {
     fn read(r: &mut Reader) -> Result<Self> {
         let n = r.count(r.remaining())?;
-        let mut entries = Vec::with_capacity(n.min(4096));
+        let mut entries = r.vec_for(n)?;
         for _ in 0..n {
+            Reader::grow_charged(&mut entries, n);
             entries.push(RecipeBookEntry::read(r)?);
         }
         Ok(Self {
@@ -659,9 +741,12 @@ pub struct RecipeBookRemove {
 impl Codec<RecipeBookRemove> for RecipeBookRemove {
     fn read(r: &mut Reader) -> Result<Self> {
         let n = r.count(r.remaining())?;
-        Ok(Self {
-            ids: (0..n).map(|_| r.varint()).collect::<Result<_>>()?,
-        })
+        let mut ids = r.vec_for(n)?;
+        for _ in 0..n {
+            Reader::grow_charged(&mut ids, n);
+            ids.push(r.varint()?);
+        }
+        Ok(Self { ids })
     }
     fn write(v: &Self, w: &mut Writer) {
         w.varint(v.ids.len() as i32);
@@ -1140,5 +1225,16 @@ mod tests {
             HolderSet::Items(vec![stick, apple])
         );
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn a_composite_is_unavailable_only_when_every_alternative_is() {
+        let has = |id: i32| id == 2;
+        let mut mixed = SlotDisplay::Composite(vec![SlotDisplay::Item(1), SlotDisplay::Item(2)]);
+        assert!(!mixed.lacks_item(&has));
+        mixed.retain_available(&has);
+        assert_eq!(mixed, SlotDisplay::Composite(vec![SlotDisplay::Item(2)]));
+        let none = SlotDisplay::Composite(vec![SlotDisplay::Item(1), SlotDisplay::Item(3)]);
+        assert!(none.lacks_item(&has));
     }
 }

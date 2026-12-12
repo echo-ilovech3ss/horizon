@@ -8,7 +8,6 @@ use horizon_client::{
     hud::{EndPortalFill, HudBatch},
     win_screen::{Key, WinScreen},
 };
-use std::time::Instant;
 use winit::{
     event::{ElementState, KeyEvent},
     keyboard::{KeyCode, PhysicalKey},
@@ -27,8 +26,6 @@ pub(super) enum Finish {
 pub(super) struct Win {
     screen: WinScreen,
     finish: Finish,
-    /// The last drawn frame, for the scroll's game-time delta.
-    frame: Instant,
 }
 impl Game<'_> {
     pub(super) fn open_win_screen(&mut self, poem: bool, finish: Finish) {
@@ -38,11 +35,7 @@ impl Game<'_> {
             &self.options.player_name(),
             &self.gui.atlas.font,
         );
-        self.win = Some(Win {
-            screen,
-            finish,
-            frame: Instant::now(),
-        });
+        self.win = Some(Win { screen, finish });
         self.keys.clear();
         self.set_screen(Screen::Win);
         self.capture(false);
@@ -64,11 +57,10 @@ impl Game<'_> {
             return;
         };
         horizon_client::widgets::begin_screen(|| win.screen.screen_info());
-        let now = Instant::now();
-        // DeltaTracker.getGameTimeDeltaTicks: the frame's length in ticks.
-        let delta_ticks =
-            now.duration_since(win.frame).as_secs_f32() / self.clock.tick_duration().as_secs_f32();
-        win.frame = now;
+        // `Gui.extractRenderState`'s screen delta (`WinScreen.scroll +=
+        // a * scrollSpeed`): the frame's length in game ticks at the
+        // level's tick rate, not wall seconds.
+        let delta_ticks = self.clock.game_time_delta_ticks();
         let sprite = |n: &str| {
             self.gui
                 .atlas
@@ -143,5 +135,31 @@ impl Game<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `WinScreen.scroll += a * scrollSpeed` with `a` the
+    /// `getGameTimeDeltaTicks` of the frame (125 ms at a 100 ms tick
+    /// target is 1.25 ticks), not wall seconds or the frame's other
+    /// elapsed measure.
+    #[test]
+    #[ignore = "daily"]
+    fn win_scroll_advances_by_the_clocks_delta_ticks() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.open_win_screen(true, super::Finish::Closed);
+            assert_eq!(game.win.as_ref().unwrap().screen.scroll(), 0.0);
+            game.clock.reset();
+            assert_eq!(
+                game.clock
+                    .advance(std::time::Duration::from_millis(125), 100.0),
+                1
+            );
+            game.frame_ticks = 99.0;
+            let mut batch = horizon_client::hud::HudBatch::scratch([320, 240]);
+            game.draw_win_screen(&mut batch);
+            assert_eq!(game.win.as_ref().unwrap().screen.scroll(), 1.25 * 0.5);
+        });
     }
 }

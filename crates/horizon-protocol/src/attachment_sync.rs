@@ -111,23 +111,27 @@ pub fn decode(data: &[u8]) -> Result<Message> {
         kind => return Err(Error::new(format!("attachment sync: holder kind {kind}"))),
     };
     let replace = r.bool()?;
-    let max = r.remaining();
-    let changes = (0..r.count(max)?)
-        .map(|_| {
-            let namespace = r.string(MAX_NAME)?;
-            let name = r.string(MAX_NAME)?;
-            let value = match r.nbt_within(value_limits())? {
-                Tag::Compound(value) => Some(value),
-                Tag::End => None,
-                _ => return Err(Error::new("attachment sync: value is not a compound")),
-            };
-            Ok(AttachmentSync {
-                namespace: namespace.as_str().into(),
-                name: name.as_str().into(),
-                value,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // Charged like every other counted collection (`Reader::vec_for`): a change is
+    // at least 3 wire bytes and empty names/`End` values charge ~0 on their own, so
+    // an uncharged Vec of them could expand past `MAX_PACKET_HEAP` (the channel is
+    // exempt from the 1 MiB clientbound payload cap).
+    let n = r.count(r.remaining())?;
+    let mut changes = r.vec_for(n)?;
+    for _ in 0..n {
+        let namespace = r.string(MAX_NAME)?;
+        let name = r.string(MAX_NAME)?;
+        let value = match r.nbt_within(value_limits())? {
+            Tag::Compound(value) => Some(value),
+            Tag::End => None,
+            _ => return Err(Error::new("attachment sync: value is not a compound")),
+        };
+        Reader::grow_charged(&mut changes, n);
+        changes.push(AttachmentSync {
+            namespace: namespace.as_str().into(),
+            name: name.as_str().into(),
+            value,
+        });
+    }
     if r.remaining() > 0 {
         return Err(Error::new("attachment sync: trailing bytes"));
     }
@@ -189,6 +193,25 @@ mod tests {
         payload.push(0);
         assert!(decode(&payload).is_err(), "trailing bytes");
         assert!(decode(&[5, 0, 0]).is_err(), "unknown holder kind");
+    }
+
+    #[test]
+    fn a_body_claiming_changes_past_the_packet_budget_is_refused_at_the_count() {
+        use crate::buf::MAX_PACKET_HEAP;
+        // Level holder (kind 4), not replaced, then a count of empty changes
+        // (empty namespace, empty name, `End` value: 3 zero bytes each) one past
+        // what the storage charge holds. Refused at the count, before any change
+        // is read or allocated, in the `decode_budget.rs` style.
+        let past = MAX_PACKET_HEAP / size_of::<AttachmentSync>() + 1;
+        let mut w = Writer::new();
+        w.bytes(&[4, 0]);
+        w.varint(past as i32);
+        w.data.resize(w.data.len() + past * 3, 0);
+        let error = decode(&w.data).unwrap_err();
+        assert!(
+            error.to_string().contains("decodes to more than"),
+            "refused for a reason other than the budget: {error}"
+        );
     }
 
     #[test]

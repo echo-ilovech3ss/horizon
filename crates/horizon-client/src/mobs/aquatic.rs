@@ -1079,9 +1079,19 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     let amp = if m.fluids.in_water { 1.0 } else { 1.5 };
     match m.species() {
         S::Squid | S::GlowSquid => {
+            const TENTACLES: [&str; 8] = [
+                "tentacle0",
+                "tentacle1",
+                "tentacle2",
+                "tentacle3",
+                "tentacle4",
+                "tentacle5",
+                "tentacle6",
+                "tentacle7",
+            ];
             let angle = m.anim.lerp(TENTACLE_ANGLE, s.partial);
-            for i in 0..8 {
-                p.xrot(&format!("tentacle{i}"), angle);
+            for name in TENTACLES {
+                p.xrot(name, angle);
             }
         }
         S::Cod => p.yrot("tail_fin", -amp * 0.45 * (0.6 * s.age).msin()),

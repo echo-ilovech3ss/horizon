@@ -14,6 +14,7 @@ pub use beardifier::{
     TerrainAdjustment, TerrainKernel,
 };
 mod cache;
+mod cells;
 mod world_fields;
 pub use world_fields::{
     BlendDensitySampler, ContextBoundSampler, DensityBlender, EmptyBlender, WorldField, WorldFields,
@@ -91,6 +92,7 @@ impl std::error::Error for SampleError {}
 #[derive(Debug, Default)]
 pub struct SamplerContext {
     scratch: Vec<Vec<f32>>,
+    tiles: Option<cells::Tiles>,
     cache_buffers: Vec<Vec<f32>>,
     caches: Option<Vec<cache::CacheCell>>,
     fields: WorldFields,
@@ -163,7 +165,45 @@ impl SamplerContext {
     }
 }
 
+/// Per-query results of [`DensitySampler::cell_range`], keyed by sampler
+/// identity. One query covers one cell under an unchanging context, so the
+/// memo is created fresh for each query and dropped with it: a result from
+/// before interpolation corners were captured can never be reused after.
+pub type CellRangeMemo = crate::fast_hash::FxHashMap<usize, Option<Interval>>;
+
 pub trait DensitySampler: std::fmt::Debug + Send + Sync {
+    /// Bound a terrain cell. None rejects tiling the graph. NAI keeps the
+    /// cell on the bulk path. Before capture every child must be checked.
+    /// Children are reached through [`Self::cell_range_shared`], adding
+    /// `memo` to every entry in the graph.
+    fn cell_range(
+        &self,
+        _context: &SamplerContext,
+        _cell: DensityVolume,
+        _memo: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        None
+    }
+    /// [`Self::cell_range`] with each distinct sampler evaluated at most
+    /// once per query. A sampler shared by several parents (the same `Arc`
+    /// reached along several paths) is otherwise re-walked on every path,
+    /// which turns a shared subgraph into a tree and can cost exponential
+    /// time in the sharing depth. Composite samplers must route child
+    /// queries through this helper instead of calling `cell_range`.
+    fn cell_range_shared(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        memo: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        let key = std::ptr::from_ref(self) as *const () as usize;
+        if let Some(range) = memo.get(&key) {
+            return *range;
+        }
+        let range = self.cell_range(context, cell, memo);
+        memo.insert(key, range);
+        range
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -301,6 +341,15 @@ fn visit(
 #[derive(Clone, Copy, Debug)]
 pub struct ConstantSampler(pub f32);
 impl DensitySampler for ConstantSampler {
+    fn cell_range(
+        &self,
+        _: &SamplerContext,
+        _: DensityVolume,
+        _: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        Some(Interval::exact(self.0).ok()?.widened())
+    }
+
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(Vec::new())
     }
@@ -384,6 +433,26 @@ impl GradientSampler {
     }
 }
 impl DensitySampler for GradientSampler {
+    fn cell_range(
+        &self,
+        _: &SamplerContext,
+        cell: DensityVolume,
+        _: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        let axis = self.axis as usize;
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for i in 0..cell.sizes()[axis] {
+            let v = self.compute(cell.coordinate(axis, i)).ok()?;
+            if !v.is_finite() {
+                return Some(Interval::NAI);
+            }
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        Some(Interval::new(lo, hi).ok()?.widened())
+    }
+
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(Vec::new())
     }

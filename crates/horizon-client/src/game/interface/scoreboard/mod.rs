@@ -20,7 +20,7 @@ use horizon_client::{
 };
 use horizon_core::nbt::Tag;
 use horizon_protocol::packets::play::Clientbound;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[cfg(test)]
 mod tab_latency_tests;
@@ -760,7 +760,8 @@ impl Game<'_> {
             };
         }
         // One pass over the mobs, not one per mob.
-        let tame_owners: HashMap<u32, [i32; 4]> = self
+        // Keyed by ids and names: the fast hasher (these sets were the server's SipHash hot spot).
+        let tame_owners: horizon_client::fast_hash::FxHashMap<u32, [i32; 4]> = self
             .mobs
             .iter()
             .filter_map(|m| Some((m.id, tame_owner(m)?)))
@@ -770,11 +771,11 @@ impl Game<'_> {
         // are such texts are read once, and an entity none of them names, with no tame owner,
         // has no team: the answer `team_with_owner` gives, without formatting its name.
         let members: Vec<&str> = self.score.board.team_members().collect();
-        let uuids: std::collections::HashSet<[i32; 4]> = members
+        let uuids: horizon_client::fast_hash::FxHashSet<[i32; 4]> = members
             .iter()
             .filter_map(|m| uuid_from_text(m).filter(|u| uuid_text(*u) == *m))
             .collect();
-        let names: std::collections::HashSet<&str> = members.into_iter().collect();
+        let names: horizon_client::fast_hash::FxHashSet<&str> = members.into_iter().collect();
         horizon_client::mobs::Teams {
             player: self.player_team(),
             mobs: self
@@ -912,6 +913,17 @@ impl Game<'_> {
                         o.insert(key.into(), Comp::Array(list));
                     }
                 }
+                // `ComponentUtils.resolveStyle`: a `show_text` hover's
+                // contents resolve with the component's own context.
+                if let Some(Comp::Object(hover)) = o.get_mut("hover_event")
+                    && hover.get("action").and_then(Comp::as_str) == Some("show_text")
+                {
+                    for key in ["value", "contents"] {
+                        if let Some(value) = hover.remove(key) {
+                            hover.insert(key.to_owned(), self.resolve_component(value));
+                        }
+                    }
+                }
                 Comp::Object(o)
             }
             Comp::Array(list) => Comp::Array(
@@ -997,7 +1009,7 @@ impl Game<'_> {
 impl Game<'_> {
     /// Advance the skin slots to a new frame with what the last one drew, and
     /// store any finished skin downloads into the atlas.
-    pub(super) fn flush_skin_slots(&mut self) {
+    pub(super) fn flush_skin_atlas(&mut self) {
         let (ready, drawn) = {
             let mut downloads = self.skin_downloads.borrow_mut();
             (downloads.take_ready(), downloads.take_drawn())
@@ -1006,6 +1018,10 @@ impl Game<'_> {
         for (location, rgba) in ready {
             self.store_skin(location, rgba);
         }
+    }
+
+    pub(super) fn flush_skin_slots(&mut self) {
+        self.flush_skin_atlas();
         self.client_hooks_frame();
     }
     /// What `draw_tab_list` does for the world's skins, on a frame that

@@ -1948,6 +1948,10 @@ impl SoundEngine {
             backend.unpause(c);
         }
     }
+    /// Whether `pause_all_except`'s hold is still on (`resume` lifts it).
+    pub fn game_paused(&self) -> bool {
+        self.game_pause.is_some()
+    }
     /// Whether a client mod paused `source` (`pause_source`).
     pub fn source_paused(&self, source: usize) -> bool {
         self.paused_sources & source_bit(source) != 0

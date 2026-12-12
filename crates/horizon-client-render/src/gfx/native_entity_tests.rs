@@ -136,7 +136,7 @@ fn the_entries_around_a_stage_horizon_fogs_are_unchanged() {
     let engine = entries("");
     assert_eq!(
         format!("{:x}", Sha256::digest(&engine)),
-        "ebd9010e458b0a778bb0ba6852736233788906a4f7890e5160cc287375f51c5a"
+        "9b6787f05b322ad2241925203fc8edafa5ac40f2bee6d9269aad3ca258bb0f8d"
     );
     assert!(!engine.contains("vanilla_fog"));
     let own = entries(OWN_FOG);
@@ -360,7 +360,11 @@ fn a_pack_reads_the_light_source_tier_the_engine_s_look_reads() {
 /// HDR tier, `OIT_ENTITY`), so a quad drawn by Horizon's own pipelines reads as before.
 #[test]
 fn a_kind_keeps_clear_of_the_layers_other_bits() {
-    let kinds = [EntityKind::Entity, EntityKind::BlockEntity];
+    let kinds = [
+        EntityKind::Entity,
+        EntityKind::BlockEntity,
+        EntityKind::Item,
+    ];
     for kind in kinds {
         let bits = kind_bits(kind);
         assert_ne!(bits, 0);
@@ -378,13 +382,13 @@ fn quad(layer: u32) -> [Vertex; 4] {
 
 /// The kinds follow the game's runs through the sorted batch: an ordinary quad inside a run
 /// takes its kind; one before, between or after the runs takes none, whatever was drawn
-/// before it (an arrow after the last mob, a dragon after everything), and neither do the
-/// other materials' quads, in a run or not (a translucent item in a mob's hand). The frame
-/// after has none unless the game names its runs again.
+/// before it (an arrow after the last mob, a dragon after everything). A translucent item in a
+/// mob's hand, sorted out of the ordinary quads, takes the mob's kind too: the stage draws the
+/// translucent items. The frame after has none unless the game names its runs again.
 #[test]
 fn quads_take_the_kind_of_their_run() {
-    // Quads 0, 1, 3, 4 and 5 are ordinary; quad 2 is another material's (overlay 32, a
-    // translucent item's), sorted out of them though it lies in the entity's run.
+    // Quads 0, 1, 3, 4 and 5 are ordinary; quad 2 is a translucent item's (overlay 32),
+    // sorted out of them though it lies in the entity's run.
     let vertices: Vec<Vertex> = [0, 5, 32, 0, 7, 0].into_iter().flat_map(quad).collect();
     let mut batch = super::super::entity_batch::EntityBatch::default();
     batch.kinds.push(4..12, EntityKind::Entity);
@@ -396,10 +400,10 @@ fn quads_take_the_kind_of_their_run() {
         quads.map(|q| q[3].layer >> super::KIND_SHIFT & 7).collect()
     };
     // The ordinary quads lead the batch: 0, 1, 3, 4 and 5, then quad 2. Quad 4 follows the
-    // block entity's run and is in none.
-    assert_eq!(kinds(&mut batch), [0, 1, 2, 0, 1, 0]);
+    // block entity's run and is in none; quad 2 takes the entity's.
+    assert_eq!(kinds(&mut batch), [0, 1, 2, 0, 1, 1]);
     assert_eq!(batch.combined[4].layer & 0xffff, 5);
-    assert_eq!(batch.combined[20].layer, 32);
+    assert_eq!(batch.combined[20].layer & 0xffff, 32);
     assert_eq!(kinds(&mut batch), [0; 6]);
 }
 
@@ -428,6 +432,9 @@ fn the_entity_layer_s_quads_are_the_runs_through_the_sorting() {
         .collect();
     assert_eq!(marked, [true, false, false, false, true, true, false]);
     assert_eq!(batch.combined[12].layer & 0xffff, 32);
+    // The held translucent item has the mob's kind, for the stage, but stays out of the layer.
+    let item = batch.combined[12].layer >> super::KIND_SHIFT & 7;
+    assert_eq!(item, EntityKind::Entity as u32 + 1);
     assert_eq!(batch.ray_ranges, [(0, 3), (4, 3), (7, 0)]);
     // The bit keeps clear of the kind and of every bit the entity shaders read.
     let kind = batch.combined[20].layer >> super::KIND_SHIFT & 7;
@@ -443,6 +450,34 @@ fn the_entity_layer_s_quads_are_the_runs_through_the_sorting() {
             .combined
             .iter()
             .all(|v| v.layer & RAY_ENTITY_QUAD == 0)
+    );
+}
+
+/// A dropped item reaches the stage as its kind, opaque or translucent, and stays out of the ray
+/// scene's entity layer, which takes entities and block entities alone.
+#[test]
+fn items_take_their_kind_outside_the_entity_layer() {
+    use super::super::entity_batch::EntityBatch;
+    use horizon_shader_api::stages::RAY_ENTITY_QUAD;
+    // A mob (quad 0), an opaque item (1) and a translucent one (2, overlay 32).
+    let vertices: Vec<Vertex> = [0, 0, 32].into_iter().flat_map(quad).collect();
+    let mut batch = EntityBatch::default();
+    batch.kinds.push(0..4, EntityKind::Entity);
+    batch.kinds.push(4..12, EntityKind::Item);
+    batch.update(&vertices, &[], &[], &[], false);
+    let tags: Vec<(u32, bool)> = (batch.combined.chunks(4))
+        .map(|q| {
+            (
+                q[0].layer >> super::KIND_SHIFT & 7,
+                q[0].layer & RAY_ENTITY_QUAD != 0,
+            )
+        })
+        .collect();
+    let item = EntityKind::Item as u32 + 1;
+    assert_eq!(tags, [(1, true), (item, false), (item, false)]);
+    assert_eq!(
+        super::with_ray_layer(kind_bits(EntityKind::Item)),
+        kind_bits(EntityKind::Item)
     );
 }
 
@@ -763,4 +798,254 @@ fn an_entity_s_surface_is_present_where_its_depth_is() {
         assert_eq!(surfaces[n], [0.0; 4], "{name}: a texel no entity covers");
         eprintln!("{name}: every depth present");
     }
+}
+
+/// Under `[entity] coverage = "engine"`, a texel whose texture alpha times tint alpha is below
+/// 0.1 is discarded before the pack's `entity()` stage runs (so helper-demoted invocations perform
+/// no stage work or side effects). Under `"pack"` coverage, or for opaque texels, the stage runs.
+#[test]
+fn engine_coverage_discards_before_the_entity_stage_runs() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let instance = crate::gfx::test_gpu::instance();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        return;
+    };
+    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+    else {
+        return;
+    };
+    let entity = "fn entity(input: EntityInput) -> Surface {\n    \
+        return Surface(vec4<f32>(1.0, 0.0, 0.0, 1.0));\n}\n";
+    let base = shader(entity).replace(
+        "return Surface(vec4<f32>(1.0, 0.0, 0.0, 1.0));",
+        "atomicAdd(&test_stage_calls, 1u);\n    return Surface(vec4<f32>(1.0, 0.0, 0.0, 1.0));",
+    );
+    let source = base
+        + &format!(
+            "
+@group(2) @binding(0) var<storage, read_write> test_stage_calls: atomic<u32>;
+@vertex fn test_vs(@builtin(vertex_index) v: u32) -> horizon_entity_out {{
+    let layer = {kind}u;
+    var out = horizon_entity_vertex(vec3(0.0, 0.0, -2.0), vec2(0.5), layer, vec4(1.0),
+        vec4(240u), vec4(0.0, 1.0, 0.0, 1.0), vec2(0.0), (layer >> horizon_entity_kind_shift) & 7u);
+    out.clip = vec4(-0.5, 0.0, 0.5, 1.0);
+    return out;
+}}
+",
+            kind = kind_bits(EntityKind::Entity),
+        );
+    let entities = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &super::entity_entries(),
+    });
+    let counter_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let frame = super::super::native_post::NativeFrame::new(
+        &device,
+        None,
+        Vec::new(),
+        Default::default(),
+        None,
+        false,
+    );
+    let make_atlas = |alpha: u8| {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let pixels = [255u8, 255, 255, alpha].repeat(16);
+        queue.write_texture(
+            tex.as_image_copy(),
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+            tex.size(),
+        );
+        tex
+    };
+    let sampler = device.create_sampler(&Default::default());
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16384,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let counter = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let counter_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &counter_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: counter.as_entire_binding(),
+        }],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[
+            Some(&entities),
+            None,
+            Some(&counter_layout),
+            Some(&frame.layout),
+        ],
+        ..Default::default()
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
+    });
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+
+    let run = |pack_coverage: bool, atlas_alpha: u8| -> u32 {
+        let atlas = make_atlas(atlas_alpha);
+        let view = atlas.create_view(&Default::default());
+        let entries: Vec<_> = (0..=7)
+            .map(|binding| wgpu::BindGroupEntry {
+                binding,
+                resource: match binding {
+                    0 => uniform.as_entire_binding(),
+                    2 | 4 | 6 => wgpu::BindingResource::Sampler(&sampler),
+                    _ => wgpu::BindingResource::TextureView(&view),
+                },
+            })
+            .collect();
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &entities,
+            entries: &entries,
+        });
+        let constants = [
+            ("horizon_vanilla_HDR_WRITE_LIGHT", 0.0),
+            ("horizon_vanilla_FRAME_LINEAR", 0.0),
+            (
+                "horizon_entity_coverage_pack",
+                if pack_coverage { 1.0 } else { 0.0 },
+            ),
+        ];
+        let options = wgpu::PipelineCompilationOptions {
+            constants: &constants,
+            ..Default::default()
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("test_vs"),
+                compilation_options: options.clone(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::PointList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("horizon_entity_fs"),
+                compilation_options: options,
+                targets: &[Some(format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        queue.write_buffer(&counter, 0, &[0u8; 4]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(2, &counter_group, &[]);
+        pass.set_bind_group(3, &frame.group, &[]);
+        pass.draw(0..1, 0..1);
+        drop(pass);
+        encoder.copy_buffer_to_buffer(&counter, 0, &read, 0, 4);
+        queue.submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = read.slice(..).get_mapped_range().unwrap();
+        let calls = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        drop(bytes);
+        read.unmap();
+        calls
+    };
+
+    assert_eq!(
+        run(false, 0),
+        0,
+        "engine coverage must discard transparent texels before running entity()"
+    );
+    assert_eq!(
+        run(true, 0),
+        1,
+        "pack coverage still runs entity() on transparent texels"
+    );
+    assert_eq!(
+        run(false, 255),
+        1,
+        "engine coverage still runs entity() on opaque texels"
+    );
 }

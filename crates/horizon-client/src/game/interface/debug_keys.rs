@@ -602,10 +602,12 @@ impl Game<'_> {
                 .append(message),
         );
     }
-    /// `Minecraft.showDebugChat`: a client system message the narrator says.
+    /// `Minecraft.showDebugChat`: a client system message
+    /// (`ChatComponent.addClientSystemMessage`, `SYSTEM_CLIENT`, which the
+    /// Chat option never hides) the narrator says.
     fn show_debug_chat(&mut self, message: Text) {
         self.say_system_queued(&message);
-        self.system_message(message);
+        self.chat_line(message);
     }
     fn debug_feedback(&mut self, message: Text) {
         self.debug_decorated(YELLOW, message);
@@ -1059,14 +1061,34 @@ impl Game<'_> {
             // that its width and height describe.
             let b = m.bounds_at(Vec3::new(pos[0], pos[1], pos[2]));
             let (min, max) = (b.min_position(), b.max_position());
-            g.entity_box(
-                [min.x, min.y, min.z],
-                [max.x, max.y, max.z],
-                pos,
-                m.eye_height() as f32,
-                true,
+            // The slab under a rider: `vehicle.getPassengerRidingPosition(this)`
+            // plus this entity's trip offset, from the seat `positionRider`
+            // last put it on; half the narrower width, 0.0625 high.
+            let vehicle_slab =
+                m.extra
+                    .seat
+                    .filter(|s| m.extra.mount == Some(s.0))
+                    .map(|(_, y_off, vbox)| {
+                        let (vmin, vmax) = (vbox.min_position(), vbox.max_position());
+                        let riding = [
+                            (vmin.x + vmax.x) / 2.0 + (pos[0] - m.position.x),
+                            pos[1] + y_off,
+                            (vmin.z + vmax.z) / 2.0 + (pos[2] - m.position.z),
+                        ];
+                        (riding, (vmax.x - vmin.x) as f32, (max.x - min.x) as f32)
+                    });
+            g.show_hitboxes(&horizon_client::gizmos::HitboxView {
+                min: [min.x, min.y, min.z],
+                max: [max.x, max.y, max.z],
+                position: pos,
+                eye_height: m.eye_height() as f32,
+                living: true,
                 view,
-            );
+                server_entity: false,
+                delta_movement: [m.velocity.x, m.velocity.y, m.velocity.z],
+                vehicle_slab,
+                dragon_parts: &[],
+            });
         }
         for item in &self.dropped {
             let pos = [
@@ -1260,26 +1282,34 @@ impl Game<'_> {
         for c in &self.potions.clouds {
             g.hitbox(c.at, (c.radius * 2.0, 0.5), 0.425, false, (0.0, 0.0));
         }
-        // The dragon: 16 by 8, a living entity; its parts follow.
+        // The dragon: 16 by 8, a living entity; its parts follow
+        // (`EnderDragon.getSubEntities`, in `showHitboxes`' own order).
         if let Some(d) = self.dragon.as_ref() {
-            g.hitbox(
-                at(d.previous, d.position),
-                (16.0, 8.0),
-                6.8,
-                true,
-                (0.0, d.yaw),
-            );
-        }
-        // The dragon's parts.
-        for (id, b) in self.special_targets() {
-            if (super::dragon::SPECIAL..super::dragon::SPECIAL + 8).contains(&id) {
-                g.cuboid(
-                    [b.min(Axis::X), b.min(Axis::Y), b.min(Axis::Z)],
-                    [b.max(Axis::X), b.max(Axis::Y), b.max(Axis::Z)],
-                    horizon_client::gizmos::DRAGON_PART,
-                    horizon_client::gizmos::STROKE_WIDTH,
-                );
-            }
+            let pos = at(d.previous, d.position);
+            let parts: Vec<([f64; 3], [f64; 3])> = self
+                .special_targets()
+                .into_iter()
+                .filter(|(id, _)| (super::dragon::SPECIAL..super::dragon::SPECIAL + 8).contains(id))
+                .map(|(_, b)| {
+                    (
+                        [b.min(Axis::X), b.min(Axis::Y), b.min(Axis::Z)],
+                        [b.max(Axis::X), b.max(Axis::Y), b.max(Axis::Z)],
+                    )
+                })
+                .collect();
+            let half = 8.0;
+            g.show_hitboxes(&horizon_client::gizmos::HitboxView {
+                min: [pos[0] - half, pos[1], pos[2] - half],
+                max: [pos[0] + half, pos[1] + 8.0, pos[2] + half],
+                position: pos,
+                eye_height: 6.8,
+                living: true,
+                view: (0.0, d.yaw),
+                server_entity: false,
+                delta_movement: [0.0; 3],
+                vehicle_slab: None,
+                dragon_parts: &parts,
+            });
         }
         // The player's own, unless the camera is in its head.
         if !self.camera_type.is_first_person()
@@ -1462,5 +1492,39 @@ mod tests {
             at(&mut cache, "n", [1, 70, 0], true).as_deref(),
             Some("Density 5")
         );
+    }
+
+    /// `Minecraft.showDebugChat`: a client system message
+    /// (`ChatComponent.addClientSystemMessage`, `GuiMessageSource.SYSTEM_CLIENT`)
+    /// the Chat option never hides, while a server system message is taken
+    /// at Commands Only (`ChatVisibility::System` keeps system messages)
+    /// and Hidden.
+    #[test]
+    #[ignore = "daily"]
+    fn debug_chat_shows_at_every_chat_visibility() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::chat::{ChatAbilities, ChatVisibility};
+        with_game(|game| {
+            for (visibility, server_shows) in [(0u8, 1u64), (1, 1), (2, 0)] {
+                game.ui.chat.set_abilities(
+                    &game.gui.atlas.font,
+                    ChatAbilities::new(ChatVisibility::from_option(visibility)),
+                );
+                let before = game.ui.chat.received;
+                game.show_debug_chat(Text::literal("debug probe"));
+                assert_eq!(
+                    game.ui.chat.received,
+                    before + 1,
+                    "a debug line shows at chat visibility {visibility}"
+                );
+                let before = game.ui.chat.received;
+                game.system_message(Text::literal("server probe"));
+                assert_eq!(
+                    game.ui.chat.received,
+                    before + server_shows,
+                    "a server line at chat visibility {visibility}"
+                );
+            }
+        });
     }
 }

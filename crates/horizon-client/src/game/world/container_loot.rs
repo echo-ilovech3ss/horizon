@@ -61,6 +61,17 @@ impl Game<'_> {
         });
         true
     }
+    /// The player `self.player` breaks as: the acting guest while their
+    /// turn runs, else the host serving this game. None when no player is
+    /// acting, so a bystander break keeps the playerless roll.
+    pub(super) fn breaking_player(&mut self) -> Option<mod_api::PlayerRef> {
+        self.player.as_ref()?;
+        if let Some(player) = self.native_acting_player() {
+            return Some(player);
+        }
+        let id = self.native_acting_id();
+        self.player(id)
+    }
     /// Consumes metadata before callbacks, so reentrant access cannot roll twice.
     /// A player context is captured from the admitted actor, also during as_guest.
     pub(super) fn unpack_loot(&mut self, target: LootTarget, player: Option<mod_api::PlayerRef>) {
@@ -144,10 +155,7 @@ impl Game<'_> {
         let biome = self
             .biome_name_at(super::Vec3::new(pos.0 as f64, pos.1 as f64, pos.2 as f64))
             .unwrap_or_default();
-        let mut entity = player.map(|_| self.killer_loot_entity(None));
-        if let Some(entity) = &mut entity {
-            entity.on_fire = self.player.as_ref().is_some_and(|p| p.fire_ticks > 0);
-        }
+        let entity = player.map(|_| self.killer_loot_entity(None));
         let luck = if player.is_some() {
             self.player
                 .as_mut()
@@ -156,10 +164,33 @@ impl Game<'_> {
         } else {
             0.0
         };
+        let origin = match target {
+            LootTarget::Block(_) => [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5],
+            LootTarget::Cart(id) => {
+                let p = self.carts.iter().find(|c| c.id == id).unwrap().position;
+                [p.x, p.y, p.z]
+            }
+            LootTarget::Boat(id) => {
+                let p = self.boats.iter().find(|b| b.id == id).unwrap().position;
+                [p.x, p.y, p.z]
+            }
+        };
+        // Vanilla's CHEST set: ORIGIN always (the block's centre, the
+        // vehicle's position), and what its `location_check`s read there.
+        let block_entity = match target {
+            LootTarget::Block(key) => self.world.block_entities.get(&key).map(|entity| {
+                let state = self.world.block(key.0, key.1, key.2);
+                let name = self.res.facts().get(state).name.to_string();
+                crate::save::full_block_entity_data(key, entity, &name, None, None, None)
+            }),
+            _ => None,
+        };
+        let place = self.loot_place_at(origin, block_entity);
         let context = horizon_world::loot::ContainerLootContext {
             biome: Some(&biome),
             luck,
             entity: entity.as_ref(),
+            place: Some(&place),
         };
         let Some(mut slots) = (match target {
             LootTarget::Block(key) => self
@@ -179,17 +210,6 @@ impl Game<'_> {
                 .map(|b| b.items.clone()),
         }) else {
             return;
-        };
-        let origin = match target {
-            LootTarget::Block(_) => [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5],
-            LootTarget::Cart(id) => {
-                let p = self.carts.iter().find(|c| c.id == id).unwrap().position;
-                [p.x, p.y, p.z]
-            }
-            LootTarget::Boat(id) => {
-                let p = self.boats.iter().find(|b| b.id == id).unwrap().position;
-                [p.x, p.y, p.z]
-            }
         };
         let mut random = self.world.random.clone();
         let mut sequences = std::mem::take(&mut self.rand_sequences);
@@ -376,6 +396,13 @@ impl super::GameLevel<'_> {
             let loot = loot.clone();
             let mut random = self.world.random.clone();
             let mut sequences = std::mem::take(self.rand_sequences);
+            // The null-player access still rolls with vanilla's ORIGIN (the
+            // vehicle's position); only the entity and luck are absent.
+            let place = horizon_world::loot::LootPlace {
+                origin: Some([p.x, p.y, p.z]),
+                biome: biome.clone(),
+                ..Default::default()
+            };
             fill_with_random(
                 &pending,
                 &mut slots,
@@ -385,6 +412,7 @@ impl super::GameLevel<'_> {
                 self.seed,
                 horizon_world::loot::ContainerLootContext {
                     biome: biome.as_deref(),
+                    place: Some(&place),
                     ..Default::default()
                 },
                 |items| {
@@ -431,6 +459,17 @@ impl super::GameLevel<'_> {
         let loot = loot.clone();
         let mut random = self.world.random.clone();
         let mut sequences = std::mem::take(self.rand_sequences);
+        // The null-player access still rolls with vanilla's ORIGIN (the
+        // block's centre); only the entity and luck are absent.
+        let place = horizon_world::loot::LootPlace {
+            origin: Some([
+                key.0 as f64 + 0.5,
+                key.1 as f64 + 0.5,
+                key.2 as f64 + 0.5,
+            ]),
+            biome: biome.clone(),
+            ..Default::default()
+        };
         fill_with_random(
             &pending,
             &mut slots,
@@ -440,6 +479,7 @@ impl super::GameLevel<'_> {
             self.seed,
             horizon_world::loot::ContainerLootContext {
                 biome: biome.as_deref(),
+                place: Some(&place),
                 ..Default::default()
             },
             |items| {

@@ -280,7 +280,7 @@ impl Game<'_> {
                 self.pack
                     .item_renderer
                     .models
-                    .swap_animation_scale(&horizon_client::item_render::stack_view(stack))
+                    .swap_animation_scale(&horizon_client::item_render::stack_view_shared(stack))
             });
             let attack = attacks[i];
             let inverse_height =

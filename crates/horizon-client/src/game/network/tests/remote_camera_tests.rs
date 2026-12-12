@@ -97,6 +97,39 @@ fn a_server_camera_takes_any_entity_the_level_holds() {
     assert!(entities.view(10).is_none());
 }
 
+/// `ClientboundSetCameraPacket.getEntity` naming another player
+/// (`/spectate <player>` on a server): the player entity is in the level's
+/// mob list (`spawn_entity_body` makes a `RemotePlayer` a mob), so the
+/// packet takes the camera and `Camera.alignWithEntity` reads the player's
+/// interpolated position and head view, with its eyes at 1.62.
+#[test]
+fn a_server_camera_on_another_player_takes_the_view() {
+    use horizon_client::mobs::Mob;
+    // The player type the game itself builds (`perspective::server_player_type`).
+    let kind = crate::game::perspective::server_player_type();
+    let mut other = Mob::new(31, kind, Vec3::new(10.5, 64.0, -3.5), 45.0);
+    other.previous = Vec3::new(10.0, 63.0, -3.5);
+    other.head_yaw = 135.0;
+    other.previous_head_yaw = 90.0;
+    other.head_pitch = -20.0;
+    let entities = CameraEntities {
+        mobs: std::slice::from_ref(&other),
+        stands: &[],
+        boats: &[],
+        frames: &[],
+        tnts: &[],
+        displays: &Default::default(),
+    };
+
+    assert!(entities.holds(31), "the level holds the player");
+    let view = entities.view(31).expect("a player is a camera");
+    assert_eq!(view.position, [10.5, 64.0, -3.5]);
+    assert_eq!(view.previous, [10.0, 63.0, -3.5]);
+    assert_eq!((view.y_rot_o, view.y_rot), (90.0, 135.0));
+    assert_eq!(view.x_rot, -20.0);
+    assert_eq!(view.eye_height, 1.62);
+}
+
 /// `HangingEntity.setDirection`: a frame turns `get2DDataValue() * 90` in yaw
 /// (west 90, north 180, east 270), and on the ceiling or the floor
 /// `-90 * getAxisDirection().getStep()` in pitch with no yaw.

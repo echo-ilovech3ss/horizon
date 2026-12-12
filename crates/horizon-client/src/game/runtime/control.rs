@@ -7,7 +7,11 @@ use horizon_client::{Result, items::ItemStack};
 use horizon_core::geometry::Vec3;
 use serde_json::{Value, json};
 use std::{
-    sync::mpsc::Sender,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
     time::{Duration, Instant},
 };
 use winit::{event::MouseButton, keyboard::KeyCode};
@@ -78,6 +82,14 @@ const HELP: &[&str] = &[
     "quit                           save and exit",
 ];
 
+/// A running `bench SECONDS [raw]` command.
+pub struct PendingBench {
+    deadline: Instant,
+    reply: Sender<String>,
+    raw: bool,
+    cancelled: Arc<AtomicBool>,
+}
+
 /// A view-only camera pose from the control socket (`camera pose`). The player, their input,
 /// movement packets and where chunks stream from stay unchanged; only the rendered view follows it.
 #[derive(Clone, Copy)]
@@ -129,6 +141,7 @@ pub struct Flight {
     /// Reply with every frame time too (`fly ... PITCH raw`).
     raw: bool,
     reply: Sender<String>,
+    cancelled: Arc<AtomicBool>,
     /// The world's smoothed tick time each frame (the F3 server line): the
     /// server thread's when single player runs on one.
     tick_ms: Vec<f32>,
@@ -137,6 +150,14 @@ pub struct Flight {
 impl Game<'_> {
     /// Move the camera along the running flight; reply when it ends.
     pub(super) fn advance_flight(&mut self) {
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|f| f.cancelled.load(Ordering::Relaxed))
+        {
+            self.flight = None;
+            return;
+        }
         let tick_ms = self
             .integrated
             .as_ref()
@@ -256,20 +277,40 @@ impl Game<'_> {
     }
     fn reset_frame_stats(&mut self) {
         self.frame_stats.reset();
+        if let Some(r) = self.renderer.as_mut() {
+            r.reset_pass_times();
+        }
         if let Some(culler) = self.occlusion.asynchronous() {
             culler.reset_stats();
         }
     }
+    fn drop_cancelled_benchmarks(&mut self) {
+        if self
+            .pending_bench
+            .as_ref()
+            .is_some_and(|b| b.cancelled.load(Ordering::Relaxed))
+        {
+            self.pending_bench = None;
+        }
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|f| f.cancelled.load(Ordering::Relaxed))
+        {
+            self.flight = None;
+        }
+    }
     pub(super) fn poll_control(&mut self, event_loop: &dyn EventLoopCtl) {
-        if let Some((deadline, reply, raw)) = self.pending_bench.take() {
-            if Instant::now() >= deadline {
+        self.drop_cancelled_benchmarks();
+        if let Some(bench) = self.pending_bench.take() {
+            if Instant::now() >= bench.deadline {
                 let mut summary = self.summary_with_passes();
-                if raw {
+                if bench.raw {
                     self.add_raw_series(&mut summary);
                 }
-                let _ = reply.send(summary.to_string());
+                let _ = bench.reply.send(summary.to_string());
             } else {
-                self.pending_bench = Some((deadline, reply, raw));
+                self.pending_bench = Some(bench);
             }
         }
         // Without frames too: a screenshot no frame takes fails rather than waiting for good.
@@ -325,7 +366,12 @@ impl Game<'_> {
     }
 
     fn answer(&mut self, request: horizon_client::control::Request, event_loop: &dyn EventLoopCtl) {
-        let reply = match self.control_command(&request.line, &request.reply, event_loop) {
+        let reply = match self.control_command_with_cancel(
+            &request.line,
+            &request.reply,
+            &request.cancelled,
+            event_loop,
+        ) {
             Ok(Some(value)) => value,
             // Deferred: the command keeps its own reply channel.
             Ok(None) => return,
@@ -420,6 +466,17 @@ impl Game<'_> {
         reply: &Sender<String>,
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.control_command_with_cancel(line, reply, &cancelled, event_loop)
+    }
+
+    fn control_command_with_cancel(
+        &mut self,
+        line: &str,
+        reply: &Sender<String>,
+        cancelled: &Arc<AtomicBool>,
+        event_loop: &dyn EventLoopCtl,
+    ) -> Result<Option<Value>> {
         // A tap's or an up's release must run even when a dialog, the sign
         // editor or a screen consumes the key, there is no world, or a
         // command handler returns an error: a lost release keeps Shift down.
@@ -430,7 +487,7 @@ impl Game<'_> {
             Some("key" | "mouse" | "type")
         );
         let result = self.with_user_input(input, |game| {
-            game.control_command_inner(line, reply, event_loop)
+            game.control_command_inner(line, reply, cancelled, event_loop)
         });
         self.settle_title_mode();
         // After handling, as the window's: the mods' mappings and `input_key` hear the key.
@@ -456,6 +513,7 @@ impl Game<'_> {
         &mut self,
         line: &str,
         reply: &Sender<String>,
+        cancelled: &Arc<AtomicBool>,
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -1423,15 +1481,17 @@ impl Game<'_> {
                 if !(seconds.is_finite() && (0.0..=86_400.0).contains(&seconds)) {
                     return Err("bench takes 0 to 86400 seconds".into());
                 }
-                if self.pending_bench.is_some() {
+                self.drop_cancelled_benchmarks();
+                if self.pending_bench.is_some() || self.flight.is_some() {
                     return Err("a benchmark is already running".into());
                 }
                 self.reset_frame_stats();
-                self.pending_bench = Some((
-                    Instant::now() + Duration::from_secs_f64(seconds),
-                    reply.clone(),
-                    words[2..].contains(&"raw"),
-                ));
+                self.pending_bench = Some(PendingBench {
+                    deadline: Instant::now() + Duration::from_secs_f64(seconds),
+                    reply: reply.clone(),
+                    raw: words[2..].contains(&"raw"),
+                    cancelled: cancelled.clone(),
+                });
                 Ok(None)
             }
             "camera" => match words.get(1).copied() {
@@ -1450,6 +1510,7 @@ impl Game<'_> {
             },
             "fly" => {
                 self.require_world()?;
+                self.drop_cancelled_benchmarks();
                 if self.flight.is_some() || self.pending_bench.is_some() {
                     return Err("a benchmark is already running".into());
                 }
@@ -1465,6 +1526,7 @@ impl Game<'_> {
                     seconds: n(7)?.max(0.1),
                     raw: words.get(9) == Some(&"raw"),
                     reply: reply.clone(),
+                    cancelled: cancelled.clone(),
                     tick_ms: Vec::new(),
                 });
                 Ok(None)

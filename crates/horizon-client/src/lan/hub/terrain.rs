@@ -39,6 +39,21 @@ impl Hub {
         owner: &'static str,
         id: Option<u32>,
     ) -> Result<(), TerrainViewError> {
+        // Selecting a protected view for the level the player is in takes
+        // effect at once for far terrain: unsettle its seat before the
+        // selection is published, so a tile finishing meanwhile meets no
+        // view and is refused at the next settlement instead of being sent
+        // from the seat's stale, unprotected source. The tick's settlement
+        // (with no source, while protected) resumes that.
+        if id.is_some()
+            && let Some(guest) = self
+                .guests
+                .iter()
+                .find(|g| g.conn == conn && g.dimension.as_str() == dimension)
+            && let Some(seat) = guest.sender.far_seat()
+        {
+            seat.unsettle();
+        }
         if let Some(views) = self.terrain.as_mut() {
             views.select(conn, dimension, owner, id)
         } else if id.is_some() {
@@ -260,7 +275,7 @@ impl Hub {
     fn forget_terrain(&mut self, i: usize, matches: impl Fn(Column) -> bool) {
         let dimension = &self.config.dimension;
         self.guests.update(i, |g| {
-            if &g.dimension == dimension {
+            if g.dimension == *dimension {
                 let forget: Vec<_> = g
                     .sent_chunks
                     .iter()

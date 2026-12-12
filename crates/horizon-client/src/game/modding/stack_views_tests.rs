@@ -77,3 +77,72 @@ fn a_kept_api_stack_is_the_stack_made_now() {
         }
     });
 }
+
+/// A piece of armour that only wore gives the API stack a conversion from the
+/// start gives, with its current damage on it: worn at every durability in a mixed order (the kit the fighters of one
+/// side share), with enchantments and a name, with the damage component removed or set explicitly, and for a stack
+/// that is not an item or has a count of zero. The kept answer and one built from the start agree, also after the table was filled by another
+/// durability.
+#[test]
+#[ignore = "daily"]
+fn a_worn_armor_piece_gives_the_api_stack_of_its_current_damage() {
+    crate::game::native_entity_refs::tests::with_game(|_game| {
+        let mut plain = ItemStack::new("minecraft:iron_chestplate", 1);
+        let mut named = plain.clone();
+        named.data_mut().enchantments = vec![(Arc::from("minecraft:protection"), 4)];
+        named.data_mut().custom_name = Some(horizon_core::nbt::Tag::String("Kit".into()));
+        // The damage component removed: the memo leaves such a stack to the full conversion.
+        let mut removed = plain.clone();
+        removed.data_mut().set_other(
+            "!minecraft:damage",
+            Some(horizon_core::nbt::Tag::Compound(Default::default())),
+        );
+        let mut capped = plain.clone();
+        capped.data_mut().set_other(
+            "minecraft:max_damage",
+            Some(horizon_core::nbt::Tag::Int(300)),
+        );
+        // A damage of its own in the patch: `set_components` checks it against the damage set before it, so a
+        // worn copy of this stack is refused where the stack at damage 0 is not (the memo must leave it alone).
+        let mut own_damage = plain.clone();
+        own_damage
+            .data_mut()
+            .set_other("minecraft:damage", Some(horizon_core::nbt::Tag::Int(0)));
+        let mut pieces = vec![plain.clone(), named, removed, capped, own_damage];
+        plain.count = 2;
+        pieces.push(plain);
+        pieces.push(ItemStack::new("test:not_an_item", 1));
+        pieces.push(ItemStack::new("minecraft:iron_chestplate", 0));
+        // Several durabilities of each, in an order that fills the table by one durability and asks for another.
+        let wear = [0, 1, 5, 17, 3, 40, 1, 0, 120, 5];
+        for piece in &pieces {
+            let expected: Vec<_> = wear
+                .iter()
+                .map(|&damage| {
+                    let mut worn = piece.clone();
+                    worn.damage = damage;
+                    (worn.clone(), convert_uncached(&worn))
+                })
+                .collect();
+            for round in 0..3 {
+                for (worn, made) in expected.iter().chain(expected.iter().rev()) {
+                    assert_eq!(&worn.try_into_api(), made, "{worn:?}, round {round}, kept");
+                    assert_eq!(
+                        &convert_uncached(worn),
+                        made,
+                        "{worn:?}, round {round}, from the start"
+                    );
+                }
+            }
+        }
+        // The hook is handed the stack as it is now: two wears of one piece give two different API stacks.
+        let mut worn = ItemStack::new("minecraft:iron_chestplate", 1);
+        worn.damage = 4;
+        let first = worn.try_into_api();
+        worn.damage = 9;
+        let second = worn.try_into_api();
+        if let (Ok(a), Ok(b)) = (&first, &second) {
+            assert_ne!(a, b, "the wear shows in what the hook is handed");
+        }
+    });
+}

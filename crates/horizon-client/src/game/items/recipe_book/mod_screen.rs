@@ -280,7 +280,7 @@ impl Game<'_> {
             by,
         );
         if !self.shift_down_or_ctrl() {
-            self.recipe_ui.time += self.frame_ticks;
+            self.recipe_ui.time += self.clock.game_time_delta_ticks();
         }
         self.draw_mod_book_ghosts(batch);
         if !open {

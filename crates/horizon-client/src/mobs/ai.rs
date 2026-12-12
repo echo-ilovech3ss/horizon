@@ -1564,7 +1564,8 @@ pub(crate) fn effects_from_blocks(
     // The box's own cells at the start, as the tick's first movement would
     // visit them (a hurt that teleports leaves the old position as the
     // path's start, #9607).
-    let start_box = m.bounds_at(start).deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+    let bounds = m.bounds_at(start);
+    let start_box = bounds.deflate(Vec3::new(1e-5, 1e-5, 1e-5));
     let mut inside = MobInside {
         m,
         w,
@@ -1578,14 +1579,23 @@ pub(crate) fn effects_from_blocks(
             for z in lo.z.floor_i32()..=hi.z.floor_i32() {
                 let at = horizon_core::position::BlockPos::new(x, y, z);
                 let state = w.world.block(x, y, z);
-                let solid = w.registry.state(state).is_none_or(|d| {
-                    !matches!(
-                        d.name.as_str(),
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    )
-                });
-                if solid
-                    && visited.insert(at.pack())
+                let name = w.registry.state(state).map(|d| d.name.as_str());
+                if matches!(
+                    name,
+                    Some("minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+                ) {
+                    continue;
+                }
+                // Leave the cell unvisited if the mob starts in the gap above
+                // the lava. The sweep can still hit the filled shape later.
+                if name == Some("minecraft:lava_cauldron")
+                    && let crate::block_contact::InsideShape::Boxes(boxes) =
+                        crate::block_contact::InsideWalk::inside_shape(&mut inside, state, at)
+                    && !bounds.collided_along_vector(Vec3::ZERO, &boxes)
+                {
+                    continue;
+                }
+                if visited.insert(at.pack())
                     && let Ok(()) = crate::block_contact::InsideWalk::entity_inside(
                         &mut inside,
                         at,
@@ -1690,25 +1700,18 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
         state: horizon_world::registry::BlockStateId,
         at: horizon_core::position::BlockPos,
     ) -> crate::block_contact::InsideShape {
-        // `getEntityInsideCollisionShape` is the whole block for every block a
-        // mob meets, as the mob's own walk always treated it, except a lava
-        // cauldron: `LavaCauldronBlock.FILLED_SHAPE`, swept along the move
-        // (`Entity.checkInsideBlocks`), as the player's walk already does.
-        let is_lava_cauldron = self
-            .w
-            .registry
-            .state(state)
-            .is_some_and(|definition| definition.name == "minecraft:lava_cauldron");
-        if is_lava_cauldron {
-            let offset = Vec3::new(f64::from(at.x), f64::from(at.y), f64::from(at.z));
-            return crate::block_contact::InsideShape::Boxes(
-                crate::entities::lava_cauldron_filled_shape()
-                    .moved(offset)
-                    .boxes()
-                    .to_vec(),
-            );
+        // `getEntityInsideCollisionShape` for the mob: the whole block but
+        // for powder snow falling fast, the filled cauldrons, tripwires and
+        // end portals.
+        match self.w.registry.state(state) {
+            Some(definition) => crate::block_contact::entity_inside_shape(
+                &definition.name,
+                &definition.properties,
+                self.m.fall_distance,
+                at,
+            ),
+            None => crate::block_contact::InsideShape::Full,
         }
-        crate::block_contact::InsideShape::Full
     }
     fn entity_inside(
         &mut self,
@@ -1768,29 +1771,12 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
             self.m.extinguish_fire();
         }
         match self.w.block_name(x, y, z) {
-            // LavaCauldronBlock.entityInside: CLEAR_FREEZE, then
-            // LAVA_IGNITE and lavaHurt (4, as in lava). The sweep reaches
-            // here only through its filled shape, but the start-box cells
-            // seeded in effects_from_blocks arrive ungated, so the arm
-            // checks the same previous-to-position sweep the walk sweeps:
-            // a mob that fell into the cauldron this tick, or stands in it,
-            // meets the filled shape; one on top of it does not.
+            // LavaCauldronBlock.entityInside: CLEAR_FREEZE, then LAVA_IGNITE and lavaHurt.
             "minecraft:lava_cauldron" => {
-                let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
-                let boxes = crate::entities::lava_cauldron_filled_shape()
-                    .moved(offset)
-                    .boxes()
-                    .to_vec();
-                if self
-                    .m
-                    .bounds_at(self.m.previous)
-                    .collided_along_vector(self.m.position.subtract(self.m.previous), &boxes)
-                {
-                    self.m.ticks_frozen = 0;
-                    if !self.m.kind.flags.fire_immune {
-                        self.m.ignite_for_ticks(300);
-                        self.m.damage(self.level, 4.0, Damage::of(DamageKind::Lava));
-                    }
+                self.m.ticks_frozen = 0;
+                if !self.m.kind.flags.fire_immune {
+                    self.m.ignite_for_ticks(300);
+                    self.m.damage(self.level, 4.0, Damage::of(DamageKind::Lava));
                 }
             }
             "minecraft:cactus" => {
@@ -2645,14 +2631,20 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
     m.ai.xxa *= 0.98;
     m.ai.zza *= 0.98;
     // LivingEntity.isImmobile, no serverAiStep or input: a stunned ravager, a rearing horse, a paused mob.
-    let immobile = super::ai_pause::hold(m, w)
+    let paused = super::ai_pause::hold(m, w);
+    let immobile = paused
         || (m.species() == Species::Ravager && super::ravager::immobile(m))
         || super::equine::immobile(m)
         || m.species() == Species::Mannequin;
     if matches!(m.species(), Species::Piglin | Species::Hoglin) && m.alive() {
         super::piglin::before_goals(m, w, level.random(), events);
     }
-    if m.alive() && !immobile {
+    // `LivingEntity.applyInput` runs before the `isImmobile` zeroing, and a
+    // controlled mount's step only takes its rider's input (`serverAiStep`
+    // returns there), so it still steps while eating or rearing — but a
+    // mod-paused mount is no exception: its step is held and the inputs
+    // zeroed (`ai_pause`), rider or none.
+    if m.alive() && (!immobile || (super::equine::controlled(m) && !paused)) {
         super::dab::step(m, w, level, events);
     } else {
         m.ai.jumping = false;
@@ -6859,8 +6851,18 @@ mod burn_and_rose_tests {
             effects_from_blocks(&mut falling, w, level, &mut events);
             assert_eq!(falling.health, start - 4.0, "one lava hit on landing in");
             assert_eq!(falling.fire_ticks, 300, "ignited to the full time");
-            // On top: the filled shape's inflated top is the chicken's
-            // centre height, so no contact.
+            // Starting in the gap above the lava must not count as a hit
+            // or mask the contact when the chicken moves down.
+            let mut at_rim = chicken(Vec3::new(0.5, 64.97, 0.5));
+            effects_from_blocks(&mut at_rim, w, level, &mut events);
+            assert_eq!(at_rim.health, start);
+            assert_eq!(at_rim.fire_ticks, 0);
+            at_rim.position = Vec3::new(0.5, 64.25, 0.5);
+            effects_from_blocks(&mut at_rim, w, level, &mut events);
+            assert_eq!(at_rim.health, start - 4.0);
+            assert_eq!(at_rim.fire_ticks, 300);
+
+            // Standing on top is outside the filled shape.
             let mut on_top = chicken(Vec3::new(0.5, 65.0, 0.5));
             let top_start = on_top.health;
             let mut events = Vec::new();

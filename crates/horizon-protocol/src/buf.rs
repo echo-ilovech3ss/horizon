@@ -22,11 +22,19 @@ pub fn check_network_nbt(tag: &Tag) -> Result<()> {
     Reader::new(&bytes).nbt().map(drop)
 }
 
+/// The most retained heap one decoded packet may own: the incoming byte budget both the
+/// client's play queue and the integrated server's event queue charge a packet against
+/// (`owned_heap_bytes()` plus its inline size). A packet decoding to more could never be
+/// queued, so [`Reader`] refuses it while decoding, before allocating past it.
+pub const MAX_PACKET_HEAP: usize = 96 << 20;
+
 /// A cursor over a received packet body.
 pub struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
     payload_codecs: Option<&'a crate::packets::custom_payload::PayloadCodecs>,
+    /// What is left of [`MAX_PACKET_HEAP`] for the values decoded so far.
+    heap_left: usize,
 }
 impl<'a> Reader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
@@ -34,6 +42,7 @@ impl<'a> Reader<'a> {
             data,
             pos: 0,
             payload_codecs: None,
+            heap_left: MAX_PACKET_HEAP,
         }
     }
     /// Read using this connection's frozen custom-payload codecs.
@@ -45,6 +54,7 @@ impl<'a> Reader<'a> {
             data,
             pos: 0,
             payload_codecs: Some(codecs),
+            heap_left: MAX_PACKET_HEAP,
         }
     }
     pub(crate) fn payload_codecs(&self) -> Option<&crate::packets::custom_payload::PayloadCodecs> {
@@ -172,6 +182,97 @@ impl<'a> Reader<'a> {
         }
         Ok(n)
     }
+    /// Charge `bytes` of decoded heap against [`MAX_PACKET_HEAP`]. Decoders call it before
+    /// allocating, so a small compressed packet cannot expand into more than the budget.
+    pub fn charge(&mut self, bytes: usize) -> Result<()> {
+        match self.heap_left.checked_sub(bytes) {
+            Some(left) => {
+                self.heap_left = left;
+                Ok(())
+            }
+            None => Err(Error::new(format!(
+                "packet decodes to more than {MAX_PACKET_HEAP} bytes"
+            ))),
+        }
+    }
+    /// [`Self::count`] for a collection of `T`, charging its element storage up front.
+    pub fn count_of<T>(&mut self, max: usize) -> Result<usize> {
+        let n = self.count(max)?;
+        self.charge(n.saturating_mul(size_of::<T>()))?;
+        Ok(n)
+    }
+    /// An empty Vec for `n` counted elements, their storage charged up front: for decoders
+    /// that push elements themselves (calling [`Self::grow_charged`] before each push, so
+    /// the capacity never passes the charge).
+    pub fn vec_for<T>(&mut self, n: usize) -> Result<Vec<T>> {
+        self.charge(n.saturating_mul(size_of::<T>()))?;
+        Ok(Vec::with_capacity(self.initial_capacity(n)))
+    }
+    /// Grow `out` towards the `n` elements it was charged for, as they arrive: a `push`
+    /// after [`Self::vec_for`] (or a `count_of` charge) would otherwise double the capacity
+    /// past the charge (a Vec that ends at 65 elements holds 128), so the retained heap
+    /// could reach twice the accounted bytes. Growing only as elements are read keeps a
+    /// truncated packet from reserving for its whole claim, like [`Self::collect`] does.
+    /// Call it before each `push` into a counted Vec.
+    pub fn grow_charged<T>(out: &mut Vec<T>, n: usize) {
+        if out.len() == out.capacity() && out.len() < n {
+            out.reserve_exact(out.len().min(n - out.len()));
+        }
+    }
+    /// A counted collection (ByteBufCodecs.collection): at most `max` elements, charged
+    /// up front, grown as elements arrive but never past the count.
+    pub fn collect<T>(
+        &mut self,
+        max: usize,
+        mut read: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let n = self.count(max)?;
+        // Not `(0..n).map(..).collect()`: that reserves for all `n` up front.
+        let mut out = self.vec_for(n)?;
+        for _ in 0..n {
+            Self::grow_charged(&mut out, n);
+            out.push(read(self)?);
+        }
+        Ok(out)
+    }
+    /// Read the next `len` bytes with their own reader, as `Reader::new` would, but still
+    /// within this packet's heap budget (a length-prefixed field, e.g. a delimited component).
+    pub fn within<T>(
+        &mut self,
+        len: usize,
+        read: impl FnOnce(&mut Reader<'a>) -> Result<T>,
+    ) -> Result<T> {
+        let mut inner = Reader::new(self.bytes(len)?);
+        inner.heap_left = self.heap_left;
+        let out = read(&mut inner);
+        self.heap_left = inner.heap_left;
+        out
+    }
+    /// [`Self::within`] for bytes already taken from this reader (a component that was
+    /// skipped once to find its extent, then read again from the slice): the sub-reader
+    /// still charges this packet's remaining budget, and what it charges is kept.
+    pub fn within_slice<T>(
+        &mut self,
+        bytes: &'a [u8],
+        read: impl FnOnce(&mut Reader<'a>) -> Result<T>,
+    ) -> Result<T> {
+        let mut inner = Reader::new(bytes);
+        inner.heap_left = self.heap_left;
+        inner.payload_codecs = self.payload_codecs;
+        let out = read(&mut inner);
+        self.heap_left = inner.heap_left;
+        out
+    }
+    /// The capacity to reserve up front for a Vec that will hold `n` elements
+    /// read from the wire: at most 64, however large the claimed count is.
+    /// A truncated packet can claim many elements while holding almost none
+    /// of them, so reserving for all `n` would allocate far beyond the bytes
+    /// received (and repeatably so, one packet at a time). The Vec grows as
+    /// elements are actually read and validated, which costs at most a few
+    /// doublings for a legitimately long list.
+    pub fn initial_capacity(&self, n: usize) -> usize {
+        n.min(64)
+    }
     /// Utf8String.read: VarInt byte length, UTF-8, at most `max` chars of Java's
     /// String (UTF-16 units: a character outside the BMP counts twice).
     pub fn string(&mut self, max: usize) -> Result<String> {
@@ -180,10 +281,11 @@ impl<'a> Reader<'a> {
         if s.encode_utf16().count() > max {
             return Err(Error::new(format!("string longer than {max} chars")));
         }
+        self.charge(s.capacity())?;
         Ok(s)
     }
     pub fn byte_array(&mut self, max: usize) -> Result<Vec<u8>> {
-        let len = self.count(max)?;
+        let len = self.count_of::<u8>(max)?;
         Ok(self.bytes(len)?.to_vec())
     }
     pub fn uuid(&mut self) -> Result<u128> {
@@ -197,17 +299,19 @@ impl<'a> Reader<'a> {
     pub fn nbt_within(&mut self, limits: nbt::Limits) -> Result<Tag> {
         let (tag, used) = nbt::read_network(&self.data[self.pos..], limits)
             .map_err(|e| Error::new(format!("NBT: {e}")))?;
+        // One tag is bounded by `limits`; this keeps a list of them within the packet's.
+        self.charge(crate::retained::OwnedHeap::owned_heap_bytes(&tag))?;
         self.pos += used;
         Ok(tag)
     }
     pub fn long_array(&mut self) -> Result<Vec<i64>> {
-        let n = self.count(self.remaining() / 8)?;
-        (0..n).map(|_| self.i64()).collect()
+        self.collect(self.remaining() / 8, Self::i64)
     }
     pub fn fixed_longs(&mut self, n: usize) -> Result<Vec<i64>> {
-        if self.remaining() < n * 8 {
+        if self.remaining() / 8 < n {
             return Err(Error::new("fixed long array past the end"));
         }
+        self.charge(n * 8)?;
         (0..n).map(|_| self.i64()).collect()
     }
 }
@@ -431,7 +535,9 @@ impl Codec<String> for Ident {
         if qualified {
             return Ok(value);
         }
-        Ok(format!("{namespace}:{path}"))
+        let value = format!("{namespace}:{path}");
+        r.charge(value.capacity())?;
+        Ok(value)
     }
     fn write(v: &String, w: &mut Writer) {
         w.string(v)
@@ -507,8 +613,7 @@ impl Codec<Vec<i64>> for Longs {
 pub struct List<C>(PhantomData<C>);
 impl<T, C: Codec<T>> Codec<Vec<T>> for List<C> {
     fn read(r: &mut Reader) -> Result<Vec<T>> {
-        let n = r.count(r.remaining())?;
-        (0..n).map(|_| C::read(r)).collect()
+        r.collect(r.remaining(), C::read)
     }
     fn write(v: &Vec<T>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -527,13 +632,18 @@ impl<T, C: Codec<T>> Codec<Vec<T>> for List<C> {
 pub struct ListN<C, const N: usize>(PhantomData<C>);
 impl<T, C: Codec<T>, const N: usize> Codec<Vec<T>> for ListN<C, N> {
     fn read(r: &mut Reader) -> Result<Vec<T>> {
-        let n = r.count(N)?;
-        (0..n).map(|_| C::read(r)).collect()
+        r.collect(N, C::read)
     }
     fn write(v: &Vec<T>, w: &mut Writer) {
         List::<C>::write(v, w)
     }
     fn validate(v: &Vec<T>) -> Result<()> {
+        if v.len() > N {
+            return Err(Error::new(format!(
+                "{} elements is more than allowed {N}",
+                v.len()
+            )));
+        }
         List::<C>::validate(v)
     }
 }
@@ -804,6 +914,29 @@ mod tests {
                 .unwrap()
                 .len(),
             16
+        );
+    }
+
+    #[test]
+    fn a_huge_count_on_a_truncated_list_is_refused_without_reserving_for_it() {
+        // The reserve for a wire count is capped however large the claim is.
+        assert_eq!(Reader::new(&[]).initial_capacity(usize::MAX), 64);
+        assert_eq!(Reader::new(&[]).initial_capacity(3), 3);
+        // The count fits what is left (more padding bytes than the claimed
+        // count, so `count` accepts it), but the first element is cut
+        // mid-VarInt -- every remaining byte has the continuation bit set, so
+        // its length VarInt never terminates: refused at once when the bytes
+        // run out, not after reserving for 10M Strings.
+        let mut w = Writer::new();
+        w.varint(10_000_000);
+        w.data.resize(w.data.len() + 10_000_001, 0xff);
+        assert!(List::<Str>::read(&mut Reader::new(&w.data)).is_err());
+        // A list that really holds its elements still reads whole.
+        let mut w = Writer::new();
+        List::<Str>::write(&vec!["a".to_string(), "bb".to_string()], &mut w);
+        assert_eq!(
+            List::<Str>::read(&mut Reader::new(&w.data)).unwrap(),
+            [String::from("a"), String::from("bb")]
         );
     }
 

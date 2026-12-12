@@ -34,7 +34,7 @@ pub fn build() -> Dispatcher {
     build_with(true)
 }
 /// The tree Commands registers; `dev` adds the commands vanilla only
-/// registers in development builds (raid, warden_spawn_tracker).
+/// registers in development builds (raid, warden_spawn_tracker, serverpack).
 pub fn build_with(dev: bool) -> Dispatcher {
     build_for(dev, false)
 }
@@ -401,6 +401,20 @@ fn registered_with_features(
         let set = d.literal(tracker, "set");
         let level = d.argument(set, "warning_level", ArgType::Integer { min: 0, max: 4 });
         d.executes(level, "warden_spawn_tracker.set");
+
+        // serverpack push <url> [<uuid> [<hash>]] | pop <uuid>
+        let pack = d.literal(root, "serverpack");
+        d.requires(pack, GAMEMASTERS);
+        let push = d.literal(pack, "push");
+        let url = d.argument(push, "url", ArgType::Str);
+        d.executes(url, "serverpack.push");
+        let uuid = d.argument(url, "uuid", ArgType::Uuid);
+        d.executes(uuid, "serverpack.push");
+        let hash = d.argument(uuid, "hash", ArgType::Word);
+        d.executes(hash, "serverpack.push");
+        let pop = d.literal(pack, "pop");
+        let id = d.argument(pop, "uuid", ArgType::Uuid);
+        d.executes(id, "serverpack.pop");
     }
 
     // say / me / msg / list

@@ -636,6 +636,34 @@ impl Game<'_> {
                         r.glowing.remove(&p.id);
                     }
                 }
+                // `VehicleEntity`'s synched hurt counters (DATA_ID_HURT,
+                // DATA_ID_HURTDIR, DATA_ID_DAMAGE): the wobble a hurt
+                // minecart or boat shows on this client. A server's
+                // `hurtServer` sets them, so they arrive here, not with
+                // the damage event.
+                if let Some(i) = self.carts.iter().position(|c| c.id == p.id as u32) {
+                    self.carts.update(i, |c| {
+                        for (index, _, value) in &p.values {
+                            match (index, value) {
+                                (8, Value::Int(t)) => c.hurt_time = *t,
+                                (9, Value::Int(d)) => c.hurt_dir = *d,
+                                (10, Value::Float(d)) => c.damage = *d,
+                                _ => {}
+                            }
+                        }
+                    });
+                } else if let Some(i) = self.boats.iter().position(|b| b.id == p.id as u32) {
+                    self.boats.update(i, |b| {
+                        for (index, _, value) in &p.values {
+                            match (index, value) {
+                                (8, Value::Int(t)) => b.hurt_time = *t,
+                                (9, Value::Int(d)) => b.hurt_dir = *d,
+                                (10, Value::Float(d)) => b.damage = *d,
+                                _ => {}
+                            }
+                        }
+                    });
+                }
                 self.remote_mob_data(p.id, &p.values);
                 if let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32)
                     && m.species() == horizon_client::mobs::Species::Creeper
@@ -1097,11 +1125,31 @@ impl Game<'_> {
                     }
                 } else if let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32) {
                     m.hurt_time = 10;
+                } else if let Some(i) = self.carts.iter().position(|c| c.id == p.id as u32) {
+                    // `AbstractMinecart.animateHurt`: flip the hurt
+                    // direction, restart at 10, damage grows by ten times
+                    // itself.
+                    self.carts.update(i, |c| {
+                        c.hurt_dir = -c.hurt_dir;
+                        c.hurt_time = 10;
+                        c.damage += c.damage * 10.0;
+                    });
+                } else if let Some(i) = self.boats.iter().position(|b| b.id == p.id as u32) {
+                    // `AbstractBoat.animateHurt`: the same wobble.
+                    self.boats.update(i, |b| {
+                        b.hurt_dir = -b.hurt_dir;
+                        b.hurt_time = 10;
+                        b.damage *= 11.0;
+                    });
                 } else {
                     self.remote_dragon_hurt(p.id);
                 }
             }
             C::EntityEvent(p) => {
+                if let Some(epoch) = self.native_lifecycle.epoch() {
+                    let entity = mod_api::EntityRef::new(epoch, p.id as u32);
+                    self.native_entity_event_received(entity, p.event as u8);
+                }
                 if p.event == super::super::fireworks::FIREWORK_EXPLODE_EVENT {
                     self.remote_firework_explosion(p.id);
                 }
@@ -1964,7 +2012,7 @@ impl Game<'_> {
             C::SetBorderSize(p) => self.border.set_size(p.size),
             C::SetBorderWarningDelay(p) => self.border.warning_time = p.delay,
             C::SetBorderWarningDistance(p) => self.border.warning_distance = p.blocks,
-            C::SetObjective(p) => self.remote_objective(p),
+            C::SetObjective(p) => self.remote_objective(p)?,
             C::SetDisplayObjective(p) => {
                 // DisplaySlot ids: list, sidebar, below_name, then the team sidebars.
                 let slot = match p.slot {
@@ -1996,7 +2044,7 @@ impl Game<'_> {
                 Some(o) => self.score.board.reset_one(&p.owner, o),
                 None => self.score.board.reset_all(&p.owner),
             },
-            C::SetPlayerTeam(p) => self.remote_team(p),
+            C::SetPlayerTeam(p) => self.remote_team(p)?,
             C::SetSimulationDistance(p) => {
                 if let Some(r) = self.remote.as_mut() {
                     r.simulation_distance = p.distance;

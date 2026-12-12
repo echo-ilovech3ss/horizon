@@ -160,7 +160,9 @@ impl Game<'_> {
                 return true;
             }
             self.break_leash(id, true, false);
-            let was_empty = self.mobs[index].rider.is_none();
+            // `addPassenger`: the goggles sound is for the first rider aboard
+            // (`!isVehicle` before it joins), whoever rides already.
+            let was_empty = self.mount_passenger_count(id) == 0;
             // addPassenger: the rider is not standing on top, so no still
             // timeout.
             self.mobs[index].extra.counter = 0;
@@ -176,17 +178,21 @@ impl Game<'_> {
     }
     /// Getting off lands on top of it.
     pub(super) fn dismount_happy_ghast(&mut self, id: u32) {
-        // removePassenger: held still for half a second, and with no one
-        // aboard the ghast forgets its home.
+        // `HappyGhast.removePassenger`: held still for half a second either
+        // way, and with no one aboard (`!isVehicle` after the removal) the
+        // ghast forgets its home and the goggles go up.
+        let empty = self.mount_passenger_count(id) == 0;
         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
             m.extra.counter = 10;
-            m.ai.clear_home();
+            if empty {
+                m.ai.clear_home();
+            }
         }
         let Some(m) = self.mobs.iter().find(|m| m.id == id) else {
             return;
         };
         let top = super::mounts::on_top(m);
-        let up = happy_ghast::goggles(false, m);
+        let up = empty.then(|| happy_ghast::goggles(false, m)).flatten();
         if let Some(p) = self.player.as_mut() {
             p.position = top;
             p.velocity = Vec3::ZERO;

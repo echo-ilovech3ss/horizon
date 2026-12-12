@@ -760,6 +760,7 @@ horizon-client game::hoglin_repeat_attack_tests::a_hoglin_hits_from_its_second_f
 horizon-client game::hoglin_repeat_attack_tests::a_hoglin_keeps_attacking_its_attacker_beside_another_hit_hoglin lib daily resources
 horizon-client game::hoglin_repeat_attack_tests::deferred_stronger_hits_do_not_count_hurt_timers_down_twice lib daily resources
 horizon-client game::hoglin_repeat_attack_tests::hoglin_broadcast_obeys_target_cancellation_and_redirection lib daily resources
+horizon-client game::hoglin_repeat_attack_tests::hunt_hoglin_anger_follows_the_accepted_target lib daily resources
 horizon-client game::hoglin_repeat_attack_tests::the_sensed_receivers_are_visible_adult_hoglins lib daily resources
 horizon-client game::infiniburn_tests::infiniburn_refresh_updates_active_and_parked_worlds lib daily resources
 horizon-client game::inline_feature_parse_tests::a_malformed_inline_feature_fails_before_the_command_runs lib daily resources
@@ -1536,6 +1537,7 @@ horizon-client game::native_hooks::entity_inside::sweep_tests::a_servers_player_
 horizon-client game::native_hooks::entity_inside::sweep_tests::an_added_effect_keeps_its_collector_position lib daily resources
 horizon-client game::native_hooks::entity_inside::sweep_tests::an_arrow_is_told_once_a_block_stuck_and_flying lib daily resources
 horizon-client game::native_hooks::entity_inside::sweep_tests::an_item_without_a_part_is_left_alone lib daily resources
+horizon-client game::native_hooks::entity_inside::sweep_tests::local_player_predicts_part_movement_without_authoring_server_effects lib daily resources
 horizon-client game::native_hooks::entity_inside::sweep_tests::the_server_passes_without_a_part_keep_vanilla_behavior lib daily resources
 horizon-client game::native_hooks::entity_inside::sweep_tests::without_a_part_the_walk_costs_no_mod_work lib daily resources
 horizon-client game::native_hooks::entity_interact_specific::tests::specific_click_keeps_location_and_stops_after_a_claim lib daily resources
@@ -2473,6 +2475,7 @@ horizon-client game::server_travel::hold_tests::a_hold_ended_by_a_trip_elsewhere
 horizon-client game::server_travel::hold_tests::a_hold_follows_the_destination_a_mod_chose lib daily resources
 horizon-client game::server_travel::hold_tests::a_hold_ignores_the_clients_moves_until_a_tp_to_lit_land_replaces_it lib daily resources
 horizon-client game::server_travel::hold_tests::a_hold_places_the_player_once_the_chunks_are_lit lib daily resources
+horizon-client game::server_travel::hold_tests::a_level_without_portal_blocks_passes_idle_guests_by_and_sees_a_portal_written lib daily resources
 horizon-client game::server_travel::hold_tests::a_world_spawn_search_keeps_movement_held_between_candidate_chunks lib daily resources
 horizon-client game::server_travel::hold_tests::respawn_arrivals_hold_movement_then_resume_damage_and_pickups lib daily resources
 horizon-client game::server_travel::tests::arriving_vehicle_is_announced_once_after_destination_entities lib daily resources
@@ -2737,3 +2740,17 @@ horizon-client game::with_level_alone_tests::the_rain_at_a_block_is_the_same_wit
 horizon-client game::native_level_access::tests::chunk_heightmaps_read_loaded_chunks_of_either_level lib daily resources
 horizon-client game::native_level_access::tests::saved_chunks_have_a_timestamp_and_a_backup_precedes_the_erase lib daily resources
 horizon-client game::native_level_refs::tests::chunk_requests_hold_only_what_they_ask_for_and_release_once lib daily resources
+horizon-client game::item_particle_send_tests::forced_particle_is_marked_for_512_blocks_and_plain_one_is_not lib daily resources
+horizon-client game::native_ban_changes_tests::a_change_is_kept_only_while_a_mod_listens lib daily resources
+horizon-client game::native_ban_changes_tests::a_name_ban_keeps_its_fields_in_the_record lib daily resources
+horizon-client game::native_entity_data::tests::type_classification_needs_no_entity lib daily resources
+horizon-client game::native_level_items::tests::level_item_entities_lists_each_drop_with_its_stack lib daily resources
+horizon-client game::native_player_stats::tests::offline_statistics_are_read_from_the_stats_file lib daily resources
+horizon-client game::native_server_bans_tests::a_mod_reads_no_ban_entry_without_a_dedicated_server lib daily resources
+horizon-client game::native_server_whitelist_add_tests::a_mod_adds_no_whitelist_entry_without_a_dedicated_server lib daily resources
+horizon-client game::native_server_whitelist_add_tests::a_name_no_player_can_have_is_refused lib daily resources
+horizon-client game::native_server_whitelist_list_tests::a_mod_reads_no_whitelist_entries_without_a_dedicated_server lib daily resources
+horizon-client game::native_server_whitelist_remove_tests::a_mod_removes_no_whitelist_entry_without_a_dedicated_server lib daily resources
+horizon-client game::native_server_whitelist_tests::a_mod_reads_no_whitelist_entry_without_a_dedicated_server lib daily resources
+horizon-client game::native_serverbound_packet_tests::each_packet_is_heard_in_order_and_a_cancel_drops_only_that_packet lib daily resources
+horizon-client game::native_serverbound_packet_tests::with_no_listener_the_packet_is_handled_in_place lib daily resources
