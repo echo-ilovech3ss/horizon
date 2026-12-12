@@ -10,10 +10,25 @@
 //! then asks for one far tile at a time ([`Request`]: 16 x 16 columns, as
 //! `lod::Lod` samples them) and the server answers each with the tile's
 //! columns, or a refusal. The offer carries the server's limits, which the
-//! client keeps to: requests in flight and tiles a second. The server checks
-//! them again, with the tile's distance from the player, and samples on one
-//! background thread for every player in turn (`server`), so far terrain
-//! never takes more than that thread's time from the ticks.
+//! client keeps to: requests in flight and tiles a second (the numbers are the
+//! offer's, not the protocol's: a client reads what its server says, so the
+//! limits can change without a new [`VERSION`]). The server holds each player
+//! to the offer it made it, and checks them again, with the tile's distance
+//! from the player, on the connection's own thread as the request arrives, and
+//! samples on background threads for
+//! every player in turn, sending each tile as soon as it is done (`server`).
+//! A thread takes the tile of a player's that is nearest to where the player
+//! is now, not the one asked first; a queued tile the player has left behind
+//! (past the distance and `SLACK` from where it is now, or in a level it
+//! left) is refused without a sample, which frees its slot, and the client
+//! asks again for what it still wants. The protocol has no cancel message: a
+//! client has at most [`IN_FLIGHT`] tiles waiting, so what it could cancel is
+//! a few samples. Most of that work is off the tick; the tick's settlement of
+//! each player (one position and level a player a tick) is the fallback for
+//! what the off-tick paths held: it judges requests held for a view and, when
+//! a player's connection has room, can still encode and queue several ready
+//! replies. Far terrain takes the ticks' time for one position and level a
+//! player a tick, and no more than those threads' time besides.
 //!
 //! It is off unless the owner sets the key: far tiles show the generator's
 //! terrain far beyond view distance, which helps crack a world's seed.
@@ -28,9 +43,10 @@ use std::{collections::HashMap, time::Instant};
 mod cache;
 mod client;
 mod server;
+mod throttle;
 mod timing;
-pub use client::{Inbox, RemoteSource};
-pub use server::{Delivery, Job, Service, Verdict};
+pub use client::{Inbox, RemoteSource, Sink, SinkOutcome};
+pub use server::{Front, Handled, STRIKES, Seat, Service, Wire};
 
 /// The custom payload channel, both ways.
 pub const CHANNEL: &str = "horizon:lod";
@@ -44,14 +60,22 @@ pub const DEFAULT_DISTANCE: u32 = 0;
 pub const VERSION: u32 = 1;
 /// The most [`PROPERTY`] may be (the client's own LOD Distance cap).
 pub const MAX_DISTANCE: u32 = 1024;
-/// Requests a player may have waiting at the server at once.
-pub const IN_FLIGHT: u32 = 8;
-/// Tiles a second a player may ask for, on average.
-pub const PER_SECOND: u32 = 64;
+/// Requests a player may have waiting at the server at once. Tiles a second
+/// are at most this over the time one takes (sampling and the round trip), so
+/// 16 fill [`PER_SECOND`] up to a ping of about 60 ms. More only queues: behind
+/// the sampling threads (twice the round trip with 32 as with 16 while they
+/// were busy) and on a link too slow for the tiles, where a game packet came
+/// about 0.3 s late behind them with 8 waiting, 0.6 s with 16 and 1.2 s with 32.
+pub const IN_FLIGHT: u32 = 16;
+/// Tiles a second a player may ask for, on average. A full pass of a 256-chunk
+/// far terrain is about 3,500 tiles: 14 seconds at this rate with the threads
+/// to spare, 55 at the 64 a second servers offered before.
+pub const PER_SECOND: u32 = 256;
 /// Columns on a tile's side (`lod::CELLS`).
 pub const SIDE: usize = 16;
 /// How much farther than the allowed distance a tile may be, in chunks: the
-/// player moved between the client's request and the server's check.
+/// player moved between the client's request and the server's check, or since
+/// (a queued tile past it is refused, not sampled).
 const SLACK: u32 = 8;
 /// Biomes one tile may name at most.
 const MAX_BIOMES: usize = 256;
@@ -170,14 +194,21 @@ impl Request {
         if self.x.rem_euclid(size) != 0 || self.z.rem_euclid(size) != 0 {
             return false;
         }
+        let reach = f64::from((distance + SLACK) * 16);
+        self.gap_squared(position) <= reach * reach
+    }
+    /// The squared distance in blocks from `position` to the tile's nearest
+    /// point (0 inside it): how near a player is to what the tile shows, as the
+    /// client orders its tiles.
+    pub(crate) fn gap_squared(&self, position: [f64; 3]) -> f64 {
+        let size = self.stride.saturating_mul(SIDE as i32);
         let gap = |c: f64, lo: i32| {
             (f64::from(lo) - c)
                 .max(c - f64::from(lo) - f64::from(size))
                 .max(0.0)
         };
         let (dx, dz) = (gap(position[0], self.x), gap(position[2], self.z));
-        let reach = f64::from((distance + SLACK) * 16);
-        dx * dx + dz * dz <= reach * reach
+        dx * dx + dz * dz
     }
 }
 
@@ -548,6 +579,27 @@ mod tests {
         assert_eq!(distance_property(Some(" 64 ")), 64);
         assert_eq!(distance_property(Some("5000")), MAX_DISTANCE);
         assert_eq!(distance_property(Some("far")), 0);
+    }
+
+    #[test]
+    fn raising_the_limits_changes_numbers_in_the_offer_not_its_layout() {
+        // What a server of the first limits (8 waiting, 64 a second) sent, byte for byte
+        // (version, distance, waiting, a second): a newer client reads it and keeps to those.
+        let old = Offer::decode(&[1, 96, 8, 64]).unwrap();
+        assert_eq!((old.distance, old.in_flight, old.per_second), (96, 8, 64));
+        // What a server of any limits sends is read by a client of the first limits (the
+        // decoder it had: three varints after the version, the waiting capped at 64): the
+        // same four fields, the numbers a little longer.
+        let newer = Offer {
+            distance: 96,
+            in_flight: 32,
+            per_second: 256,
+        };
+        assert_eq!(newer.encode(), [1, 96, 32, 0x80, 0x02]);
+        assert_eq!(Offer::decode(&newer.encode()), Some(newer));
+        // The offer a server makes today is within what the first clients accepted.
+        let today = Offer::new(96);
+        assert!(today.in_flight <= 64 && today.per_second > 0);
     }
 
     #[test]

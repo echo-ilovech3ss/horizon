@@ -4,7 +4,7 @@
 //! natural spawning reads (`natural_spawning::SpawnPolicy`), and the chunk
 //! question it asks (`ServerLevel.canSpawnEntitiesInChunk`).
 use super::{Game, creatures::SpawnSite, natural_spawning};
-use mod_api::{EntityRef, LevelRef, SpawnFlags, SpawnLimits};
+use mod_api::{EntityRef, EntitySpawn, LevelRef, SpawnBody, SpawnFlags, SpawnLimits};
 
 impl Game<'_> {
     /// `EntityType.spawn(level, pos, reason)` for a mob: `spawn_mob_spawned`'s path
@@ -33,6 +33,67 @@ impl Game<'_> {
             return None;
         }
         let id = self.spawn_mob_spawned(kind, pos, SpawnSite::Finalizing(reason))?;
+        Some(EntityRef::new(level.epoch(), id))
+    }
+    /// `LevelRef::spawn_entity`: the body's family picks the path. `General` is a declared
+    /// general type's fresh row (`spawn_fresh_general_row`) with the spawn's motion and no
+    /// payload; `Living` is `level_spawn_mob`, its velocity and rotation set after; `Thrown`
+    /// is not backed yet. None for an owner (no family here keeps one), motion that isn't
+    /// finite, and every refusal of the family's own path.
+    pub(super) fn level_spawn_entity(
+        &mut self,
+        level: LevelRef,
+        kind: &str,
+        pos: [f64; 3],
+        spawn: &EntitySpawn,
+    ) -> Option<EntityRef> {
+        let rotation_finite = spawn.rotation.is_none_or(|r| r.iter().all(|v| v.is_finite()));
+        if spawn.owner.is_some() || !spawn.velocity.iter().all(|v| v.is_finite()) || !rotation_finite
+        {
+            return None;
+        }
+        match &spawn.body {
+            SpawnBody::General => self.level_spawn_general(level, kind, pos, spawn),
+            SpawnBody::Living { reason } => {
+                let mob = self.level_spawn_mob(level, kind, pos, *reason)?;
+                if spawn.velocity != [0.0; 3] {
+                    self.entity_set_velocity(mob, spawn.velocity);
+                }
+                if let Some([yaw, pitch]) = spawn.rotation {
+                    self.entity_set_rotation(mob, yaw, pitch);
+                }
+                Some(mob)
+            }
+            // Throwing needs a projectile made without a shooter; not backed yet.
+            SpawnBody::Thrown { .. } => None,
+            _ => None,
+        }
+    }
+    /// A declared general type's `new Entity(type, level)`, `setPos`, motion and
+    /// `Level.addFreshEntity`: the checks `level_spawn_mob` makes, then the fresh row.
+    fn level_spawn_general(
+        &mut self,
+        level: LevelRef,
+        kind: &str,
+        pos: [f64; 3],
+        spawn: &EntitySpawn,
+    ) -> Option<EntityRef> {
+        let slot = super::general::general_type_catalog().slot(kind)?;
+        if self.entity_ids_exhausted()
+            || !self.level_in_place(level)
+            || !pos.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        // BlockPos.containing, as `level_spawn_mob` reads it.
+        let block = pos.map(|v| v.floor() as i32);
+        if self.level_in_spawnable_bounds(level, block) != Some(true)
+            || !self.world.loaded(block[0], block[2])
+        {
+            return None;
+        }
+        let rotation = spawn.rotation.unwrap_or([0.0, 0.0]);
+        let id = self.spawn_fresh_general_row(slot, pos, spawn.velocity, rotation)?;
         Some(EntityRef::new(level.epoch(), id))
     }
     /// The level's natural spawning limits. None for a stale handle or on a client.

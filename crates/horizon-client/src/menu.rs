@@ -931,6 +931,8 @@ impl Menu {
                 slots,
                 containers,
                 grid_size,
+                recipe_hint: None,
+                recipe_used: None,
                 container_limits: Vec::new(),
                 carried: None,
                 data: vec![0; data],
@@ -2152,38 +2154,74 @@ impl Menu {
         self.state.combined = true;
     }
 
-    /// `CraftingMenu.slotChangedCraftingGrid`.
+    /// `CraftingMenu.slotChangedCraftingGrid`, with `recipe_hint` as its
+    /// `recipeHint` (`RecipeManager.getRecipeFor`): after a recipe-book
+    /// placement the placed recipe makes the result when it matches the
+    /// grid, even where an earlier recipe matches too.
     #[horizon_mod_api_macros::replaceable]
     fn recompute(&mut self, env: &Env) {
         self.touch();
         if self.state.grid_size == 0 {
             return;
         }
-        let result = env
-            .recipes
-            .find_for(
-                env.loop_context,
-                crate::crafting::Crafter::player(env.player),
-                &self.state.containers[GRID],
-                self.state.grid_size,
-                &|id| {
-                    env.maps
-                        .and_then(|maps| maps.state(id))
-                        .map(|(_, scale)| scale)
-                },
-            )
-            .and_then(|(id, stack)| {
-                if env.limited_crafting {
-                    // `RecipeCraftingHolder.setRecipeUsed`: special recipes or known recipes craft.
-                    let is_special = env.recipes.recipe(id).is_some_and(|r| r.is_special());
-                    let known = env.known_recipes.is_some_and(|book| book.knows(id));
-                    if !is_special && !known {
-                        return None;
-                    }
+        let found = env.recipes.find_hinted(
+            env.loop_context,
+            crate::crafting::Crafter::player(env.player),
+            &self.state.containers[GRID],
+            self.state.grid_size,
+            self.state.recipe_hint.as_deref(),
+            &|id| {
+                env.maps
+                    .and_then(|maps| maps.state(id))
+                    .map(|(_, scale)| scale)
+            },
+        );
+        let result = found.and_then(|(id, stack)| {
+            if env.limited_crafting {
+                // `RecipeCraftingHolder.setRecipeUsed`: special recipes or known recipes craft.
+                let is_special = env.recipes.recipe(id).is_some_and(|r| r.is_special());
+                let known = env.known_recipes.is_some_and(|book| book.knows(id));
+                if !is_special && !known {
+                    return None;
                 }
-                Some(stack)
-            });
+            }
+            Some((id.to_owned(), stack))
+        });
+        let (used, result) = result.unzip();
+        self.state.recipe_used = used;
         self.state.containers[RESULT][0] = result;
+    }
+
+    /// The recipe a crafting result's take awards and checks against:
+    /// `ResultContainer.recipeUsed` while it still matches the grid,
+    /// otherwise the grid's first match.
+    pub(super) fn result_recipe<'r>(&self, env: &Env<'r>) -> Option<(&'r str, ItemStack)> {
+        env.recipes.find_hinted(
+            env.loop_context,
+            crate::crafting::Crafter::player(env.player),
+            &self.state.containers[GRID],
+            self.state.grid_size,
+            self.state.recipe_used.as_deref(),
+            &|id| {
+                env.maps
+                    .and_then(|maps| maps.state(id))
+                    .map(|(_, scale)| scale)
+            },
+        )
+    }
+
+    /// `ResultContainer.recipeUsed`: the recipe the last `recompute` made
+    /// the result with.
+    pub fn recipe_used(&self) -> Option<&str> {
+        self.state.recipe_used.as_deref()
+    }
+
+    /// Restore `recipeUsed` a kept menu was serving before it was rebuilt
+    /// over an unchanged grid (`load_container` recomputes with no hint):
+    /// the result it shows and the recipe its take awards stay the same.
+    pub fn restore_recipe_used(&mut self, recipe: Option<String>) {
+        self.touch();
+        self.state.recipe_used = recipe;
     }
 
     /// `FurnaceResultSlot.checkTakeAchievements`: `carried.onCraftedBy(player, removeCount)`
@@ -5137,6 +5175,7 @@ pub(crate) mod tests {
     mod crafted_stat_tests;
     mod hook_result_tests;
     mod mod_grid_tests;
+    mod recipe_hint_tests;
     mod stonecutter_server_tests;
 
     /// Extra sources (`native_recipe_sources`) count as more inventory: the
@@ -5512,10 +5551,28 @@ pub(crate) mod tests {
 
     /// `RecipeCraftingHolder.setRecipeUsed`: special recipes bypass the `known_recipes` check
     /// (`recipe.value().isSpecial()`) and craft even when limited crafting is enabled.
+    /// A transmuting recipe is a normal crafting recipe (`TransmuteRecipe`
+    /// extends `NormalCraftingRecipe`, with a book display), so limited
+    /// crafting gates it like any other recipe until it is known.
     #[test]
     fn limited_crafting_enabled_allows_special_recipe() {
         use crate::crafting::{Ingredient, Recipe, Special, Template};
         let mut recipes = Recipes::empty();
+        recipes.crafting.push((
+            "firework_rocket".into(),
+            Recipe::Special(Special::FireworkRocket {
+                shell: Ingredient::of(vec!["minecraft:paper".into()]),
+                fuel: Ingredient::of(vec!["minecraft:gunpowder".into()]),
+                star: Ingredient::of(vec!["minecraft:firework_star".into()]),
+                result: Template {
+                    item: Some("minecraft:firework_rocket".into()),
+                    count: 3,
+                    damage: 0,
+                    extra: None,
+                    components: None,
+                },
+            }),
+        ));
         recipes.crafting.push((
             "dye_shulker_box".into(),
             Recipe::Special(Special::Transmute {
@@ -5563,12 +5620,22 @@ pub(crate) mod tests {
         };
 
         let mut menu = Menu::new(Kind::Inventory);
+        menu.set_slot(&env, 1, stack("paper", 1));
+        menu.set_slot(&env, 2, stack("gunpowder", 1));
+        assert_eq!(
+            menu.slot(0).map(|s| (&*s.item, s.count)),
+            Some(("minecraft:firework_rocket", 3)),
+            "special recipe must craft with limited_crafting: true without being in known_recipes"
+        );
+
+        // The transmuting recipe is not special: unknown, it does not craft.
+        let mut menu = Menu::new(Kind::Inventory);
         menu.set_slot(&env, 1, stack("shulker_box", 1));
         menu.set_slot(&env, 2, stack("red_dye", 1));
         assert_eq!(
             menu.slot(0).map(|s| (&*s.item, s.count)),
-            Some(("minecraft:red_shulker_box", 1)),
-            "special recipe must craft with limited_crafting: true without being in known_recipes"
+            None,
+            "an unknown transmuting recipe must not craft with limited_crafting: true"
         );
     }
 

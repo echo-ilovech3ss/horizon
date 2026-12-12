@@ -227,6 +227,49 @@ pub struct UnarySampler {
     pub operation: UnaryOp,
 }
 impl DensitySampler for UnarySampler {
+    fn cell_range(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        memo: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        use UnaryOp::*;
+        let a = self.input.cell_range_shared(context, cell, memo)?;
+        let range = match self.operation {
+            Abs => a.abs(),
+            Square => a.square(),
+            Clamp { min, max } if min.is_finite() && max.is_finite() => a.clamp(min, max).ok()?,
+            ConstantRangeChoice {
+                min_inclusive,
+                max_exclusive,
+                inside,
+                outside,
+            } if inside.is_finite() && outside.is_finite() => {
+                if a.is_nai() {
+                    Interval::NAI
+                } else if a.min() >= min_inclusive && a.max() < max_exclusive {
+                    Interval::exact(inside).ok()?
+                } else if a.max() < min_inclusive || a.min() >= max_exclusive {
+                    Interval::exact(outside).ok()?
+                } else {
+                    Interval::encapsulating_values(inside, outside)
+                }
+            }
+            Squeeze | Negate | Cube | Add(_) | Multiply(_) | SubtractFrom(_) | Minimum(_)
+            | Maximum(_) => {
+                let lo = self.operation.apply(a.min(), true);
+                let hi = self.operation.apply(a.max(), true);
+                if !lo.is_finite() || !hi.is_finite() {
+                    Interval::NAI
+                } else {
+                    Interval::encapsulating_values(lo, hi)
+                }
+            }
+            _ => return None,
+        };
+        Some(range.widened())
+    }
+
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])
     }
@@ -323,6 +366,27 @@ pub struct BinarySampler {
     pub operation: BinaryOp,
 }
 impl DensitySampler for BinarySampler {
+    fn cell_range(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        memo: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        let a = self.left.cell_range_shared(context, cell, memo)?;
+        let b = self.right.cell_range_shared(context, cell, memo)?;
+        Some(
+            match self.operation {
+                BinaryOp::Add => a.add_range(b),
+                BinaryOp::Subtract => a.subtract_range(b),
+                BinaryOp::Multiply => a.multiply_range(b),
+                BinaryOp::Minimum { .. } => a.minimum(b),
+                BinaryOp::Maximum { .. } => a.maximum(b),
+                BinaryOp::Divide => return None,
+            }
+            .widened(),
+        )
+    }
+
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.left, &self.right])
     }

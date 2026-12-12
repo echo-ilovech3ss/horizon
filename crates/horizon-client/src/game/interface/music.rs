@@ -165,8 +165,11 @@ impl Game<'_> {
         }
     }
     /// `Minecraft.tick` -> `SoundManager.tick(pause)`, after the music, with
-    /// `pauseAllExcept(MUSIC, UI)` when the game pauses and `resume` when it
-    /// carries on.
+    /// `pauseAllExcept(MUSIC, UI)` when the game pauses. `resume` is not
+    /// here: vanilla calls it from `Gui.setScreen` when the screen becomes
+    /// null (`Game::apply_screen` to `Screen::Playing`, and the overlay
+    /// closes that return to play), so swapping a pausing screen for a
+    /// non-pausing one leaves the paused channels paused.
     pub(super) fn tick_sound_engine(&mut self) {
         update_bound_entities(self.audio.engine.bound_entities(), |id| {
             self.sound_entity_state(id)
@@ -175,8 +178,6 @@ impl Game<'_> {
         if self.pause != self.sound_paused {
             if self.pause {
                 self.audio.pause();
-            } else {
-                self.audio.resume();
             }
             self.sound_paused = self.pause;
         }
@@ -432,5 +433,50 @@ mod bound_lookup_tests {
         assert_eq!(a.state().position, [1.0; 3]);
         assert_eq!(replacement.state().position, [4.0; 3]);
         assert!(!replacement.state().removed);
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    /// `SoundManager.resume` rides `Gui.setScreen(null)`, not the pause
+    /// flag: pausing all but music/UI on pause, a swap to a non-pausing
+    /// screen resumes nothing, and closing to no screen resumes.
+    #[test]
+    #[ignore = "daily"]
+    fn resume_waits_for_no_screen_not_for_the_pause_flag() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            assert!(!game.audio.engine.game_paused());
+            game.pause = true;
+            game.tick_sound_engine();
+            assert!(
+                game.audio.engine.game_paused(),
+                "pauseAllExcept(MUSIC, UI) on pause"
+            );
+            game.set_screen(super::super::Screen::Inventory);
+            game.pause = false;
+            game.tick_sound_engine();
+            assert!(
+                game.audio.engine.game_paused(),
+                "a non-pausing screen resumes nothing"
+            );
+            game.set_screen(super::super::Screen::Playing);
+            assert!(!game.audio.engine.game_paused(), "setScreen(null) resumes");
+            // Closing the pause screen before its first paused sound tick:
+            // the pending rising edge must not pause again afterwards.
+            game.set_screen(super::super::Screen::Paused);
+            game.pause = true;
+            game.set_screen(super::super::Screen::Playing);
+            game.tick_sound_engine();
+            assert!(
+                !game.audio.engine.game_paused(),
+                "no pending pause after returning to play"
+            );
+            game.pause = false;
+            game.tick_sound_engine();
+            assert!(
+                !game.audio.engine.game_paused(),
+                "still resumed once the pause flag falls"
+            );
+        });
     }
 }

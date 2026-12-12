@@ -319,7 +319,7 @@ impl Game<'_> {
         let mut host = GameHive::new(self);
         host.at = at;
         let released = hive.release_all(at, facing, honey, Release::Emergency, &mut host);
-        let sedated = beehive::smokey(&self.mob_world_base(&[]), at);
+        let sedated = self.smokey_at(at);
         if let Some(p) = self.player_view().map(|p| p.position) {
             let ids: Vec<u32> = self
                 .mobs
@@ -416,7 +416,7 @@ impl Game<'_> {
             self.post_block_game_event("minecraft:fluid_pickup", pos, self.sculk_actor(), None);
         }
         self.award_stat("used", &held.item, 1);
-        let smokey = beehive::smokey(&self.mob_world_base(&[]), pos);
+        let smokey = self.smokey_at(pos);
         let key = (pos[0], pos[1], pos[2]);
         if !smokey
             && matches!(self.world.block_entities.get(&key), Some(BlockEntity::Beehive(h)) if !h.bees.is_empty())

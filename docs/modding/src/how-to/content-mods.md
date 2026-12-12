@@ -122,6 +122,10 @@ Use `cargo horizon-mod build --wasm` to build a Rust mod as `mod.wasm`. A wasm p
 requires a matching `[wasm]` declaration. Loading refuses an undeclared or missing module, a module
 over 64 MiB, invalid WebAssembly or shared-group structure, or bytes that do not match the declared SHA-512.
 
+Each launch shares one full package validation across code admission, content
+selection and the installed-mod list. Explicit installs and resource reloads
+read the current packages again; the startup result is not a disk cache.
+
 ### Java jars as external assets
 
 From a content or native mod's project folder:
@@ -730,6 +734,18 @@ only for attributes the template has; one it lacks stops the content root's buil
 { "template": "minecraft:zombie", "attributes": { "minecraft:max_health": 40.0, "minecraft:movement_speed": 0.3 } }
 ```
 
+A living type can declare its own box, `width` and `height` in blocks, as NeoForge's
+`EntityType.Builder.sized(width, height)` does. They come together, each finite and above 0, or the content root's
+build stops naming the file and the field. Its eyes are then vanilla's default for that box, `0.85 * height`. Left out,
+the type keeps its template's box and eyes. The box is what it collides, is hit and fits through gaps with; its model
+is still its template's, drawn at the template's size. A rider sits at the top of the declared box, vanilla's default
+seat for it, unless `passenger_attachments` places the seats; where the type itself rides, it sits as its template
+does:
+
+```json
+{ "template": "minecraft:zombie", "width": 0.6, "height": 1.8 }
+```
+
 A living type can set `sounds.ambient`, `sounds.hurt`, `sounds.death` and `sounds.step`:
 
 ```json
@@ -753,6 +769,14 @@ with the entity and sound slot in the error. These four slots cover ordinary amb
 hurt, death and footstep playback; additional events such as trading interactions or
 projectile attacks keep their existing sounds. Native and wasm packages use this same
 content definition and resource table.
+
+A native mod gives a living type rules of its own each tick, as a Java mod overrides `Entity.tick`: attach an
+[entity part](../concepts/parts/entity-parts-and-mob-goals.md) to the type and implement `general_entity_tick`. It
+runs once per tick for each mob of the type that ticked, right after its template's own tick and before its
+`entity_tick_post`, with a `ServerHost` to write with; a mob whose `entity_tick_pre` a mod canceled, or that its own
+tick removed, hears none. A part attached to a vanilla type (`minecraft:wandering_trader`) hears no such tick. Each
+call hands the mob list back to the game for the part, as a per-entity Pre or Post does, so a type with many mobs
+pays for that on each of them.
 
 A code mod can also register an attribute type of its own with `Registrar::declare_attribute(path, default,
 min, max, syncable, sentiment, tooltip)` (vanilla's `RangedAttribute` in the attribute registry). Only both-side

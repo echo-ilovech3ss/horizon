@@ -36,7 +36,9 @@ const TERRAIN_ATTRIBUTES: [wgpu::VertexAttribute; 5] =
 
 /// entity.wgsl after the OverlayTexture constants it reads.
 fn entity_shader() -> String {
-    crate::overlay::wgsl_constants() + wgsl_prefix::HDR_LIGHT + include_str!("entity.wgsl")
+    world_warp::with_warp(
+        &(crate::overlay::wgsl_constants() + wgsl_prefix::HDR_LIGHT + include_str!("entity.wgsl")),
+    )
 }
 
 fn no_pack_hdr_gain(layered: bool, pack: bool, world: bool) -> bool {
@@ -71,7 +73,7 @@ pub(in crate::gfx) fn terrain_shader() -> String {
         true => more_sprite_arrays(terrain),
         false => terrain.to_owned(),
     };
-    wgsl_prefix::HDR_LIGHT.to_owned() + &terrain
+    world_warp::with_warp(&(wgsl_prefix::HDR_LIGHT.to_owned() + &terrain))
 }
 
 /// terrain.wgsl with [`MORE_SPRITE_ARRAYS`] arrays: `sprites_8`... at bindings 13 and up,
@@ -103,7 +105,7 @@ fn more_sprite_arrays(terrain: &str) -> String {
 }
 
 fn border_shader() -> String {
-    wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("border.wgsl")
+    world_warp::with_warp(&(wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("border.wgsl")))
 }
 
 fn entity_binding_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
@@ -763,6 +765,8 @@ mod world_handover;
 mod world_post;
 pub mod world_primitives;
 mod world_views;
+pub mod world_warp;
+pub use world_warp::WorldWarp;
 
 /// A section's instance: its camera-relative origin and, in `w`, the step of
 /// its fixed-point UVs (`terrain.wgsl`'s `terrain_uv`).
@@ -836,6 +840,7 @@ fn surface_pass<'e>(
     surface: &wgpu::TextureView,
     depth: &wgpu::TextureView,
     clear: bool,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) -> wgpu::RenderPass<'e> {
     let keep = |load| wgpu::Operations {
         load,
@@ -843,6 +848,7 @@ fn surface_pass<'e>(
     };
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Horizon world, pack terrain"),
+        timestamp_writes,
         color_attachments: &[
             Some(wgpu::RenderPassColorAttachment {
                 view,
@@ -932,6 +938,9 @@ struct Globals {
     /// A mod's world view's own (`world_views::ViewCamera`), zero outside one: x -1 when it is
     /// mirrored, else 1; y the clip-space depth its entities come forward; z 1 with a clip plane.
     world_view: [f32; 4],
+    /// The world warp (`world_warp::WorldWarp::uniform`): `[0].x` 1 with one, `[1]` its
+    /// parameters; zero draws the world flat.
+    world_warp: world_warp::WarpUniform,
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1360,6 +1369,9 @@ pub struct Frame<'a> {
     pub distance: f32,
     /// Full-detail terrain distance in blocks; distant LODs bypass the cave graph.
     pub detail_distance: f32,
+    /// How the world shaders bend the world before projecting it (`world_warp`); `None`
+    /// draws it flat. Culling bends what it tests the same way.
+    pub world_warp: Option<WorldWarp>,
     /// `Camera.depthFar`: the far plane (`crate::camera::depth_far`).
     pub depth_far: f32,
     pub underwater: bool,
@@ -1524,6 +1536,8 @@ pub struct BorderDraw {
 struct BorderUniform {
     color: [f32; 4],
     offset: [f32; 4],
+    /// `WorldWarp::uniform` of the frame's warp.
+    warp: world_warp::WarpUniform,
 }
 /// A frame to save as a PNG: F2's screenshot, an agent's `game_screenshot`,
 /// or the icon the Select World list shows.
@@ -1739,6 +1753,8 @@ fn should_defer_sky(s: SkyDeferral) -> bool {
 }
 
 pub struct Renderer {
+    /// The last frame's world warp (`Frame::world_warp`), for culls made outside its draw.
+    world_warp: Option<WorldWarp>,
     msaa: msaa::Msaa,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -4964,12 +4980,21 @@ impl Renderer {
         // in a run or two. Other Metal devices (Intel, AMD) draw one pass.
         crate::mesher::group_parts(tiled_solid_gpu(&adapter.get_info()));
         // Readable as storage where flat draws run: a shader pack's terrain program reads them.
-        let arena = arena::Arena::new(
+        let mut arena = arena::Arena::new(
             &device,
             std::mem::size_of::<TerrainVertex>() as u64,
             1 << 20,
             flat_wanted,
         );
+        {
+            let info = adapter.get_info();
+            if info.device_type == wgpu::DeviceType::IntegratedGpu
+                || info.device_type == wgpu::DeviceType::Cpu
+                || info.backend == wgpu::Backend::Gl
+            {
+                arena.set_compact_min_free(arena::COMPACT_MIN_FREE_LOW_VRAM);
+            }
+        }
         // Sections as one index list per frame where multi-draw is emulated.
         let mut flat = flat_wanted.then(|| {
             let buffers = [Some(wgpu::VertexBufferLayout {
@@ -5241,6 +5266,7 @@ impl Renderer {
         let views = world_views::Kept::new(flipped, translucent_flipped, entity_pipeline_with);
         bound.kept = true;
         Ok(Self {
+            world_warp: None,
             msaa,
             display: None,
             reading: display,
@@ -5578,6 +5604,10 @@ impl Renderer {
             capture: None,
             capture_result: None,
         })
+    }
+    /// Classifies this renderer's active GPU adapter + system RAM for first-launch presets.
+    pub fn hardware_tier(&self) -> crate::graphics::HardwareTier {
+        crate::graphics::detect_hardware_tier(&self.adapter.get_info(), horizon_system::ram_bytes())
     }
     /// The first-person hand's quads, which follow `first` quads of the entity buffer.
     fn draw_hand(&self, pass: &mut wgpu::RenderPass<'_>, quads: u32, first: u32) {
@@ -6542,14 +6572,9 @@ impl Renderer {
             },
             translucent,
             has_opaque_translucent,
-            sort: translucency::SortState::new(
-                mesh.translucent
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|q| translucency::quad_center(q[0].pos, q[2].pos))
-                    .collect(),
-            ),
+            sort: translucency::SortState::from_quads(mesh.translucent.as_chunks::<4>().0, |v| {
+                v.pos
+            }),
             sorted_indices,
             flat_id,
             gpu_id: None,
@@ -8459,7 +8484,14 @@ impl Renderer {
     ) -> JoinedFrusta {
         let views = ViewSet::single(self.screen_view(fov_degrees, yaw, pitch, depth_far));
         let planes = frustum(views.cull().view_proj(bob));
-        self.ask_world_views(camera, depth_far, Frustum { planes })
+        let camera_view = Frustum { planes, warp: None }.warped(self.world_warp);
+        self.ask_world_views(camera, depth_far, camera_view)
+    }
+    /// This frame's world warp (`Frame::world_warp`), set before the culls made outside its
+    /// draw (`camera_frustum`, `camera_frustum_with_jitter`) so they bend each box as the draw
+    /// will; the draw sets it again from its frame.
+    pub fn set_world_warp(&mut self, warp: Option<WorldWarp>) {
+        self.world_warp = warp.filter(WorldWarp::is_valid);
     }
     /// A conservative view for geometry built before TAA chooses this frame's
     /// jitter. Cover a whole rendered pixel on each side, at the configured
@@ -8477,7 +8509,9 @@ impl Renderer {
         let size = self
             .world_post
             .taa_render_size([self.config.width, self.config.height]);
-        self.asked_world_views(taa_frustum(views.cull().view_proj(bob), size))
+        self.asked_world_views(
+            taa_frustum(views.cull().view_proj(bob), size).warped(self.world_warp),
+        )
     }
     fn screen_view(&self, fov_degrees: f32, yaw: f32, pitch: f32, far: f32) -> View {
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
@@ -8828,6 +8862,7 @@ impl Renderer {
     }
     #[horizon_mod_api_macros::replaceable]
     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
+        self.world_warp = frame.world_warp.filter(WorldWarp::is_valid);
         // A lost device cannot accept uploads either. Leave recovery to the
         // owner instead of submitting atlas patches to the invalid device.
         if self.device_lost() {
@@ -9462,6 +9497,7 @@ impl Renderer {
             pack_jitter,
             view_proj,
             frame.camera,
+            frame.world_warp,
         );
         let jittered = jitter * view_proj;
         if frame.title {
@@ -9585,6 +9621,7 @@ impl Renderer {
             hdr_settings,
             view_origin: [0.0; 4],
             world_view: [0.0; 4],
+            world_warp: WorldWarp::uniform(frame.world_warp),
         };
         self.uploads
             .buffer(&mut encoder, &self.globals, 0, bytemuck::bytes_of(&globals));
@@ -9629,6 +9666,8 @@ impl Renderer {
         if frame.hand.len() >= 4 && !pack_draws_hand {
             let hand_globals = Globals {
                 view_proj: hand_view_proj.to_cols_array_2d(),
+                // The hand is drawn in the camera's space, not the world's: never bent.
+                world_warp: WorldWarp::uniform(None),
                 ..globals
             };
             self.uploads.buffer(
@@ -9644,6 +9683,7 @@ impl Renderer {
             let crosshair_globals = Globals {
                 view_proj: (hand_projection * view).to_cols_array_2d(),
                 fog_color: [0.0; 4],
+                world_warp: WorldWarp::uniform(None),
                 ..globals
             };
             self.uploads.buffer(
@@ -9681,7 +9721,9 @@ impl Renderer {
         let cull_proj = views.cull().view_proj(pose);
         let view = Frustum {
             planes: frustum(cull_proj),
-        };
+            warp: None,
+        }
+        .warped(frame.world_warp);
         let camera = frame.camera;
         let camera_section = camera_section(camera, self.layout.min_y());
         // The water mirror draws the same lists: they take in what its camera sees too
@@ -9694,11 +9736,15 @@ impl Renderer {
                 cull_proj,
                 plane - frame.camera.y as f32,
             )),
+            warp: None,
         });
         // Solid quads facing away from the eye are left out: the bob moves
         // the eye off `camera`, so it is found from the projection. With the mirror, those
         // facing its eye are kept too: it sits straight below, at this camera-relative y.
-        let eye = view::projection_center(cull_proj).filter(|_| self.sides_on);
+        // Under a world warp the bend turns faces toward the camera that face away from its
+        // flat eye, so every side is kept.
+        let eye = view::projection_center(cull_proj)
+            .filter(|_| self.sides_on && frame.world_warp.is_none());
         let mirror_low = mirror_plane
             .zip(eye)
             .map(|(plane, eye)| 2.0 * (plane - frame.camera.y as f32) - eye.y);
@@ -9758,7 +9804,10 @@ impl Renderer {
         // still switch GPU culling off.
         let radius = (frame.detail_distance / 16.0) as i32;
         let displaced = self.executor.is_some_and(|c| c.displacement);
+        // A warped world is culled on the CPU, whose tests bend each box (`Frustum::warped`);
+        // GPU culling's boxes stay flat.
         let mut gpu_frame = self.gpu_culling.is_some()
+            && frame.world_warp.is_none()
             && !msaa_on
             && !frame.title
             && !pack_terrain
@@ -9867,9 +9916,12 @@ impl Renderer {
         shadow_visible.clear();
         if let Some(v) = &shadow_view {
             let radius = (frame.detail_distance / 16.0) as i32;
+            // Shadow terrain is drawn bent as the view's is: its culls bend each box first too.
             let light = ShadowCull {
-                light: shadow_box(v),
-                casters: v.view_casters.then(|| shadow_casters(cull_proj, v.light)),
+                light: shadow_box(v).warped(self.world_warp),
+                casters: v
+                    .view_casters
+                    .then(|| shadow_casters(cull_proj, v.light).map(|f| f.warped(self.world_warp))),
                 reach: v.distance,
             };
             let mut boxed = std::mem::take(&mut self.shadow_boxed_scratch);
@@ -9880,6 +9932,7 @@ impl Renderer {
                     let all = ShadowCull {
                         light: Frustum {
                             planes: [glam::Vec4::W; 6],
+                            warp: None,
                         },
                         casters: None,
                         reach: v.distance,
@@ -10119,7 +10172,9 @@ impl Renderer {
             .cull
             .as_mut()
             .filter(|c| {
+                // Its test boxes are drawn flat: a warped world would hide what it draws bent.
                 self.cull_on
+                    && frame.world_warp.is_none()
                     && !msaa_on
                     && !frame.title
                     && !pack_terrain
@@ -10140,6 +10195,8 @@ impl Renderer {
                     .page_buffers()
                     .all(|(page, _)| page < visbuffer::MAX_PAGES))
             && !gpu_frame
+            // Meshlet culling tests flat boxes and faces, as GPU culling does.
+            && frame.world_warp.is_none()
             && !msaa_on
             && !frame.title
             && !pack_terrain
@@ -10752,6 +10809,8 @@ impl Renderer {
         // line widths in the frame's pixels as the gizmo lines'.
         let world_primitives = !frame.title && {
             let (uploads, encoder) = (&mut self.uploads, &mut encoder);
+            self.world_primitives
+                .set_world_warp(WorldWarp::uniform(frame.world_warp));
             self.world_primitives.prepare(
                 &self.device,
                 &mut |buffer, bytes| uploads.buffer(encoder, buffer, 0, bytes),
@@ -11577,6 +11636,7 @@ impl Renderer {
                     t.model_offset[2],
                     t.texture_offset,
                 ],
+                warp: WorldWarp::uniform(frame.world_warp),
             };
             self.uploads.buffer(
                 &mut encoder,
@@ -12446,15 +12506,20 @@ impl Renderer {
                 pack_frame(&mut pass);
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             }
-            let terrain_pass =
-                |encoder: &mut wgpu::CommandEncoder, surface: &wgpu::TextureView, clear: bool| {
-                    // Its lifetime forgotten: a closure cannot tie it to `encoder`'s.
-                    let mut pass = surface_pass(encoder, world_view, surface, world_depth, clear)
+            let terrain_pass = |encoder: &mut wgpu::CommandEncoder,
+                                surface: &wgpu::TextureView,
+                                clear: bool,
+                                timing: Option<&mut pack_timing::PassTiming>,
+                                name: &'static str| {
+                // Its lifetime forgotten: a closure cannot tie it to `encoder`'s.
+                let writes = timing.and_then(|t| t.writes(name));
+                let mut pass =
+                    surface_pass(encoder, world_view, surface, world_depth, clear, writes)
                         .forget_lifetime();
-                    pass.set_bind_group(0, &self.group, &[]);
-                    pack_frame(&mut pass);
-                    pack_timing::CountedPass::plain(pass)
-                };
+                pass.set_bind_group(0, &self.group, &[]);
+                pack_frame(&mut pass);
+                pack_timing::CountedPass::plain(pass)
+            };
             // The occlusion test's pipeline draws into the world's colour alone.
             let plain_pass = |encoder: &mut wgpu::CommandEncoder| {
                 let mut pass = after_culling_pass(encoder, world_view, world_depth, true, None)
@@ -12472,7 +12537,13 @@ impl Renderer {
                 pass = pack_timing::CountedPass::plain(multisampled);
             } else if let Some(surface) = &surface {
                 drop(pass);
-                pass = terrain_pass(&mut encoder, surface, true);
+                pass = terrain_pass(
+                    &mut encoder,
+                    surface,
+                    true,
+                    self.own_timing.as_mut(),
+                    "World, pack terrain",
+                );
             }
             match self
                 .flat
@@ -12612,7 +12683,13 @@ impl Renderer {
                         drop(pass);
                         cull.test_pass(&mut encoder, self.own_timing.as_mut());
                         pass = match &surface {
-                            Some(surface) => terrain_pass(&mut encoder, surface, false),
+                            Some(surface) => terrain_pass(
+                                &mut encoder,
+                                surface,
+                                false,
+                                self.own_timing.as_mut(),
+                                "World after culling",
+                            ),
                             None => world_pass_after_culling(
                                 &mut encoder,
                                 world_view,
@@ -12731,7 +12808,13 @@ impl Renderer {
                             cull.test_pass(&mut encoder, self.own_timing.as_mut());
                             flat.flatten_phase2(&mut encoder, self.own_timing.as_mut());
                             pass = match &surface {
-                                Some(surface) => terrain_pass(&mut encoder, surface, false),
+                                Some(surface) => terrain_pass(
+                                    &mut encoder,
+                                    surface,
+                                    false,
+                                    self.own_timing.as_mut(),
+                                    "World after culling",
+                                ),
                                 None => world_pass_after_culling(
                                     &mut encoder,
                                     world_view,
@@ -12817,7 +12900,13 @@ impl Renderer {
                             drop(pass);
                             cull.test_pass(&mut encoder, self.own_timing.as_mut());
                             pass = match &surface {
-                                Some(surface) => terrain_pass(&mut encoder, surface, false),
+                                Some(surface) => terrain_pass(
+                                    &mut encoder,
+                                    surface,
+                                    false,
+                                    self.own_timing.as_mut(),
+                                    "World after culling",
+                                ),
                                 None => world_pass_after_culling(
                                     &mut encoder,
                                     world_view,
@@ -12909,7 +12998,13 @@ impl Renderer {
                                 }
                                 gpu.compact(&mut encoder, self.own_timing.as_mut());
                                 pass = match &surface {
-                                    Some(surface) => terrain_pass(&mut encoder, surface, false),
+                                    Some(surface) => terrain_pass(
+                                        &mut encoder,
+                                        surface,
+                                        false,
+                                        self.own_timing.as_mut(),
+                                        "World after culling",
+                                    ),
                                     None => world_pass_after_culling(
                                         &mut encoder,
                                         world_view,
@@ -13033,7 +13128,13 @@ impl Renderer {
             let prepared = !self.prepared_draws.is_empty();
             if let Some(target) = entity_surface {
                 drop(pass);
-                pass = terrain_pass(&mut encoder, target, surface.is_none());
+                pass = terrain_pass(
+                    &mut encoder,
+                    target,
+                    surface.is_none(),
+                    self.own_timing.as_mut(),
+                    "World, entity surface",
+                );
             }
             if static_entity_quads > 0 {
                 pass.stage(self.own_timing.as_mut(), "static block entities");
@@ -13157,7 +13258,16 @@ impl Renderer {
             }
             if translucent_item_quads > 0 && !oit_on {
                 pass.stage(self.own_timing.as_mut(), "translucent items");
-                pass.set_pipeline(&self.translucent_item_pipeline);
+                // The entity stage draws them too (blended, depth writing, as Horizon's own
+                // pipeline for them), writing the colour alone.
+                let translucent_stage = entity_stage.map(external::EntityLayers::colour_only);
+                external::set_entity_pipeline(
+                    &mut pass,
+                    translucent_stage,
+                    &self.translucent_item_pipeline,
+                    false,
+                    self.entity_quads.group(),
+                );
                 pass.set_bind_group(0, &self.entity_group, &[]);
                 pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
                 pass.draw_indexed(
@@ -13166,6 +13276,9 @@ impl Renderer {
                     0..1,
                 );
                 pass.set_bind_group(0, &self.group, &[]);
+                if translucent_stage.is_some() {
+                    pack_frame(&mut pass);
+                }
             }
             // Native terrain models use the block sprite arrays with their own
             // alpha/mipmap policies and ordinary opaque depth. Storage follows
@@ -13996,10 +14109,13 @@ impl Renderer {
                 depth: depth.clone(),
                 render_size: self.world_post.size().unwrap_or(size),
                 jitter: self.world_post.jitter_pixels(),
-                reproject: self.frame_gen.camera_motion(view_proj, frame.camera),
+                reproject: self
+                    .frame_gen
+                    .camera_motion(view_proj, frame.camera, frame.world_warp),
                 near: NEAR_PLANE,
                 far: frame.depth_far,
                 fov_y: frame.fov_degrees.to_radians(),
+                world_warp: WorldWarp::uniform(frame.world_warp),
             };
             let overlay = Overlay {
                 hand_quads: hand_quads * u32::from(!pack_draws_hand),
@@ -14033,8 +14149,11 @@ impl Renderer {
                     frame,
                     (self.pack_post.as_ref())
                         .and_then(|p| p.1.as_ref())
-                        .map(|p| p.sun_path_rotation())
-                        .or_else(|| self.external.as_ref().map(|p| p.sun_path_rotation())),
+                        .map(|p| (p.sun_path_rotation(), frame.sky.moon_angle))
+                        .or_else(|| {
+                            (self.external.as_ref())
+                                .map(|p| (p.sun_path_rotation(), p.moon_angle(frame)))
+                        }),
                 );
                 native_render::world_drawn(&mut native_render::WorldDrawn {
                     device: &self.device,
@@ -14953,7 +15072,7 @@ pub use view_frustum::Frustum;
 
 #[cfg(feature = "test-support")]
 pub fn test_frustum(planes: [Vec4; 6]) -> JoinedFrusta {
-    JoinedFrusta::new(Frustum { planes }, [])
+    JoinedFrusta::new(Frustum { planes, warp: None }, [])
 }
 /// Vanilla's `Projection`: reversed depth (near maps to 1, far to 0, tests
 /// are GREATER_THAN_OR_EQUAL), which keeps far faces a hair apart, like
@@ -15207,6 +15326,7 @@ mod tests {
                 let guarded = taa_frustum(matrix, size);
                 let ordinary = Frustum {
                     planes: frustum(matrix),
+                    warp: None,
                 };
                 for x in [-1.0, 1.0] {
                     for y in [-1.0, 1.0] {
@@ -15253,6 +15373,7 @@ mod tests {
             let matrix = world_projection(70.0, 16.0 / 9.0, 512.0) * pose;
             let view = Frustum {
                 planes: frustum(matrix),
+                warp: None,
             };
             for size in [[1, 1], [320, 180], [1280, 720], [3840, 2160]] {
                 for (x, y) in [(-1.0, 1.0), (1.0, -1.0)] {
@@ -16185,8 +16306,10 @@ mod tests {
     /// For a pack past eight arrays, terrain.wgsl binds sixteen and samples each of them.
     #[test]
     fn terrain_binds_sixteen_sprite_arrays_for_a_pack_that_needs_them() {
-        let source =
-            wgsl_prefix::HDR_LIGHT.to_owned() + &more_sprite_arrays(include_str!("terrain.wgsl"));
+        let source = world_warp::with_warp(
+            &(wgsl_prefix::HDR_LIGHT.to_owned()
+                + &more_sprite_arrays(include_str!("terrain.wgsl"))),
+        );
         let module = naga::front::wgsl::parse_str(&source).unwrap();
         let arrays = module
             .global_variables
@@ -18046,6 +18169,7 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
         let cull = ShadowCull {
             light: Frustum {
                 planes: [Vec4::W; 6],
+                warp: None,
             },
             casters: Some(shadow_casters(camera, light)),
             reach: None,
@@ -18093,6 +18217,7 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
             let cull = ShadowCull {
                 light: Frustum {
                     planes: [Vec4::W; 6],
+                    warp: None,
                 },
                 casters: Some(shadow_casters(camera, Vec3::Y)),
                 reach: None,
@@ -18128,6 +18253,7 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
             let cull = ShadowCull {
                 light: Frustum {
                     planes: [Vec4::W; 6],
+                    warp: None,
                 },
                 casters: None,
                 reach: Some(reach),
@@ -18157,6 +18283,7 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
             * Mat4::look_to_rh(Vec3::ZERO, Vec3::Y, Vec3::Z);
         let view = Frustum {
             planes: frustum(up),
+            warp: None,
         };
         // The section east of the camera's, y 0..16, with ground only in its lowest 2 blocks.
         let mut sections = resident::Resident::<()>::default();
@@ -18169,6 +18296,7 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
         };
         let all = Frustum {
             planes: [Vec4::W; 6],
+            warp: None,
         };
         let shadow = ShadowCull {
             light: all,
@@ -18244,6 +18372,7 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
             let cull = ShadowCull {
                 light: Frustum {
                     planes: [Vec4::W; 6],
+                    warp: None,
                 },
                 casters: Some(shadow_casters(camera, Vec3::Y)),
                 reach: None,

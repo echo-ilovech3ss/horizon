@@ -4,7 +4,7 @@
 use crate::{
     chunk::{Chunk, ColumnLayout, LevelShape, Light, Section},
     containers::{BlockEntity, ModBlockEntity},
-    fast_hash::FxHashMap,
+    fast_hash::{FxHashMap, FxHashSet},
     mobs::spawner::{SpawnDataExt, SpawnerExt},
     section_mask::SectionMask,
 };
@@ -20,11 +20,12 @@ use horizon_protocol::{
 use std::{
     collections::HashMap,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
 };
 
+use super::chunk_cache::{self, Gate, Policy, Why, Zone, now_ms, stats};
 use super::terrain_view::{self, Neighbours, Rules};
 
 const NON_AIR: u8 = 1;
@@ -122,10 +123,18 @@ pub struct ChunkEncoder {
     cache: SectionCache,
     /// Each column's heightmaps, with the sections they were made from.
     heights: std::sync::Mutex<HashMap<(i32, i32), Heights>>,
-    /// Whether to retain encoded wire sections and heightmaps across sends.
-    /// In solo singleplayer there is only one receiver, so keeping wire bytes
-    /// and heightmaps for every sent chunk wastes tens of megabytes of RAM.
+    /// Whether to retain encoded wire sections and heightmaps across sends (the original rule,
+    /// `Policy::legacy`: more than one player). Only a second recipient, or a resend of an
+    /// unchanged section, reads them back, so with one player, or players whose views do
+    /// not overlap, they would only hold memory.
     retain_wire: AtomicBool,
+    /// The columns players are sent together this tick (`chunk_cache::overlap_zones`): what is
+    /// sent there may be sent again.
+    zones: Mutex<Vec<Zone>>,
+    /// The batch being encoded: what an earlier batch kept and a later one reads is a hit.
+    batch: AtomicU32,
+    /// `now_ms` of the last sweep of the caches.
+    maintained: AtomicU32,
     /// The level's sections among a column's: all of them in the Overworld,
     /// y 0 to 255 in the Nether and the End (`DimensionType` min_y and height).
     sections: std::ops::Range<usize>,
@@ -150,17 +159,36 @@ struct SectionCoder {
 struct Heights {
     sections: Vec<std::sync::Weak<Section>>,
     maps: ColumnHeightmaps,
+    /// Whether they are retained for sending again, not just held for the batch that made them.
+    kept: bool,
+    /// The batch that made them (`ChunkEncoder::batch`).
+    batch: u32,
+    /// `now_ms` when kept and when last read, the reads, and what making them cost (µs).
+    made: u32,
+    used: u32,
+    hits: u32,
+    cost_us: u32,
+}
+
+impl Heights {
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<std::sync::Weak<Section>>() * self.sections.capacity()
+            + self
+                .maps
+                .iter()
+                .map(|(_, v)| v.capacity() * 8 + 24)
+                .sum::<usize>()
+    }
 }
 
 /// Heightmap type ids with their packed long arrays.
 type ColumnHeightmaps = Arc<Vec<(i32, Vec<i64>)>>;
 
+type HeightMap = HashMap<(i32, i32), Heights>;
+
 /// A column's cached heightmaps, while it holds the sections they were made
 /// from.
-fn cached_heights(
-    heights: &HashMap<(i32, i32), Heights>,
-    chunk: &Chunk,
-) -> Option<ColumnHeightmaps> {
+fn cached_heights(heights: &HeightMap, chunk: &Chunk) -> Option<ColumnHeightmaps> {
     let h = heights.get(&(chunk.x, chunk.z))?;
     let same = h.sections.len() == chunk.sections.len()
         && h.sections
@@ -170,27 +198,89 @@ fn cached_heights(
     same.then(|| h.maps.clone())
 }
 
-/// Cache a column's heightmaps with the sections they were made from,
-/// dropping the columns whose sections are gone once there are many.
+/// [`cached_heights`] for a send: a read of what an earlier batch kept is a hit.
+fn read_heights(heights: &mut HeightMap, chunk: &Chunk, batch: u32) -> Option<ColumnHeightmaps> {
+    let maps = cached_heights(heights, chunk)?;
+    let h = heights.get_mut(&(chunk.x, chunk.z))?;
+    if h.kept && h.batch != batch {
+        let now = now_ms();
+        stats().heights.lookups.fetch_add(1, Ordering::Relaxed);
+        stats().heights.hit(
+            h.bytes(),
+            now.wrapping_sub(h.made),
+            u64::from(h.cost_us) * 1000,
+        );
+        h.hits += 1;
+        h.used = now;
+    }
+    Some(maps)
+}
+
+/// A column's heightmaps leave `heights` for `why`.
+fn forget_heights(heights: &mut HeightMap, key: (i32, i32), why: Why) {
+    if let Some(h) = heights.remove(&key)
+        && h.kept
+    {
+        stats().heights.dropped(why, h.bytes(), h.hits);
+    }
+}
+
+fn clear_heights(heights: &mut HeightMap, why: Why) {
+    for (_, h) in heights.drain() {
+        if h.kept {
+            stats().heights.dropped(why, h.bytes(), h.hits);
+        }
+    }
+}
+
+/// Cache a column's heightmaps with the sections they were made from. The
+/// original rule drops the columns whose sections are gone once there are many.
 fn keep_heights(
-    heights: &mut HashMap<(i32, i32), Heights>,
+    heights: &mut HeightMap,
     key: (i32, i32),
     sections: &[Arc<Section>],
     maps: &ColumnHeightmaps,
+    made: Made,
 ) {
-    if heights.len() >= CACHE_SWEEP / 4 {
-        heights.retain(|_, h| h.sections.iter().all(|w| w.strong_count() > 0));
+    if Policy::get().legacy && heights.len() >= CACHE_SWEEP / 4 {
+        heights.retain(|_, h| {
+            let live = h.sections.iter().all(|w| w.strong_count() > 0);
+            if !live && h.kept {
+                stats().heights.dropped(Why::Dead, h.bytes(), h.hits);
+            }
+            live
+        });
         if heights.len() >= CACHE_SWEEP / 8 {
-            heights.clear();
+            clear_heights(heights, Why::Budget);
         }
     }
-    heights.insert(
-        key,
-        Heights {
-            sections: sections.iter().map(Arc::downgrade).collect(),
-            maps: maps.clone(),
-        },
-    );
+    forget_heights(heights, key, Why::Other);
+    let now = now_ms();
+    let h = Heights {
+        sections: sections.iter().map(Arc::downgrade).collect(),
+        maps: maps.clone(),
+        kept: made.kept,
+        batch: made.batch,
+        made: now,
+        used: now,
+        hits: 0,
+        cost_us: made.cost_us,
+    };
+    if h.kept {
+        stats()
+            .heights
+            .stored(h.bytes(), u64::from(h.cost_us) * 1000);
+    }
+    heights.insert(key, h);
+}
+
+/// Where a cached thing came from.
+#[derive(Clone, Copy)]
+struct Made {
+    /// Retained for later, or only held for the batch.
+    kept: bool,
+    batch: u32,
+    cost_us: u32,
 }
 
 /// What a resident section gives the wire, kept while the section is
@@ -203,29 +293,212 @@ struct Encoded {
     non_air: bool,
     /// LevelChunkSection.write, and its block entity blocks.
     wire: Option<(Arc<[u8]>, Entities)>,
+    /// Whether the wire is retained for sending again, not just held for the batch that made it.
+    kept: bool,
+    /// The batch that made the wire (`ChunkEncoder::batch`).
+    batch: u32,
+    /// The column it was kept for (`MAX`: unknown).
+    col: (i32, i32),
+    /// `now_ms` when the wire was made and when it was last read, the reads, and what making it
+    /// cost (µs).
+    made: u32,
+    used: u32,
+    hits: u32,
+    cost_us: u32,
 }
 
-type SectionCache = std::sync::Mutex<FxHashMap<usize, Encoded>>;
+fn wire_len((bytes, entities): &Warmed) -> usize {
+    bytes.len() + entities.len() * std::mem::size_of::<(u16, u32)>()
+}
 
-/// A section's entry in the locked cache, made with `non_air` when missing.
-fn entry<'a>(
-    coder: &SectionCoder,
-    cache: &'a mut FxHashMap<usize, Encoded>,
-    section: &Arc<Section>,
-) -> &'a mut Encoded {
-    if cache.len() >= CACHE_SWEEP {
-        cache.retain(|_, e| e.section.strong_count() > 0);
-        if cache.len() >= CACHE_SWEEP / 2 {
-            cache.clear();
-        }
-    }
-    cache
-        .entry(Arc::as_ptr(section) as usize)
-        .or_insert_with(|| Encoded {
+impl Encoded {
+    fn new(coder: &SectionCoder, section: &Arc<Section>) -> Self {
+        Self {
             section: Arc::downgrade(section),
             non_air: coder.non_air(section),
             wire: None,
-        })
+            kept: false,
+            batch: 0,
+            col: (i32::MAX, i32::MAX),
+            made: 0,
+            used: 0,
+            hits: 0,
+            cost_us: 0,
+        }
+    }
+
+    /// Drop the wire (what is left is the tiny `non_air`): `bytes` is the map's count.
+    fn release(&mut self, bytes: &mut usize, why: Why) {
+        if let Some(wire) = self.wire.take() {
+            let n = wire_len(&wire);
+            *bytes -= n;
+            if self.kept {
+                stats().sections.dropped(why, n, self.hits);
+            }
+            self.kept = false;
+        }
+    }
+}
+
+/// The sections looked at, by address, and the bytes of their wires.
+#[derive(Default)]
+struct SectionMap {
+    map: FxHashMap<usize, Encoded>,
+    /// The bytes of every wire here, kept or only held for a batch.
+    bytes: usize,
+    /// Addresses sent once, for second-hit admission (no `Weak`: a reused address only
+    /// admits a wire early).
+    seen: FxHashSet<usize>,
+}
+
+type SectionCache = std::sync::Mutex<SectionMap>;
+
+impl SectionMap {
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+    fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &Encoded> {
+        self.map.values()
+    }
+    fn get(&self, key: &usize) -> Option<&Encoded> {
+        self.map.get(key)
+    }
+
+    /// The original rule: past many entries, drop those of sections that are gone, and all
+    /// of them if that is not enough.
+    fn legacy_sweep(&mut self) {
+        if Policy::get().legacy && self.map.len() >= CACHE_SWEEP {
+            self.retain_live(Why::Dead);
+            if self.map.len() >= CACHE_SWEEP / 2 {
+                self.clear(Why::Budget);
+            }
+        }
+    }
+
+    /// A section's entry, made with `non_air` when missing.
+    fn entry(&mut self, coder: &SectionCoder, section: &Arc<Section>) -> &mut Encoded {
+        self.legacy_sweep();
+        self.map
+            .entry(Arc::as_ptr(section) as usize)
+            .or_insert_with(|| Encoded::new(coder, section))
+    }
+
+    /// Store a wire made at `made.batch`, kept for later or only for the batch.
+    fn store(&mut self, coder: &SectionCoder, section: &Arc<Section>, wire: Warmed, made: Made) {
+        let n = wire_len(&wire);
+        let now = now_ms();
+        self.legacy_sweep();
+        let e = self
+            .map
+            .entry(Arc::as_ptr(section) as usize)
+            .or_insert_with(|| Encoded::new(coder, section));
+        e.release(&mut self.bytes, Why::Other);
+        e.wire = Some(wire);
+        e.kept = made.kept;
+        e.batch = made.batch;
+        e.made = now;
+        e.used = now;
+        e.hits = 0;
+        e.cost_us = made.cost_us;
+        self.bytes += n;
+        if made.kept {
+            stats().sections.stored(n, u64::from(made.cost_us) * 1000);
+        }
+    }
+
+    /// The wire of a section, counting a read of one kept by an earlier batch as a hit.
+    fn read(&mut self, key: usize, batch: u32) -> Option<Warmed> {
+        let e = self.map.get_mut(&key)?;
+        let wire = e.wire.clone()?;
+        if e.kept && e.batch != batch {
+            let now = now_ms();
+            stats().sections.lookups.fetch_add(1, Ordering::Relaxed);
+            stats().sections.hit(
+                wire_len(&wire),
+                now.wrapping_sub(e.made),
+                u64::from(e.cost_us) * 1000,
+            );
+            e.hits += 1;
+            e.used = now;
+        }
+        Some(wire)
+    }
+
+    fn retain_live(&mut self, why: Why) {
+        let bytes = &mut self.bytes;
+        self.map.retain(|_, e| {
+            if e.section.strong_count() > 0 {
+                return true;
+            }
+            e.release(bytes, why);
+            false
+        });
+    }
+
+    /// Drop the wires, keeping the entries' `non_air`.
+    fn clear_wires(&mut self, why: Why) {
+        let bytes = &mut self.bytes;
+        for e in self.map.values_mut() {
+            e.release(bytes, why);
+        }
+    }
+
+    fn clear(&mut self, why: Why) {
+        self.clear_wires(why);
+        self.map.clear();
+        self.seen.clear();
+    }
+
+    fn remove(&mut self, key: usize, why: Why) {
+        if let Some(mut e) = self.map.remove(&key) {
+            e.release(&mut self.bytes, why);
+        }
+    }
+
+    /// Drop the sections that are gone, and wires kept and unread for `ttl_ms`.
+    fn sweep(&mut self, now: u32, ttl_ms: &dyn Fn((i32, i32)) -> u32) {
+        self.retain_live(Why::Dead);
+        let bytes = &mut self.bytes;
+        for e in self.map.values_mut() {
+            // What a batch made and never settled (no `clear_batch_wire`) goes after a while too.
+            let ttl = if e.kept { ttl_ms(e.col) } else { STRAY_MS };
+            if e.wire.is_some() && now.wrapping_sub(e.used) > ttl {
+                e.release(bytes, Why::Old);
+            }
+        }
+        if self.seen.len() > 1 << 16 {
+            self.seen.clear();
+        }
+    }
+
+    /// Drop the kept wires read longest ago until `excess` bytes are freed.
+    fn evict(&mut self, excess: usize) -> usize {
+        let mut kept: Vec<(u32, usize)> = self
+            .map
+            .iter()
+            .filter(|(_, e)| e.kept && e.wire.is_some())
+            .map(|(k, e)| (e.used, *k))
+            .collect();
+        kept.sort_unstable();
+        let before = self.bytes;
+        for (_, key) in kept {
+            if before - self.bytes >= excess {
+                break;
+            }
+            if let Some(e) = self.map.get_mut(&key) {
+                e.release(&mut self.bytes, Why::Budget);
+            }
+        }
+        before - self.bytes
+    }
 }
 
 impl SectionCoder {
@@ -242,25 +515,44 @@ impl SectionCoder {
             (0..BLOCKS).any(|i| non_air(section.blocks.get(i)))
         }
     }
+
+    /// The wire of a section and what it took (µs).
+    fn timed_wire(&self, section: &Section) -> (Warmed, u32) {
+        let start = std::time::Instant::now();
+        let wire = self.wire(section);
+        (
+            wire,
+            start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32,
+        )
+    }
 }
 
 fn section_wire(
     coder: &SectionCoder,
     cache: &SectionCache,
     section: &Arc<Section>,
+    batch: u32,
     retain: bool,
 ) -> Warmed {
-    let cached = cache
-        .lock()
-        .unwrap()
-        .get(&(Arc::as_ptr(section) as usize))
-        .and_then(|e| e.wire.clone());
+    let key = Arc::as_ptr(section) as usize;
+    let cached = cache.lock().unwrap().read(key, batch);
     if let Some(wire) = cached {
         return wire;
     }
-    let wire = coder.wire(section);
-    if retain {
-        entry(coder, &mut cache.lock().unwrap(), section).wire = Some(wire.clone());
+    let (wire, cost_us) = coder.timed_wire(section);
+    stats().sections.lookups.fetch_add(1, Ordering::Relaxed);
+    // Only a wire kept for later is stored: nothing ends this encode, as a batch's end settles
+    // what `warm` made.
+    if retain && Policy::get().sections {
+        let made = Made {
+            kept: true,
+            batch,
+            cost_us,
+        };
+        cache
+            .lock()
+            .unwrap()
+            .store(coder, section, wire.clone(), made);
     }
     wire
 }
@@ -280,7 +572,7 @@ fn occupied(
                 .get(s.blocks.get(0) as usize)
                 .is_some_and(|f| f & NON_AIR != 0)
         } else {
-            entry(coder, &mut entries, s).non_air
+            entries.entry(coder, s).non_air
         };
         if non_air {
             bits.insert(i);
@@ -417,8 +709,11 @@ impl SectionCoder {
     }
 }
 
-/// Sections kept before the ones no longer resident are dropped.
+/// Sections kept before the ones no longer resident are dropped (the original rule).
 const CACHE_SWEEP: usize = 1 << 15;
+
+/// How long what a batch made may stay when nothing ended the batch, in ms.
+const STRAY_MS: u32 = 10_000;
 
 /// Listed uncached section occurrences below which a batch is encoded on the tick's thread
 /// alone: waking the warm-up threads costs more than a few sections.
@@ -435,9 +730,13 @@ struct Warm {
     heightmaps: Option<(Arc<crate::save::SaveTables>, i32, i32, i32)>,
     columns: Vec<((i32, i32), Vec<Arc<Section>>)>,
     heights: Vec<OnceLock<ColumnHeightmaps>>,
+    /// What each column's heightmaps took (µs).
+    heights_cost: Vec<AtomicU32>,
     sections: Vec<Arc<Section>>,
     next: AtomicUsize,
     done: Vec<OnceLock<Warmed>>,
+    /// What each section took to encode (µs).
+    cost: Vec<AtomicU32>,
 }
 type Warmed = (Arc<[u8]>, Entities);
 impl Warm {
@@ -447,12 +746,17 @@ impl Warm {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
             if let Some((_, sections)) = self.columns.get(i) {
                 if let Some((tables, column_min_y, min_y, height)) = &self.heightmaps {
+                    let start = std::time::Instant::now();
                     let maps = crate::save::client_heightmaps_in(
                         sections,
                         *column_min_y,
                         tables,
                         *min_y,
                         *height,
+                    );
+                    self.heights_cost[i].store(
+                        start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32,
+                        Ordering::Relaxed,
                     );
                     let _ = self.heights[i].set(Arc::new(maps));
                 }
@@ -462,7 +766,9 @@ impl Warm {
             let Some(s) = self.sections.get(i) else {
                 return;
             };
-            let _ = self.done[i].set(self.coder.wire(s));
+            let (wire, cost_us) = self.coder.timed_wire(s);
+            self.cost[i].store(cost_us, Ordering::Relaxed);
+            let _ = self.done[i].set(wire);
         }
     }
 }
@@ -485,25 +791,49 @@ pub(super) struct TerrainEncoder {
 pub(super) struct TerrainSections {
     coder: Option<std::sync::Weak<SectionCoder>>,
     entries: FxHashMap<usize, Encoded>,
+    /// The bytes of the wires held, counted in `Stats::worker_bytes`.
+    bytes: usize,
 }
 
 impl TerrainSections {
+    fn clear(&mut self) {
+        self.entries.clear();
+        stats()
+            .worker_bytes
+            .fetch_sub(self.bytes, Ordering::Relaxed);
+        self.bytes = 0;
+    }
+
     fn wire(&mut self, coder: &Arc<SectionCoder>, section: &Arc<Section>) -> Warmed {
         if self
             .coder
             .as_ref()
             .is_none_or(|old| old.as_ptr() != Arc::as_ptr(coder))
         {
-            self.entries.clear();
+            self.clear();
             self.coder = Some(Arc::downgrade(coder));
         }
         if self.entries.len() >= 128 {
-            self.entries.clear();
+            self.clear();
         }
-        entry(coder, &mut self.entries, section)
-            .wire
-            .get_or_insert_with(|| coder.wire(section))
-            .clone()
+        let e = self
+            .entries
+            .entry(Arc::as_ptr(section) as usize)
+            .or_insert_with(|| Encoded::new(coder, section));
+        if e.wire.is_none() {
+            let wire = coder.wire(section);
+            let n = wire_len(&wire);
+            self.bytes += n;
+            stats().worker_bytes.fetch_add(n, Ordering::Relaxed);
+            e.wire = Some(wire);
+        }
+        e.wire.clone().unwrap()
+    }
+}
+
+impl Drop for TerrainSections {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -993,6 +1323,9 @@ impl ChunkEncoder {
             cache: Default::default(),
             heights: Default::default(),
             retain_wire: AtomicBool::new(true),
+            zones: Mutex::default(),
+            batch: AtomicU32::new(1),
+            maintained: AtomicU32::new(0),
             sections: 0..ColumnLayout::VANILLA.sections(),
             column: ColumnLayout::VANILLA,
             sky: true,
@@ -1009,28 +1342,190 @@ impl ChunkEncoder {
         ChunkBiomeData::from_biomes([chunk.x, chunk.z], &biomes)
     }
 
-    /// Control whether encoded wire sections and heightmaps are retained across sends.
-    /// Dropping retention clears already-stored wire payloads and heightmaps while keeping
-    /// the tiny `non_air` bits intact.
+    /// The original rule (`Policy::legacy`): whether more than one player is on; turning it off
+    /// drops what is kept.
     pub fn set_retain_wire(&self, retain: bool) {
         let prev = self.retain_wire.swap(retain, Ordering::Relaxed);
-        if prev && !retain {
-            *self.heights.lock().unwrap() = HashMap::new();
-            let mut cache = self.cache.lock().unwrap();
-            for e in cache.values_mut() {
-                e.wire = None;
-            }
+        if prev && !retain && Policy::get().legacy {
+            clear_heights(&mut self.heights.lock().unwrap(), Why::Other);
+            self.cache.lock().unwrap().clear_wires(Why::Other);
         }
     }
 
-    /// Drop wire bytes and heightmaps populated by a solo warm-up batch after
-    /// `bodies_with` has consumed them.
-    pub fn clear_batch_wire(&self) {
-        if !self.retain_wire.load(Ordering::Relaxed) {
-            self.heights.lock().unwrap().clear();
+    /// The columns two or more players are sent this tick: only what is sent there is kept for
+    /// sending again, and what was kept elsewhere ages out sooner.
+    pub fn set_zones(&self, zones: Vec<Zone>) {
+        if !zones.is_empty() {
+            chunk_cache::note_overlap();
+        }
+        *self.zones.lock().unwrap() = zones;
+    }
+
+    /// Whether a column is in a zone: sent to more than one player, or about to be.
+    pub fn in_zone(&self, key: (i32, i32)) -> bool {
+        chunk_cache::in_zones(&self.zones.lock().unwrap(), key)
+    }
+
+    /// Whether anything is kept for sending again at all.
+    fn retaining(&self) -> bool {
+        match Policy::get().gate {
+            Gate::Always => true,
+            Gate::Never => false,
+            Gate::Guests => self.retain_wire.load(Ordering::Relaxed),
+            Gate::Overlap => !self.zones.lock().unwrap().is_empty(),
+        }
+    }
+
+    /// Whether what is sent of a column is kept for sending again.
+    fn admits(&self, key: (i32, i32)) -> bool {
+        match Policy::get().gate {
+            Gate::Always => true,
+            Gate::Never => false,
+            Gate::Guests => self.retain_wire.load(Ordering::Relaxed),
+            Gate::Overlap => self.in_zone(key),
+        }
+    }
+
+    /// End a batch of columns (`warm`, then their bodies): what the batch made and nobody is
+    /// likely to read again goes, what may be read again stays, as the policy admits it. A
+    /// section's wire is kept while players' views overlap, and with `second` only once it
+    /// is sent for the second time; heightmaps likewise.
+    pub fn clear_batch_wire(&self, columns: &[&Chunk]) {
+        let batch = self.batch.fetch_add(1, Ordering::Relaxed);
+        let policy = Policy::get();
+        let retaining = self.retaining();
+        let admit: Vec<bool> = columns.iter().map(|c| self.admits((c.x, c.z))).collect();
+        let st = stats();
+        st.batches.fetch_add(1, Ordering::Relaxed);
+        if retaining {
+            st.batches_retaining.fetch_add(1, Ordering::Relaxed);
+        }
+        {
             let mut cache = self.cache.lock().unwrap();
-            for e in cache.values_mut() {
-                e.wire = None;
+            let cache = &mut *cache;
+            for (chunk, &admit) in columns.iter().zip(&admit) {
+                for s in &chunk.sections[self.sections.clone()] {
+                    let key = Arc::as_ptr(s) as usize;
+                    let Some(e) = cache.map.get_mut(&key) else {
+                        continue;
+                    };
+                    if e.wire.is_none() || e.kept || e.batch != batch {
+                        continue;
+                    }
+                    // Made by this batch and not kept yet.
+                    let second = !policy.second_hit || !cache.seen.insert(key);
+                    if admit && policy.sections && second {
+                        e.kept = true;
+                        e.col = (chunk.x, chunk.z);
+                        e.made = now_ms();
+                        e.used = e.made;
+                        let n = e.wire.as_ref().map_or(0, wire_len);
+                        stats().sections.stored(n, u64::from(e.cost_us) * 1000);
+                    } else {
+                        e.release(&mut cache.bytes, Why::Other);
+                    }
+                }
+            }
+        }
+        {
+            let mut heights = self.heights.lock().unwrap();
+            for (chunk, &admit) in columns.iter().zip(&admit) {
+                let key = (chunk.x, chunk.z);
+                let Some(h) = heights.get_mut(&key) else {
+                    continue;
+                };
+                if h.kept || h.batch != batch {
+                    continue;
+                }
+                if admit && policy.heights {
+                    h.kept = true;
+                    h.made = now_ms();
+                    h.used = h.made;
+                    stats()
+                        .heights
+                        .stored(h.bytes(), u64::from(h.cost_us) * 1000);
+                } else {
+                    heights.remove(&key);
+                }
+            }
+        }
+        if !policy.legacy {
+            self.enforce_budget();
+        }
+    }
+
+    /// Sweep the caches now and then: sections that are gone, and what nobody read for as long
+    /// as the policy lets it stay (longer while views overlap, a moment when they do not).
+    /// Called each tick.
+    pub fn maintain(&self) {
+        let policy = Policy::get();
+        if policy.legacy {
+            return;
+        }
+        let now = now_ms();
+        let last = self.maintained.load(Ordering::Relaxed);
+        if now.wrapping_sub(last) < 2_000 {
+            return;
+        }
+        self.maintained.store(now, Ordering::Relaxed);
+        // What is kept where players are sent the same columns stays for the long limit, the
+        // rest only for the short one.
+        let zones = self.zones.lock().unwrap().clone();
+        let ttl = |col| {
+            if Policy::get().legacy || chunk_cache::in_zones(&zones, col) {
+                policy.ttl_ms
+            } else {
+                policy.idle_ttl_ms
+            }
+        };
+        self.cache.lock().unwrap().sweep(now, &ttl);
+        {
+            let mut heights = self.heights.lock().unwrap();
+            let gone: Vec<_> = heights
+                .iter()
+                .filter_map(|(k, h)| {
+                    if h.sections.iter().any(|w| w.strong_count() == 0) {
+                        Some((*k, Why::Dead))
+                    } else if now.wrapping_sub(h.used) > if h.kept { ttl(*k) } else { STRAY_MS } {
+                        Some((*k, Why::Old))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (key, why) in gone {
+                forget_heights(&mut heights, key, why);
+            }
+        }
+        self.enforce_budget();
+    }
+
+    /// Drop the sections and heightmaps read longest ago while the three caches hold more
+    /// than their shared budget.
+    fn enforce_budget(&self) {
+        let budget = chunk_cache::budget();
+        let held = chunk_cache::retained_bytes();
+        if held <= budget {
+            return;
+        }
+        // Down to nine tenths, so that the next batch does not evict again.
+        let mut excess = held - budget * 9 / 10;
+        excess -= self.cache.lock().unwrap().evict(excess).min(excess);
+        if excess > 0 {
+            let mut heights = self.heights.lock().unwrap();
+            let mut kept: Vec<_> = heights
+                .iter()
+                .filter(|(_, h)| h.kept)
+                .map(|(k, h)| (h.used, *k))
+                .collect();
+            kept.sort_unstable();
+            for (_, key) in kept {
+                if excess == 0 {
+                    break;
+                }
+                let n = heights.get(&key).map_or(0, Heights::bytes);
+                forget_heights(&mut heights, key, Why::Budget);
+                excess = excess.saturating_sub(n);
             }
         }
     }
@@ -1038,11 +1533,13 @@ impl ChunkEncoder {
     /// The client heightmaps (Heightmap.prime over the column), from the
     /// cache while the column's sections are unchanged.
     fn heightmaps(&self, chunk: &Chunk, tables: &crate::save::SaveTables) -> ColumnHeightmaps {
-        let cached = cached_heights(&self.heights.lock().unwrap(), chunk);
+        let batch = self.batch.load(Ordering::Relaxed);
+        let cached = read_heights(&mut self.heights.lock().unwrap(), chunk, batch);
         if let Some(maps) = cached {
             return maps;
         }
         let (min_y, height) = self.level();
+        let start = std::time::Instant::now();
         let maps = Arc::new(crate::save::client_heightmaps_in(
             &chunk.sections,
             chunk.min_y(),
@@ -1050,9 +1547,20 @@ impl ChunkEncoder {
             min_y,
             height,
         ));
-        if self.retain_wire.load(Ordering::Relaxed) {
+        stats().heights.lookups.fetch_add(1, Ordering::Relaxed);
+        if self.retaining() && Policy::get().heights {
             let mut heights = self.heights.lock().unwrap();
-            keep_heights(&mut heights, (chunk.x, chunk.z), &chunk.sections, &maps);
+            keep_heights(
+                &mut heights,
+                (chunk.x, chunk.z),
+                &chunk.sections,
+                &maps,
+                Made {
+                    kept: true,
+                    batch,
+                    cost_us: start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32,
+                },
+            );
         }
         maps
     }
@@ -1068,8 +1576,11 @@ impl ChunkEncoder {
     /// Drop the encoded sections and heightmaps kept for sending again, with
     /// their tables' memory: nobody is on to send them to.
     pub fn forget_cache(&self) {
-        *self.cache.lock().unwrap() = FxHashMap::default();
-        *self.heights.lock().unwrap() = HashMap::new();
+        self.cache.lock().unwrap().clear(Why::Other);
+        *self.cache.lock().unwrap() = SectionMap::default();
+        let mut heights = self.heights.lock().unwrap();
+        clear_heights(&mut heights, Why::Other);
+        *heights = HashMap::new();
     }
 
     /// The section entries and the column heightmaps cached, each as (entries, bytes).
@@ -1077,15 +1588,10 @@ impl ChunkEncoder {
         use std::mem::size_of;
         let (entries, sections, wire) = {
             let cache = self.cache.lock().unwrap();
-            let wire: usize = cache
-                .values()
-                .filter_map(|e| e.wire.as_ref())
-                .map(|(bytes, entities)| bytes.len() + entities.len() * size_of::<(u16, u32)>())
-                .sum();
             (
                 cache.len(),
                 cache.capacity() * (size_of::<(usize, Encoded)>() + 1),
-                wire,
+                cache.bytes,
             )
         };
         let heights = self.heights.lock().unwrap();
@@ -1107,17 +1613,9 @@ impl ChunkEncoder {
             ),
         ]
     }
-    fn entry<'a>(
-        &self,
-        cache: &'a mut FxHashMap<usize, Encoded>,
-        section: &Arc<Section>,
-    ) -> &'a mut Encoded {
-        entry(&self.coder, cache, section)
-    }
-
     #[cfg(test)]
     fn cached<T>(&self, section: &Arc<Section>, read: impl FnOnce(&mut Encoded) -> T) -> T {
-        read(self.entry(&mut self.cache.lock().unwrap(), section))
+        read(self.cache.lock().unwrap().entry(&self.coder, section))
     }
 
     fn section_wire(&self, section: &Arc<Section>) -> Warmed {
@@ -1125,7 +1623,8 @@ impl ChunkEncoder {
             &self.coder,
             &self.cache,
             section,
-            self.retain_wire.load(Ordering::Relaxed),
+            self.batch.load(Ordering::Relaxed),
+            self.retaining(),
         )
     }
     /// Encode for a level of `shape`: its chunks hold `shape.column()`, of
@@ -1138,7 +1637,7 @@ impl ChunkEncoder {
         self.sections = lo.min(column.sections())..(lo + n).min(column.sections());
         self.sky = shape.sky_light;
         // The heightmaps depend on the level's height.
-        self.heights.get_mut().unwrap().clear();
+        clear_heights(self.heights.get_mut().unwrap(), Why::Other);
     }
     pub fn entity_type(&self, state: u32) -> Option<i32> {
         self.entity_types
@@ -1379,10 +1878,14 @@ impl ChunkEncoder {
     fn release_read(&self, chunk: &Chunk) {
         let mut cache = self.cache.lock().unwrap();
         for s in &chunk.sections {
-            cache.remove(&(Arc::as_ptr(s) as usize));
+            cache.remove(Arc::as_ptr(s) as usize, Why::Other);
         }
         drop(cache);
-        self.heights.lock().unwrap().remove(&(chunk.x, chunk.z));
+        forget_heights(
+            &mut self.heights.lock().unwrap(),
+            (chunk.x, chunk.z),
+            Why::Other,
+        );
     }
 
     /// An encoder of the same level with caches of its own, for threads that encode saved chunks no
@@ -1400,6 +1903,9 @@ impl ChunkEncoder {
             cache: Default::default(),
             heights: Default::default(),
             retain_wire: AtomicBool::new(self.retain_wire.load(Ordering::Relaxed)),
+            zones: Mutex::new(self.zones.lock().unwrap().clone()),
+            batch: AtomicU32::new(1),
+            maintained: AtomicU32::new(0),
             sections: self.sections.clone(),
             column: self.column,
             sky: self.sky,
@@ -1478,8 +1984,10 @@ impl ChunkEncoder {
                 .clone()
                 .map(|t| (t, self.column.min_y(), min_y, height)),
             heights: stale.iter().map(|_| OnceLock::new()).collect(),
+            heights_cost: stale.iter().map(|_| AtomicU32::new(0)).collect(),
             columns: stale,
             done: sections.iter().map(|_| OnceLock::new()).collect(),
+            cost: sections.iter().map(|_| AtomicU32::new(0)).collect(),
             sections,
             next: AtomicUsize::new(0),
         })
@@ -1487,18 +1995,34 @@ impl ChunkEncoder {
 
     /// Cache what a job's threads have finished.
     fn keep(&self, job: &Warm) {
+        let batch = self.batch.load(Ordering::Relaxed);
         {
             let mut heights = self.heights.lock().unwrap();
-            for ((key, sections), done) in job.columns.iter().zip(&job.heights) {
+            for (((key, sections), done), cost) in
+                job.columns.iter().zip(&job.heights).zip(&job.heights_cost)
+            {
                 if let Some(maps) = done.get() {
-                    keep_heights(&mut heights, *key, sections, maps);
+                    stats().heights.lookups.fetch_add(1, Ordering::Relaxed);
+                    let made = Made {
+                        kept: false,
+                        batch,
+                        cost_us: cost.load(Ordering::Relaxed),
+                    };
+                    keep_heights(&mut heights, *key, sections, maps, made);
                 }
             }
         }
+        // Held for this batch; `clear_batch_wire` keeps what the policy admits.
         let mut cache = self.cache.lock().unwrap();
-        for (s, done) in job.sections.iter().zip(&job.done) {
+        for ((s, done), cost) in job.sections.iter().zip(&job.done).zip(&job.cost) {
             if let Some(wire) = done.get() {
-                self.entry(&mut cache, s).wire = Some(wire.clone());
+                stats().sections.lookups.fetch_add(1, Ordering::Relaxed);
+                let made = Made {
+                    kept: false,
+                    batch,
+                    cost_us: cost.load(Ordering::Relaxed),
+                };
+                cache.store(&self.coder, s, wire.clone(), made);
             }
         }
     }
@@ -3177,6 +3701,90 @@ mod tests {
         assert_eq!(encoder.update_tag(at, 1, &spawner(7)), None);
     }
 
+    /// The section map counts the bytes of the wires it holds, and lets go of the wires of
+    /// sections that are gone, of those unread for too long, and of the least recently read ones
+    /// when it has to make room.
+    #[test]
+    fn the_section_map_drops_gone_sections_old_wires_and_the_least_read() {
+        let encoder = encoder();
+        let mut chunk = Chunk::empty(0, 0);
+        for y in [2, 20, 40, 60] {
+            chunk.set(1, MIN_Y + y, 3, 1);
+        }
+        let sections: Vec<_> = (0..4).map(|i| chunk.sections[i].clone()).collect();
+        let keys: Vec<usize> = sections.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+        let key = |i: usize| keys[i];
+        let mut map = SectionMap::default();
+        let made = Made {
+            kept: true,
+            batch: 1,
+            cost_us: 7,
+        };
+        for s in &sections {
+            let wire = encoder.coder.wire(s);
+            map.store(&encoder.coder, s, wire, made);
+        }
+        let held = |map: &SectionMap| {
+            map.values()
+                .filter_map(|e| e.wire.as_ref())
+                .map(wire_len)
+                .sum::<usize>()
+        };
+        assert!(map.bytes > 0);
+        assert_eq!(map.bytes, held(&map));
+        // A wire read by a later batch is a hit: it counts, and is not the least recently read.
+        for (i, used) in [(0, 50), (1, 10), (2, 30), (3, 40)] {
+            map.map.get_mut(&key(i)).unwrap().used = used;
+        }
+        assert!(map.read(key(1), 2).is_some());
+        assert_eq!(map.map[&key(1)].hits, 1);
+        map.map.get_mut(&key(1)).unwrap().used = 10;
+        // Room for one wire: the least recently read go until it is made.
+        let one = wire_len(map.map[&key(2)].wire.as_ref().unwrap());
+        assert!(map.evict(one) >= one);
+        assert!(
+            map.map[&key(1)].wire.is_none(),
+            "the oldest read goes first"
+        );
+        assert_eq!(map.bytes, held(&map));
+        // Wires unread for longer than the limit go; what was read lately stays.
+        map.sweep(60, &|_| 25);
+        let live: Vec<_> = (0..4)
+            .filter(|&i| map.map[&key(i)].wire.is_some())
+            .collect();
+        assert_eq!(live, [0, 3]);
+        assert_eq!(map.bytes, held(&map));
+        // A section nothing holds any more goes, entry and all.
+        let gone = key(0);
+        drop(chunk);
+        drop(sections);
+        map.sweep(60, &|_| u32::MAX);
+        assert!(map.get(&gone).is_none());
+        assert_eq!(map.bytes, held(&map));
+    }
+
+    /// What a batch made and nobody settled does not stay for ever.
+    #[test]
+    fn a_wire_held_for_a_batch_that_never_ended_goes_after_a_while() {
+        let encoder = encoder();
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(1, MIN_Y + 2, 3, 1);
+        let section = chunk.sections[0].clone();
+        let mut map = SectionMap::default();
+        let made = Made {
+            kept: false,
+            batch: 1,
+            cost_us: 0,
+        };
+        map.store(&encoder.coder, &section, encoder.coder.wire(&section), made);
+        assert!(map.bytes > 0);
+        let now = now_ms();
+        map.sweep(now, &|_| STRAY_MS);
+        assert!(map.bytes > 0, "still wanted by its batch");
+        map.sweep(now.wrapping_add(STRAY_MS + 1), &|_| STRAY_MS);
+        assert_eq!(map.bytes, 0);
+    }
+
     #[test]
     fn solo_mode_reuses_warmed_batch_then_clears_wire_and_heightmaps() {
         let mut encoder = encoder();
@@ -3195,7 +3803,7 @@ mod tests {
         world.chunks.insert((0, 0), Arc::new(chunk));
         let col = &*world.chunks[&(0, 0)];
 
-        // With retention disabled, an uncached encode leaves no wire or heightmaps cached.
+        // Without retention an uncached encode leaves no wire or heightmaps cached.
         encoder.set_retain_wire(false);
         let expected = encoder.body_in(col, &world);
         assert!(encoder.heights.lock().unwrap().is_empty());
@@ -3209,8 +3817,8 @@ mod tests {
         );
 
         // Warming stages heightmaps and wire bytes; heightmaps() and section_wire() reuse them
-        // even while retention is disabled, and clear_batch_wire() drops them afterward while
-        // keeping `non_air` entries intact.
+        // while retention is off, and clear_batch_wire() drops them afterward while keeping
+        // `non_air` entries intact.
         let job = encoder.job(&[col]).unwrap();
         job.run();
         encoder.keep(&job);
@@ -3225,7 +3833,7 @@ mod tests {
             &warmed_wire.0
         ));
         assert_eq!(encoder.body_in(col, &world), expected);
-        encoder.clear_batch_wire();
+        encoder.clear_batch_wire(&[col]);
         assert!(encoder.heights.lock().unwrap().is_empty());
         assert!(
             encoder
@@ -3237,10 +3845,14 @@ mod tests {
         );
         assert!(!encoder.cache.lock().unwrap().is_empty());
 
-        // Enabling retention keeps entries across clear_batch_wire(), and disabling it clears them.
+        // Retention keeps what a batch made across clear_batch_wire(), and a later batch reads it back.
         encoder.set_retain_wire(true);
+        encoder.set_zones(vec![(0, 0, 0, 0)]);
+        let job = encoder.job(&[col]).unwrap();
+        job.run();
+        encoder.keep(&job);
         assert_eq!(encoder.body_in(col, &world), expected);
-        encoder.clear_batch_wire();
+        encoder.clear_batch_wire(&[col]);
         assert_eq!(encoder.heights.lock().unwrap().len(), 1);
         assert!(
             encoder
@@ -3250,15 +3862,20 @@ mod tests {
                 .values()
                 .any(|e| e.wire.is_some())
         );
+        assert_eq!(encoder.body_in(col, &world), expected);
+        // The original rule drops what is kept when retention ends; the others let it age out.
         encoder.set_retain_wire(false);
-        assert!(encoder.heights.lock().unwrap().is_empty());
-        assert!(
-            encoder
-                .cache
-                .lock()
-                .unwrap()
-                .values()
-                .all(|e| e.wire.is_none())
-        );
+        encoder.set_zones(Vec::new());
+        if Policy::get().legacy {
+            assert!(encoder.heights.lock().unwrap().is_empty());
+            assert!(
+                encoder
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .all(|e| e.wire.is_none())
+            );
+        }
     }
 }

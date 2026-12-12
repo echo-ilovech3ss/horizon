@@ -493,10 +493,22 @@ impl GeneralTypeCatalog {
         (entry.width, entry.height)
     }
 
+    /// The type's declared spawn category (`EntityType.getCategory`), which
+    /// the natural spawning caps and `entity_classification` count it under.
+    pub fn category(&self, slot: usize) -> mod_api::GeneralEntityCategory {
+        self.entries[slot].category
+    }
+
     /// The type's declared save policy, the writer of a record consults: a
     /// `noSave` type's rows produce zero persisted records.
     pub fn save_policy(&self, slot: usize) -> mod_api::GeneralSavePolicy {
         self.entries[slot].save_policy
+    }
+
+    /// The type's declared payload schema version, which a freshly spawned
+    /// row carries.
+    pub fn payload_version(&self, slot: usize) -> u16 {
+        self.entries[slot].payload_version
     }
 }
 
@@ -532,6 +544,18 @@ pub fn general_type_catalog() -> &'static GeneralTypeCatalog {
         *cached.borrow_mut() = Some((at, catalog));
         catalog
     })
+}
+
+/// The vanilla category a general type counts under (`EntityType.getCategory`).
+pub fn mob_category(category: mod_api::GeneralEntityCategory) -> mod_api::MobCategory {
+    use mod_api::{GeneralEntityCategory as G, MobCategory as M};
+    match category {
+        G::Monster => M::Monster,
+        G::Creature => M::Creature,
+        G::WaterCreature => M::WaterCreature,
+        // `Misc`, and any category this build doesn't know.
+        _ => M::Misc,
+    }
 }
 
 /// The engine's live general rows (arismoko/horizon#792): identity, join identity, type
@@ -934,6 +958,49 @@ impl Game<'_> {
         Ok(())
     }
 
+    /// A fresh row of the declared type `slot` (`new Entity(type, level)`,
+    /// `setPos`, `setDeltaMovement`, `setYRot`, `setXRot`,
+    /// `Level.addFreshEntity`): a new random UUID, `velocity`, `rotation` (yaw
+    /// and pitch, the pitch wrapped and clamped as `setXRot` does) and no
+    /// payload bytes at the type's declared payload version. The type
+    /// constructs it, then it joins through the boundary every fresh spawn
+    /// takes (`native_joins_flush`, not loaded from disk) and ticks from the
+    /// next pass. Its id, or None when a mod kept it out (inside a
+    /// transaction that is only known at the root commit, so the id returns).
+    pub(in crate::game) fn spawn_fresh_general_row(
+        &mut self,
+        slot: usize,
+        pos: [f64; 3],
+        velocity: [f64; 3],
+        rotation: [f32; 2],
+    ) -> Option<u32> {
+        let catalog = general_type_catalog();
+        self.next_entity += 1;
+        let id = self.next_entity;
+        // `Entity.<init>`: the UUID comes with the entity, before it joins.
+        let uuid = horizon_client::save::random_uuid();
+        self.persist.uuids.insert(id, uuid);
+        self.initialize_entity(mod_api::Holder::Entity(id), catalog.key(slot));
+        let position = Vec3::new(pos[0], pos[1], pos[2]);
+        self.resident_entities.general.rows.push(GeneralRow {
+            id,
+            uuid,
+            join: JoinSeq::UNJOINED,
+            type_slot: slot,
+            previous: position,
+            position,
+            velocity: Vec3::new(velocity[0], velocity[1], velocity[2]),
+            rotation: [rotation[0], super::commands::entity_pitch(rotation[1])],
+            fall_distance: 0.0,
+            payload_version: catalog.payload_version(slot),
+            payload_bytes: Vec::new(),
+            mount: None,
+            attachment_lifetime: Default::default(),
+        });
+        // A mod can keep it out: it is then taken out again here.
+        self.native_joins_flush(false, id).then_some(id)
+    }
+
     /// Insert one record as a row (and, recursively, its riders as rows of
     /// their vehicle): the same join list a fresh spawn pushes into, the
     /// same remember (`persist.uuids`, the saved attachments) every loaded
@@ -1115,12 +1182,20 @@ fn chunk_of(at: Vec3) -> ChunkKey {
 mod tick;
 
 #[cfg(test)]
+#[path = "general/category_tests.rs"]
+mod category_tests;
+
+#[cfg(test)]
 #[path = "general/save_load_tests.rs"]
 mod save_load_tests;
 
 #[cfg(test)]
 #[path = "general/tick_tests.rs"]
 mod tick_tests;
+
+#[cfg(test)]
+#[path = "general/spawn_tests.rs"]
+mod spawn_tests;
 
 #[cfg(test)]
 mod tests {

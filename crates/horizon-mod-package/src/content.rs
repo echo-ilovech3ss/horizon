@@ -1566,6 +1566,7 @@ impl Content {
                         return Err(format!("{name}: passenger attachments are finite numbers"));
                     }
                 }
+                file.validate_box(&name)?;
                 self.entity_types.push(EntityType { id: kind, ..file });
                 continue;
             }

@@ -813,11 +813,16 @@ impl B {
                     mob: m.id,
                     from: m.position,
                 });
-                let at = m
-                    .extra
-                    .mount
-                    .and_then(|v| cx.w.seen(v))
-                    .map(|v| super::riders::dismount_location(cx.w, v, m.width(), m.height()));
+                let at = m.extra.mount.and_then(|v| cx.w.seen(v)).map(|v| {
+                    super::riders::dismount_location(
+                        cx.w,
+                        v,
+                        m.width(),
+                        m.height(),
+                        m.yaw,
+                        m.main_arm_left(),
+                    )
+                });
                 super::riders::stop_riding(m, at);
                 true
             }

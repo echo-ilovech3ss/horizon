@@ -13,6 +13,7 @@ mod glide_landing_tests;
 mod glide_motion_tests;
 mod gravity_floating_tests;
 mod ground_claim_tests;
+mod heard_packet_tests;
 mod impulse_grace_tests;
 mod lag_credit_tests;
 mod latency_tick_tests;
@@ -3030,6 +3031,24 @@ fn a_player_list_is_split_into_packets_that_fit_the_frame() {
     );
 }
 
+#[test]
+fn removing_a_batch_keeps_unsent_chunks_in_priority_order() {
+    let keys = [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1), (1, 1)];
+    for (selected, remaining) in [
+        (&[][..], &[0usize, 1, 2, 3, 4, 5][..]),
+        (&[1, 2, 3], &[0, 4, 5]),
+        (&[0, 2, 5], &[1, 3, 4]),
+        (&[0, 1, 2, 3, 4, 5], &[]),
+    ] {
+        let mut queue = keys.to_vec();
+        remove_batch(&mut queue, selected);
+        assert_eq!(
+            queue,
+            remaining.iter().map(|&i| keys[i]).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// `requeue` as it was, scanning the queue for each chunk of the view.
 fn requeue_scan(
     queue: &mut Vec<(i32, i32)>,
@@ -3606,8 +3625,9 @@ fn a_viewer_entity_reaches_that_viewer_only() {
     assert!(!hub.spawn_viewer_entity(2, 9003, "minecraft:no_such_entity", [0.0; 3]));
 }
 
-#[test]
-fn departing_guest_releases_multiplayer_wire_cache_when_batches_are_empty() {
+/// Two players are on; what the chunk encoder keeps for sending again is the sections and
+/// heightmaps of the batches sent, as (section bytes, heightmap columns).
+fn kept_with_second_player_at(alice_at: [f64; 3]) -> (usize, usize) {
     let (mut hub, _rx1) = hub_with_a_guest();
     let (tx2, _rx2) = std::sync::mpsc::channel();
     let mut alice = Guest::new(
@@ -3624,7 +3644,7 @@ fn departing_guest_releases_multiplayer_wire_cache_when_batches_are_empty() {
             expected: false,
         },
         2,
-        [0.5, 64.0, 0.5],
+        alice_at,
         8,
     );
     alice.placed = true;
@@ -3670,16 +3690,22 @@ fn departing_guest_releases_multiplayer_wire_cache_when_batches_are_empty() {
         }
         hub.update_chunks(&ctx);
     }
-    let [(_, sections_multiplayer), (heights_multiplayer, _)] = hub.encoder.cache_census();
-    assert!(heights_multiplayer > 0);
-    // The second guest leaves while the remaining player has no pending batches.
-    let _ = hub.remove_guest(1, "bye");
-    hub.ticks += 10;
-    hub.guests.update(0, |g| g.unacknowledged = 0);
-    hub.update_chunks(&ctx);
-    let [(_, sections_solo), (heights_solo, _)] = hub.encoder.cache_census();
-    assert_eq!(heights_solo, 0);
-    assert!(sections_solo < sections_multiplayer);
+    let [(_, sections), (heights, _)] = hub.encoder.cache_census();
+    (sections, heights)
+}
+
+/// Retention is for players who are sent the same chunks (the original rule kept it for any two
+/// players): two standing together keep what they are sent, two a world apart keep nothing.
+#[test]
+fn only_players_with_overlapping_views_keep_chunks_for_sending_again() {
+    use crate::lan::chunk_cache::{Gate, Policy};
+    if Policy::get().legacy || Policy::get().gate != Gate::Overlap {
+        return;
+    }
+    let (_, together) = kept_with_second_player_at([0.5, 64.0, 0.5]);
+    assert!(together > 0);
+    let (_, apart) = kept_with_second_player_at([800_000.5, 64.0, 0.5]);
+    assert_eq!(apart, 0);
 }
 /// A mod's view centre (horizon-rust/horizon#19219): the chunk tracking moves there, the client
 /// is told the new cache centre, the chunks around it load as the player's own do, and the

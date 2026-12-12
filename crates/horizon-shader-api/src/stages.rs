@@ -1757,7 +1757,7 @@ impl StageKind {
         );
         self.prelude_rays(
             tracing, rays, false, false, false, false, false, false, false, false, false, false,
-            false, false, false,
+            false, false, false, false,
         )
     }
 
@@ -1770,9 +1770,11 @@ impl StageKind {
     /// name it. `lit`: `LIT_TINT` in `MaterialInput`, for a pack whose files name it.
     /// `moon_phase`: the frame's `moon_phase`, for a pack whose files name it.
     /// `light_source`: the input's `inputs::light_source` fields, for a pack whose files name
-    /// one of them (`names_light_source`). `full_lightmap`: the frame's `full_lightmap`, for a
-    /// pack whose files name it. `jitter`: the frame's `jitter` and `previous_jitter`, for a pack
-    /// whose files name one of them (`names_jitter`).
+    /// one of them (`names_light_source`). `full_lightmap`: the frame's `full_lightmap` and
+    /// `darkness_factor`, for a pack whose files name one of them (`names_full_lightmap`). `jitter`: the frame's `jitter` and `previous_jitter`, for a pack
+    /// whose files name one of them (`names_jitter`). `world`: the frame's `WORLD_FIELDS` (the
+    /// camera's block, the world's heights, skylight and ceiling), for a pack whose files name
+    /// one of them (`names_world`).
     /// `looks`: a terrain hit reads its quad's look (`RAY_LOOKS`), for a stage that
     /// reads one (`check::RAY_LOOK_FIELDS`). With `lights` (the pack's files name the light
     /// functions, `names_lights`) the light sources are there. With `step` (the pack has
@@ -1792,6 +1794,7 @@ impl StageKind {
         entity_material: bool,
         full_lightmap: bool,
         jitter: bool,
+        world: bool,
         lit: bool,
         looks: bool,
         lights: bool,
@@ -1813,6 +1816,7 @@ impl StageKind {
             moon_phase,
             full_lightmap,
             jitter,
+            world,
         );
         if kept {
             out += &crate::kept::reasons_wgsl();
@@ -1931,8 +1935,13 @@ pub const TEXTURE_SAMPLER_BINDING: u32 = 24;
 pub fn texture_declarations(textures: &[crate::manifest::PackTexture]) -> String {
     let mut out = String::new();
     for (i, t) in textures.iter().enumerate() {
+        let ty = if t.depth > 1 {
+            "texture_3d"
+        } else {
+            "texture_2d"
+        };
         out += &format!(
-            "@group({GROUP}) @binding({}) var {}: texture_2d<f32>;\n\
+            "@group({GROUP}) @binding({}) var {}: {ty}<f32>;\n\
              @group({GROUP}) @binding({}) var {}_sampler: sampler;\n",
             TEXTURE_BINDING + i as u32,
             t.id,
@@ -2048,8 +2057,11 @@ fn motion_at(texel: vec2<i32>) -> MotionData {
 ";
 
 /// The binding of a pack's first `[[resource]]` in group 3, a texture's last-frame version the
-/// next; the others after, two each.
-pub const KEPT_BINDING: u32 = 64;
+/// next; the others after, two each: 96 to 127 for `kept::MAX_RESOURCES`, past the ray scene's
+/// lights and looks (`RAY_LIGHTS_BINDING`, `RAY_LOOKS_BINDING`).
+pub const KEPT_BINDING: u32 = 96;
+
+const _: () = assert!(KEPT_BINDING > RAY_LOOKS_BINDING && KEPT_BINDING > RAY_LIGHTS_BINDING);
 
 /// How a pass binds a kept resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2345,15 +2357,15 @@ pub fn lit_entries(entries: &str, argument: Option<&str>) -> String {
 /// each corner, in a varying the check's entry point has no room left for).
 const LIT_TINT_STUB: &str = ", horizon_decode(in.shaded.rgb * in.lightmap)";
 
-/// Whether the files of `pack` name `moon_phase` anywhere outside a comment, dead code included:
-/// only then does its `Frame` have the field, so a pack that doesn't is built from the WGSL it
-/// had before it.
+/// Whether the files of `pack` name `moon_phase` or `day_count` anywhere outside a comment, dead
+/// code included: only then does its `Frame` have the fields, so a pack that doesn't is built from
+/// the WGSL it had before them.
 pub fn names_moon_phase(pack: &Pack) -> bool {
     let named = |file: &str| {
         let text = pack.source(file).unwrap_or_default();
         identifiers(text)
             .iter()
-            .any(|(_, name)| *name == "moon_phase")
+            .any(|(_, name)| *name == "moon_phase" || *name == "day_count")
     };
     pack.manifest.files().into_iter().any(named)
 }
@@ -2384,15 +2396,23 @@ pub fn names_light_source(pack: &Pack) -> bool {
     files_name(pack, &LIGHT_SOURCE_NAMES)
 }
 
-/// Whether the files of `pack` name `full_lightmap`: only then does its `Frame` have the field.
+/// Whether the files of `pack` name `full_lightmap` or `darkness_factor`: only then does its
+/// `Frame` have both fields (`Frame::FULL_LIGHTMAP_FIELDS`).
 pub fn names_full_lightmap(pack: &Pack) -> bool {
-    files_name(pack, &["full_lightmap"])
+    files_name(pack, &["full_lightmap", "darkness_factor"])
 }
 
 /// Whether the files of `pack` name `jitter` or `previous_jitter`: only then does its `Frame`
 /// have both fields (`Frame::JITTER_FIELDS`).
 pub fn names_jitter(pack: &Pack) -> bool {
     files_name(pack, &["jitter", "previous_jitter"])
+}
+
+/// Whether the files of `pack` name one of `Frame::WORLD_FIELDS`: only then does its `Frame`
+/// have them.
+pub fn names_world(pack: &Pack) -> bool {
+    let fields = &crate::inputs::Frame::WGSL.fields[crate::inputs::Frame::WORLD_FIELDS];
+    files_name(pack, &fields.iter().map(|f| f.name).collect::<Vec<_>>())
 }
 
 /// Whether the files of `pack` name `entity_material`: only then does `EntityInput` have it
@@ -2514,6 +2534,7 @@ pub(crate) fn compose_traced(
     let entity_material = names_entity_material(pack);
     let full_lightmap = names_full_lightmap(pack);
     let jitter = names_jitter(pack);
+    let world = names_world(pack);
     let lit = names_lit_tint(pack);
     // Only the stages whose own files name them: a pass that doesn't has no binding 80.
     let lights = rays && lights_on(pack) && names_lights(files.iter().map(source));
@@ -2534,6 +2555,7 @@ pub(crate) fn compose_traced(
         entity_material,
         full_lightmap,
         jitter,
+        world,
         lit,
         looks,
         lights,

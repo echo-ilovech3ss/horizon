@@ -2111,8 +2111,11 @@ impl Launcher {
                         .items_center()
                         .gap(px(8.))
                         .cursor_pointer()
-                        // Its id sits under the row's own, so one name serves every row.
-                        .child(switch("mods-switch-knob", on, &t))
+                        // Each row's switch needs its own id: a knob's slide is tracked by id
+                        // alone, so one shared name would slide every row's knob for another
+                        // row's change, leaving on knobs on the left and the off knob on the
+                        // right (#21308).
+                        .child(switch(format!("mods-switch-knob-{}", e.project), on, &t))
                         .child(text(theme::LABEL).text_color(t.ink_soft).child(if on {
                             tr("On")
                         } else {

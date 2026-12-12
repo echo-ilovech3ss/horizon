@@ -58,6 +58,7 @@ impl Game<'_> {
             fire_ticks: a.fire_ticks,
             health: a.health.to_bits(),
             fall_distance: a.enchantment_fall_distance.to_bits(),
+            gravity: horizon_client::entity_rules::EntityRules::get_gravity(a).to_bits(),
             support: a.support,
             flags: [
                 a.marker,
@@ -229,5 +230,92 @@ mod stand_rest_tests {
             b.world.random.next_int_bound(1_000_000).unwrap(),
         );
         assert_eq!(da, db, "the level's random stream");
+    }
+
+    /// Writes stand 0's gravity base through its live map, then forgets the
+    /// map when `unbuilt`: the saved entry names gravity but no map holds it,
+    /// as for a stand loaded from the save at world open.
+    fn set_stand_gravity(game: &mut crate::game::Game<'_>, base: f64, unbuilt: bool) {
+        let catalog = game.motion.attributes.clone();
+        let stand = &mut game.armor_stands[0];
+        let edited = stand.live.edit(
+            &catalog,
+            "minecraft:armor_stand",
+            "minecraft:gravity",
+            true,
+            Vec::new,
+            |instance, observer| instance.set_base_value(base, observer),
+        );
+        assert_eq!(edited, Some(()));
+        if unbuilt {
+            stand.live.invalidate();
+        }
+    }
+
+    /// A stand loaded with a saved gravity entry no map holds yet falls by
+    /// that gravity on its first tick, not by the 0.08 fallback: the map
+    /// builds before the stands tick.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_with_saved_gravity_falls_by_it_on_its_first_tick() {
+        let mut res = None;
+        let mut g = crate::game::game_tests::tests::server_game(&mut res);
+        g.build_registries();
+        g.set_allow_commands(true);
+        g.level.health = 20.0;
+        g.player = Some(
+            horizon_client::motion::PlayerMotion::new(g.motion, Vec3::new(14.5, 200.0, 14.5))
+                .unwrap(),
+        );
+        g.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(g.run_command("forceload add 0 0"));
+        assert!(g.run_command("fill 0 199 0 15 199 15 stone"));
+        assert!(g.run_command("summon armor_stand 8.5 201.0 8.5 {Health:20f}"));
+        assert_eq!(g.armor_stands.len(), 1);
+        set_stand_gravity(&mut g, 0.04, true);
+        assert!(g.armor_stands[0].live.built().is_none());
+        assert_eq!(g.armor_stands[0].velocity.y, 0.0);
+        g.tick_armor_stands().unwrap();
+        // One air settle from rest: (0 - 0.04) * 0.98F, the widened drag.
+        assert_eq!(
+            g.armor_stands[0].velocity.y,
+            (0.0 - 0.04) * f64::from(0.98_f32)
+        );
+    }
+
+    /// Gravity is part of a resting stand's key: a stand floating at gravity
+    /// 0 rests, and writing a gravity wakes it — the tick after the write
+    /// already falls.
+    #[test]
+    #[ignore = "daily"]
+    fn a_resting_stand_wakes_when_its_gravity_is_written() {
+        let mut res = None;
+        let mut g = crate::game::game_tests::tests::server_game(&mut res);
+        g.build_registries();
+        g.set_allow_commands(true);
+        g.level.health = 20.0;
+        g.player = Some(
+            horizon_client::motion::PlayerMotion::new(g.motion, Vec3::new(14.5, 200.0, 14.5))
+                .unwrap(),
+        );
+        g.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(g.run_command("forceload add 0 0"));
+        assert!(g.run_command("summon armor_stand 8.5 201.0 8.5 {Health:20f}"));
+        assert_eq!(g.armor_stands.len(), 1);
+        set_stand_gravity(&mut g, 0.0, false);
+        g.tick_armor_stands().unwrap();
+        g.tick_armor_stands().unwrap();
+        assert!(g.armor_stands[0].rest.is_some(), "the skip is exercised");
+        assert_eq!(g.armor_stands[0].velocity.y, 0.0);
+        set_stand_gravity(&mut g, 0.08, false);
+        g.tick_armor_stands().unwrap();
+        assert_eq!(
+            g.armor_stands[0].velocity.y,
+            (0.0 - 0.08) * f64::from(0.98_f32)
+        );
     }
 }

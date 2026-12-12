@@ -310,7 +310,12 @@ impl Game<'_> {
             let source = Damage::spear(from);
             let level = crate::game::entity::damage_level_of!(self, &attack);
             self.mobs[index].knockback_full(level, 0.4, xd, zd, &source, total, false);
-            let (strength, _) = self.extra_knockback(&kind, 0.0);
+            let victim = self.mobs[index].position;
+            let (strength, _) = self.extra_knockback(
+                &kind,
+                Some([victim.x, victim.y, victim.z]),
+                0.0,
+            );
             if strength > 0.0 {
                 let level = crate::game::entity::damage_level_of!(self, &attack);
                 self.mobs[index].knockback_full(
@@ -393,6 +398,7 @@ impl Game<'_> {
                 speed: [0.2; 3],
                 count: (actual * 0.5) as u32 as i32,
                 randomization: 0,
+                force: false,
             });
         }
     }

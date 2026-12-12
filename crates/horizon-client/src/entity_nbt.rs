@@ -4157,7 +4157,9 @@ fn read_villager(m: &mut Mob, tag: &Tag) {
         crate::mobs::villager::read_nbt(m, tag);
     }
     if m.species() == crate::mobs::Species::WanderingTrader {
-        // WanderingTrader.readAdditionalSaveData: both default to idle.
+        // WanderingTrader.readAdditionalSaveData: both default to idle,
+        // and a trader's age is clamped to an adult on load.
+        m.extra.age = m.extra.age.max(0);
         m.extra.ints[5] = number(tag.get("DespawnDelay")).unwrap_or(0) as i32;
         m.extra.point = match tag.get("wander_target") {
             Some(Tag::IntArray(a)) if a.len() == 3 => {

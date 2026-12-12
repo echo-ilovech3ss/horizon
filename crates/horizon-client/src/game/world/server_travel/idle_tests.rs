@@ -65,7 +65,6 @@ fn state_of(game: &Game<'_>) -> String {
 fn run(walk: bool, ticks: usize, act: impl Fn(&mut Game<'_>, usize)) -> Vec<String> {
     let mut resources = None;
     let (mut game, _rx) = server(&mut resources);
-    game.options.dedicated = Some(Vec::new());
     let body = Box::new(PlayerMotion::new(game.motion, Vec3::new(AT[0], AT[1], AT[2])).unwrap());
     game.lan
         .as_mut()

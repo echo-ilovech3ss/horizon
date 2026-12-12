@@ -427,14 +427,72 @@ impl crate::entity_rules::EntityRules for ArmorStand {
     fn is_no_gravity(&self) -> bool {
         self.no_gravity
     }
-    /// `LivingEntity.getDefaultGravity`.
+    /// `LivingEntity.getDefaultGravity`: `getAttributeValue(Attributes.GRAVITY)`,
+    /// the built map's computed gravity (base 0.08 with its modifiers), 0.08
+    /// while no map holds one.
     fn get_default_gravity(&self) -> f64 {
-        0.08
+        self.live
+            .built()
+            .and_then(|map| {
+                map.value_of(
+                    "minecraft:gravity",
+                    horizon_world::attribute_map::ValueKind::Computed,
+                )
+                .ok()
+            })
+            .unwrap_or(0.08)
     }
     /// The code's reading of `Entity.isPushedByFluid` for a marker stand: it
     /// takes no fluid push and is never in water.
     fn is_pushed_by_fluid(&self) -> bool {
         !self.marker
+    }
+}
+#[cfg(test)]
+mod armor_stand_gravity_tests {
+    use super::*;
+    use crate::entity_rules::EntityRules;
+    use horizon_world::attributes::{Modifier, Operation};
+    use std::sync::Arc;
+
+    /// `LivingEntity.getDefaultGravity` is `getAttributeValue(Attributes.GRAVITY)`:
+    /// 0.08 by default (the gravity attribute: default 0.08, range -1..1), and
+    /// a base set plus a modifier move it, as writing the attribute on a stand
+    /// does. `NoGravity` still zeroes the gravity it is asked for.
+    #[test]
+    fn a_stand_takes_its_gravity_from_its_attribute() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        assert_eq!(stand.get_default_gravity(), 0.08);
+        assert_eq!(stand.get_gravity(), 0.08);
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        let catalog = Arc::new(
+            horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+                "data_version": horizon_world::DATA_VERSION,
+                "attributes": [
+                    {"id": "minecraft:gravity", "default": bits(0.08), "min": bits(-1.0), "max": bits(1.0), "syncable": true},
+                ],
+                "entities": {"minecraft:armor_stand": {"minecraft:gravity": bits(0.08)}},
+            }))
+            .unwrap(),
+        );
+        let modifier = Modifier::new("test:light", -0.125, Operation::AddValue).unwrap();
+        let edited = stand.live.edit(
+            &catalog,
+            "minecraft:armor_stand",
+            "minecraft:gravity",
+            true,
+            Vec::new,
+            |instance, observer| {
+                instance.set_base_value(0.25, observer)?;
+                instance.add_transient(modifier.clone(), observer)
+            },
+        );
+        assert_eq!(edited, Some(()));
+        // Base 0.25 with an ADD_VALUE -0.125 modifier computes 0.125.
+        assert_eq!(stand.get_default_gravity(), 0.125);
+        assert_eq!(stand.get_gravity(), 0.125);
+        stand.no_gravity = true;
+        assert_eq!(stand.get_gravity(), 0.0);
     }
 }
 /// What an item's tick carries from [`ItemEntity::tick_move`] to
@@ -1945,10 +2003,11 @@ pub struct ArmorStand {
     pub nameplate: crate::entities::nameplate::NameplateDistances,
 }
 /// Everything the physics and environment phases of a stand's tick read: its own movement state,
-/// the identity and write count of the block containers around it, and the world border. A tick
-/// that starts from a key and ends at the same key is a fixed point of those phases: they are
-/// functions of the key alone (when no mod listens and nothing can stop it), so the next tick from
-/// that key does nothing either.
+/// the gravity its fall reads (`get_gravity`: the `minecraft:gravity` attribute, or none under
+/// `NoGravity`), the identity and write count of the block containers around it, and the world
+/// border. A tick that starts from a key and ends at the same key is a fixed point of those
+/// phases: they are functions of the key alone (when no mod listens and nothing can stop it), so
+/// the next tick from that key does nothing either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StandRestKey {
     pub position: [u64; 3],
@@ -1957,6 +2016,7 @@ pub struct StandRestKey {
     pub fire_ticks: i32,
     pub health: u32,
     pub fall_distance: u64,
+    pub gravity: u64,
     pub support: horizon_world::ground_support::GroundState,
     /// marker, no_gravity, invisible, small, leather boots, no_physics set, no_physics value.
     pub flags: [bool; 7],
@@ -5503,10 +5563,20 @@ impl crate::block_contact::InsideWalk for StandInside<'_> {
     }
     fn inside_shape(
         &mut self,
-        _state: horizon_world::registry::BlockStateId,
-        _at: BlockPos,
+        state: horizon_world::registry::BlockStateId,
+        at: BlockPos,
     ) -> crate::block_contact::InsideShape {
-        crate::block_contact::InsideShape::Full
+        // `getEntityInsideCollisionShape` for the stand: what it can meet
+        // here is powder snow (its falling shape) and the whole block
+        // otherwise; the facts carry no state properties, so the shapes
+        // that read one (the cauldron levels, a tripwire's attached flag)
+        // fall back to their defaults, which no stand contact reads.
+        crate::block_contact::entity_inside_shape(
+            &self.facts.get(state).name,
+            &horizon_world::block_state_properties::BlockProperties::default(),
+            self.stand.enchantment_fall_distance,
+            at,
+        )
     }
     fn entity_inside(
         &mut self,

@@ -16,13 +16,13 @@ SpellcasterIllager.SpellcasterUseSpellGoal.canContinueToUse	port	crates/horizon-
 Vindicator.registerGoals	port	crates/horizon-client/src/mobs/illager.rs::register_vindicator	break door, open door, hold ground, melee, Johnny goal
 Vindicator.createAttributes	skip:data		attribute defaults (speed 0.35, follow 12, health 24, attack 5) live in data tables
 Vindicator.addAdditionalSaveData	inline	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	Johnny: 1b is written while the latched flag is set, nothing otherwise
-Vindicator.readAdditionalSaveData	inline	crates/horizon-client/src/entity_nbt.rs::mob_from_nbt	Johnny, false when absent; a name that is Johnny latches it again on the next AI step
+Vindicator.readAdditionalSaveData	inline	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	Johnny, false when absent; a name that is Johnny latches it again on the next AI step
 Vindicator.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::finalize	raider spawn, then equipment and enchantments; the door flag it sets each tick comes from vindicator_server_ai_step
 Vindicator.populateDefaultEquipmentSlots	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::populate	iron axe unless the mob is in a raid
 Vindicator.setCustomName	inline	crates/horizon-client/src/mobs/illager.rs::vindicator_server_ai_step	the latch, taken from the live name each AI step: once it is Johnny it stays, which is what adds `extra.johnny`
 Vindicator.VindicatorBreakDoorGoal.canContinueToUse	port	crates/horizon-client/src/mobs/doors.rs::BreakDoor::can_continue	still in a raid, plus the base break checks
 AbstractPiglin.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	writes IsImmuneToZombification and TimeInOverworld
-AbstractPiglin.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_from_nbt	reads immunity, time in overworld and the pick-up flag
+AbstractPiglin.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	CanPickUpLoot (true by default for piglin and piglin brute), IsImmuneToZombification and TimeInOverworld
 Piglin.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	CannotHunt written from the live flag; the read is in mob_from_nbt
 AbstractPiglin.customServerAiStep	port	crates/horizon-client/src/mobs/piglin.rs::ai_step	gap: minor: zombification runs outside the Nether by the nether flag, not the PIGLINS_ZOMBIFY attribute
 AbstractPiglin.finishConversion	port	crates/horizon-client/src/mobs/piglin.rs::ai_step	spawns the zombified piglin with nausea and removes the old one
@@ -66,7 +66,7 @@ PiglinAi.getBarterResponseItems	port	crates/horizon-gameplay/src/piglins.rs::fin
 PiglinAi.wantsToStopRiding	port	crates/horizon-client/src/mobs/piglin.rs::wants_to_stop_riding	a ride target that is not a baby hoglin, or one that is too far or gone
 PiglinAi.isNearestValidAttackTarget	inline	crates/horizon-client/src/mobs/piglin.rs::ai_step	gap: minor: only drops a mob target that is dead or unseen; vanilla also re-picks the nearest valid target
 PiglinAi.isNearZombified	inline	crates/horizon-client/src/mobs/piglin.rs::register_piglin	gap: minor: the 6-block avoid is an AvoidEntity goal; the attack target is not erased near a zombified piglin
-PiglinAi.findNearestValidAttackTarget	port	crates/horizon-client/src/mobs/piglin.rs::hostile_to_player	gap: minor: decides player targets only; angry-at, nemesis and universal anger are not chosen here
+PiglinAi.findNearestValidAttackTarget	port	crates/horizon-client/src/mobs/piglin.rs::hostile_to_player	gap: minor: the branches are the AngryTarget goal (angry mob or player, then the universal-anger player) and the piglin_nemesis_gate/piglin_gold_less_player target goals; a target already held is not switched when a higher branch appears, as StopAttackingIfTargetInvalid re-deriving does
 PiglinAi.canAdmire	port	crates/horizon-gameplay/src/piglins.rs::give_piglin	adult piglin takes a gold ingot from the hand
 PiglinAi.maybeRetaliate	inline	crates/horizon-client/src/mobs/goals.rs::HurtByTarget::start	gap: minor: the hurt mob becomes the target; the 600-tick anger timer and the too-far check are not kept
 PiglinAi.getSoundForActivity	port	crates/horizon-client/src/mobs/piglin.rs::piglin_sound	angry, retreat, admiring, celebrate, jealous and plain grunts, activity by activity
@@ -74,7 +74,7 @@ PiglinAi.isNearAvoidTarget	inline	crates/horizon-client/src/mobs/piglin.rs::pigl
 PiglinAi.babySometimesRideBabyHoglin	port	crates/horizon-client/src/mobs/piglin.rs::baby_sometimes_ride_baby_hoglin	the idle activity copies NEAREST_VISIBLE_BABY_HOGLIN into RIDE_TARGET for 10 to 30 seconds
 PiglinAi.broadcastAngerTarget	inline	crates/horizon-client/src/mobs/goals.rs::HurtByTarget::start	gap: minor: alerts same-kind mobs nearby; no closer-target check and no hoglin rule
 PiglinAi.broadcastUniversalAnger	missing		the rule reaches the mob world (`creatures.rs:788` sets `universal_anger`) and the wolf's target goal reads it (`tame.rs:81`, `NeutralMob.isAngryAt`), but nothing in `mobs/piglin.rs`: the piglin anger broadcast is `broadcast_anger` (`broadcastAngerTarget`) only, so no piglin is angered for a rule that is on
-PiglinAi.setAngerTarget	port	crates/horizon-client/src/game/mobs/piglins.rs::Game::anger_piglins	gap: minor: only the player path (600-tick anger); a hoglin target does not set the hunt wait
+PiglinAi.setAngerTarget	port	crates/horizon-client/src/game/mobs/piglins.rs::Game::anger_piglins	anger at a hoglin sets the hunt wait; the player paths are set_guarded_anger_target and set_universal_anger_target
 PiglinAi.setAngerTargetToNearestTargetablePlayerIfFound	missing		part of `broadcastUniversalAnger`, which the piglin AI does not run; `tame.rs:81` is the one place the rule picks a player, for the wolf
 PiglinAi.setAngerTargetIfCloserThanCurrent	inline	crates/horizon-client/src/mobs/goals.rs::HurtByTarget::start	gap: minor: alerts nearby piglins but never keeps a closer target
 PiglinAi.getAvoidTarget	port	crates/horizon-client/src/mobs/piglin.rs::avoid_target	the avoid target while its memory is there
@@ -162,6 +162,6 @@ Husk.convertsInWater	port	crates/horizon-client/src/mobs/undead.rs::custom_serve
 Husk.convertsToWhenDrowning	port	crates/horizon-client/src/mobs/undead.rs::custom_server_ai_step	EntityTypes.ZOMBIE
 Husk.getConversionSound	port	crates/horizon-client/src/mobs/undead.rs::custom_server_ai_step	1041, `entity.husk.converted_to_zombie`
 ZombieVillager.convertsInWater	port	crates/horizon-client/src/mobs/undead.rs::custom_server_ai_step	false: a zombie villager never drowns into a drowned
-SpellcasterIllager.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_from_nbt	SpellTicks binds to the existing live counter, default zero
+SpellcasterIllager.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	SpellTicks binds to the existing live counter for evoker and illusioner, default zero
 SpellcasterIllager.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	SpellTicks saves the live Int counter including zero and negative values
 Evoker.EvokerWololoSpellGoal.canUse	port	crates/horizon-client/src/mobs/illager.rs::UseSpell::can_use	wololo branch: blue sheep range scaled by `getVisibilityPercent` (the `isInvisible` flag or the effect; 0.07 of 16, floor 2)

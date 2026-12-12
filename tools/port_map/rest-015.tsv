@@ -136,10 +136,10 @@ ScoreboardCommand.setRenderType	port	crates/horizon-client/src/scoreboard_cmd.rs
 ScoreboardCommand.removeObjective	port	crates/horizon-client/src/scoreboard_cmd.rs::scoreboard	objectives remove branch
 ScoreboardCommand.addObjective	port	crates/horizon-client/src/scoreboard_cmd.rs::scoreboard	objectives add branch
 SeedCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	seed literal; the seed text is the seed arm of execute_command
-ServerPackCommand.register	missing		minor: no /serverpack literal
-ServerPackCommand.sendToAllConnections	missing		minor: no pack packets are sent to connected clients by any command
-ServerPackCommand.pushPack	missing		minor: no push; ResourcePackPush exists only in horizon-protocol
-ServerPackCommand.popPack	missing		minor: no pop; ResourcePackPop exists only in horizon-protocol
+ServerPackCommand.register	port	crates/horizon-command/src/vanilla.rs::registered_with_features	serverpack literal (dev builds, LEVEL_GAMEMASTERS) with push <url> [<uuid> [<hash>]] and pop <uuid>
+ServerPackCommand.sendToAllConnections	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	gap: minor: the packet goes to every player in play over the hub, the acting player's copy queued with their other packets; connections still in the configuration state, the host's own local player and the no-host single-player case get nothing, where vanilla iterates every accepted Connection
+ServerPackCommand.pushPack	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	push arm: name-UUID of the url when no uuid is given, empty hash, not required, no prompt; a hash over 40 UTF-16 units fails before anything is sent
+ServerPackCommand.popPack	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	pop arm: ResourcePackPop naming the given uuid
 SetBlockCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	setblock literal with destroy, keep, replace and strict
 SetBlockCommand.setBlock	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_setblock	destroy, keep, replace, strict and block entity NBT
 SetPlayerIdleTimeoutCommand.register	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::execute_command	the node (the literal, its permission level and the `minutes` argument from 0) comes from the data generator's commands.json through lan/commands.rs, which lists `setidletimeout` as dedicated-only; this branch is its execute

@@ -296,6 +296,7 @@ impl Game<'_> {
         let loyalty = loyalty_from_item(
             &world_stations!(self).enchantments,
             &thrown,
+            Some([start.x, start.y, start.z]),
             &mut self.world.random,
         );
         self.tridents.push(ThrownTrident {
@@ -372,6 +373,7 @@ impl Game<'_> {
         t.loyalty = loyalty_from_item(
             &world_stations!(self).enchantments,
             &one,
+            Some([at.x, at.y, at.z]),
             &mut self.world.random,
         );
         t.stack = one;
@@ -545,7 +547,7 @@ impl Game<'_> {
             // Block-contact hooks are already delivered by the game's inside pass.
             let (ticks, extinguished) =
                 self.arrow_scene(&rain)
-                    .apply_block_effects(from, to, t.fire_ticks, |_, _, _| {});
+                    .apply_block_effects(from, to, t.fall_distance, t.fire_ticks, |_, _, _| {});
             t.fire_ticks = ticks;
             extinguished
         };
@@ -822,6 +824,13 @@ impl Game<'_> {
                             is_direct: true,
                             damage_type: Some("minecraft:trident"),
                             items: None,
+                            // `Enchantment.damageContext`: ORIGIN is the
+                            // victim's position, where it is a mob here.
+                            origin: self
+                                .mobs
+                                .iter()
+                                .find(|m| m.id == id)
+                                .map(|m| [m.position.x, m.position.y, m.position.z]),
                             ..Default::default()
                         };
                         let attacker = self

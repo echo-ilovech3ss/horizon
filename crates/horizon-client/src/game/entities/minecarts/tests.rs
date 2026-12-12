@@ -618,6 +618,116 @@ fn a_mounted_shulker_does_not_push_a_cart() {
     assert!(takes_push_from_cart(Species::Cow));
 }
 
+/// `NewMinecartBehavior.pushAndPickupEntities` after a move: a rider in
+/// the 0.2-wider box boards even without a collision (but the move only
+/// continues when the move collided and nothing in the cart's own box
+/// was pushed); an iron golem in the box is pushed instead. A rider
+/// stopped at the cart's face counts as pushed but takes no impulse
+/// (`Entity.push` between a cart and its own passenger), and a golem
+/// on a `collisionRule never` team is not pushed at all.
+#[test]
+#[ignore = "daily"]
+fn a_new_cart_picks_up_then_continues_only_after_a_collision() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        use horizon_client::mobs::Mob;
+        let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        let golem = game
+            .res
+            .mob_types()
+            .get("minecraft:iron_golem")
+            .unwrap()
+            .clone();
+        let mut cart = Minecart::new(1, CartKind::Rideable, Vec3::new(0.5, 64.0, 4.4));
+        // The cow's front (z = 5.0) is inside the pickup box (cart front
+        // 4.89 + 0.2) but outside the push box (+1e-7).
+        game.mobs
+            .push(Mob::new(2, cow, Vec3::new(0.5, 64.0, 5.45), 0.0));
+        assert!(
+            game.new_cart_push_and_pickup(&mut cart, true, false),
+            "picked up, nothing pushed: the move continues"
+        );
+        assert_eq!(game.mobs[0].extra.mount, Some(1));
+
+        game.mobs[0].extra.mount = None;
+        game.mobs[0].extra.passenger = false;
+        assert!(
+            !game.new_cart_push_and_pickup(&mut cart, false, false),
+            "no collision: picked up, but no continuation"
+        );
+        assert_eq!(game.mobs[0].extra.mount, Some(1));
+
+        game.mobs[0].extra.mount = None;
+        game.mobs[0].extra.passenger = false;
+        game.mobs
+            .push(Mob::new(3, golem, Vec3::new(0.5, 64.0, 4.7), 0.0));
+        assert!(
+            !game.new_cart_push_and_pickup(&mut cart, true, false),
+            "the golem in the box is pushed: no continuation"
+        );
+        assert!(game.mobs[1].velocity.z > 0.0, "pushed away from the cart");
+
+        // A cow stopped at the cart's face is picked up from the wider
+        // box and is then in the push box too: vanilla's push counts it
+        // (a passenger is a push target), so the move does not continue,
+        // but `Entity.push` is a no-op between a cart and its own
+        // passenger, so neither velocity moves.
+        game.mobs[0].extra.mount = None;
+        game.mobs[0].extra.passenger = false;
+        game.mobs[0].position = Vec3::new(0.5, 64.0, 4.7);
+        game.mobs[0].velocity = Vec3::ZERO;
+        if let Some(golem) = game.mobs.iter_mut().find(|m| m.id == 3) {
+            golem.position = Vec3::new(20.5, 64.0, 20.5);
+            golem.velocity = Vec3::ZERO;
+        }
+        cart.velocity = Vec3::new(0.0, 0.0, 0.2);
+        assert!(
+            !game.new_cart_push_and_pickup(&mut cart, true, false),
+            "the cart's own new passenger counts as pushed: no continuation"
+        );
+        assert_eq!(game.mobs[0].extra.mount, Some(1));
+        assert_eq!(
+            game.mobs[0].velocity,
+            Vec3::ZERO,
+            "its own passenger is not impulsed"
+        );
+        assert_eq!(
+            cart.velocity,
+            Vec3::new(0.0, 0.0, 0.2),
+            "nor is the cart pushed back"
+        );
+
+        // `EntitySelector.pushableBy(cart)` gates the push too: a golem
+        // on a `collisionRule never` team is not pushed (and the cow,
+        // moved away, is not there to board).
+        game.mobs[0].extra.mount = None;
+        game.mobs[0].extra.passenger = false;
+        game.mobs[0].position = Vec3::new(20.5, 64.0, 20.5);
+        let golem = game.mobs.iter_mut().find(|m| m.id == 3).unwrap();
+        golem.position = Vec3::new(0.5, 64.0, 4.7);
+        golem.velocity = Vec3::ZERO;
+        golem.extra.mount = None;
+        golem.extra.passenger = false;
+        {
+            use crate::game::commands::Target;
+            use horizon_client::scoreboard::CollisionRule;
+            let name = game.holder_name(Target::Mob(3)).expect("the golem's UUID");
+            game.score.board.add_team("golem").collision_rule = CollisionRule::Never;
+            game.score.board.add_to_team(&name, "golem");
+        }
+        assert!(
+            !game.new_cart_push_and_pickup(&mut cart, true, false),
+            "nothing boarded and the golem was not pushed"
+        );
+        let golem = game.mobs.iter().find(|m| m.id == 3).unwrap();
+        assert_eq!(
+            golem.velocity,
+            Vec3::ZERO,
+            "a never-collision golem is not pushed"
+        );
+        assert_eq!(cart.velocity, Vec3::new(0.0, 0.0, 0.2));
+    });
+}
+
 /// A pass over loose carts, some of them TNT carts that blow up in the middle of it (the list shrinks
 /// under the pass), plays the same with the boxes taken at the start of each tick as without them.
 #[test]

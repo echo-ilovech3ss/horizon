@@ -356,3 +356,37 @@ fn inventory_animation_draw_hotbar_and_translated_items() {
         },
     );
 }
+
+/// `RecipeBookComponent.time += a` with `a` the frame's
+/// `getGameTimeDeltaTicks` (125 ms at a 100 ms tick target is 1.25), not
+/// the window frame's wall-clock ticks.
+#[test]
+#[ignore = "daily"]
+fn recipe_book_time_advances_by_the_clocks_delta_ticks() {
+    with_client_game(|game| {
+        game.title = None;
+        game.screen = Screen::Inventory;
+        game.container = None;
+        game.craft_size = 2;
+        game.settings.gui_scale = 1;
+        game.level.recipe_book.open = [false; 4];
+        game.level.recipe_book.filtering = [false; 4];
+        game.ui.hide_gui = true;
+        game.inventory.fill(None);
+        game.recipe_ui.test_viewport = Some(SIZE);
+        let batch = HudBatch::scratch(SIZE);
+        let book = BookType::Crafting;
+        game.hud_layers(SIZE);
+        let (x, _) = game.inventory_origin(&batch);
+        let (bx, by) = game.book_button_pos(book, x, &batch);
+        game.cursor = (bx + 2.0, by + 2.0);
+        assert!(game.recipe_book_click(false));
+        assert!(game.book_open(book));
+        game.recipe_ui.time = 0.0;
+        game.clock.reset();
+        assert_eq!(game.clock.advance(Duration::from_millis(125), 100.0), 1);
+        game.frame_ticks = 99.0;
+        game.hud_layers(SIZE);
+        assert_eq!(game.recipe_ui.time, 1.25);
+    });
+}

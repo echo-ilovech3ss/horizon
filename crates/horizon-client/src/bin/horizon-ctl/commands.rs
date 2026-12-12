@@ -950,6 +950,12 @@ pub fn line_for(c: &Cmd, args: &Value) -> Result<Vec<String>, String> {
                 if p.ty != Ty::Bool {
                     return Err(format!("{} must be a {}", p.name, ty_name(p.ty)));
                 }
+                // A required boolean given false does not satisfy it: `confirm: false`
+                // must refuse here, not silently drop `--confirm` and fail later (or,
+                // on a command that never checks, run unconfirmed).
+                if p.required && !*b {
+                    return Err(format!("{} must be true", p.name));
+                }
                 if *b {
                     if p.flag {
                         flags.push(format!("--{}", p.name));
@@ -1238,6 +1244,14 @@ mod tests {
             line_for(delete, &json!({ "folder": "A", "confirm": true })).unwrap(),
             ["world-delete", "A", "--confirm"]
         );
+        // confirm: false (or missing) is a much earlier refusal than the game's:
+        // a required boolean is not satisfied by false.
+        for args in [
+            json!({ "folder": "A", "confirm": false }),
+            json!({ "folder": "A" }),
+        ] {
+            assert!(line_for(delete, &args).is_err(), "{args}");
+        }
         let lan = find("lan").unwrap();
         assert_eq!(
             line_for(lan, &json!({ "action": "open", "commands": true })).unwrap(),

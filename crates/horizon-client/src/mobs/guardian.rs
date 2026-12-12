@@ -598,9 +598,13 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     const Z: [f32; 12] = [
         8.0, -8.0, 0.0, 0.0, -8.0, -8.0, 8.0, 8.0, 8.0, -8.0, 0.0, 0.0,
     ];
+    const SPIKE_PARTS: [&str; 12] = [
+        "spike0", "spike1", "spike2", "spike3", "spike4", "spike5", "spike6", "spike7", "spike8",
+        "spike9", "spike10", "spike11",
+    ];
     for i in 0..12 {
         let offset = 1.0 + (s.age * 1.5 + i as f32).mcos() * 0.01 - withdrawal;
-        let part = p.get(&format!("spike{i}"));
+        let part = p.get(SPIKE_PARTS[i]);
         part[0] = X[i] * offset;
         part[1] = 16.0 + Y[i] * offset;
         part[2] = Z[i] * offset;

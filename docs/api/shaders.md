@@ -57,9 +57,17 @@ clouds = true              # optional: false when the pack draws its own clouds
 sun = true                 # optional: false when the pack draws its own sun
 moon = true                # optional: false when the pack draws its own moon
 stars = true               # optional: false when the pack draws its own stars
-sun_path_rotation = 0.0    # optional: the sun's and moon's path tilted by this many degrees (-90 to 90), as
-                           # `sunPathRotation`: sun_direction, moon_direction, light_direction, the shadow
-                           # camera and Minecraft's sun, moon and stars turn with it
+sun_path_rotation = 0.0           # optional: the sun's and moon's path tilted by this many degrees (-90 to 90), as
+                                  # `sunPathRotation`: sun_direction, moon_direction, light_direction, the shadow
+                                  # camera and Minecraft's sun, moon and stars turn with it
+sun_path_rotation_option = "tilt" # optional: an int or choice-of-numbers option whose value (-90 to 90) replaces sun_path_rotation
+moon_period = 8.0                 # optional: days (1 to 1000) the moon takes to fall a whole turn behind the sun
+                                  # (full at noon of day 0, new at noon of day moon_period / 2); moves moon_direction,
+                                  # light_direction by night and the shadow camera
+moon_period_option = "moon_orbit" # optional: an option moon_period holds while it is non-zero (needs moon_period)
+scale = 1.0                       # optional: 1, 0.5 or 0.25 (1 when absent): draw the sky stage at that share of
+                                  # the world's size and stretch it over the world; Minecraft's sun, moon and stars
+                                  # stay sharp over it
 
 [material]
 file = "material.wgsl"
@@ -100,7 +108,7 @@ step = 0.05
 [[materials]]              # 1024 at most: MaterialInput.material (and RayHit.material), the first entry that matches
 id = 10                    # 1 to 65535; 0 is a sprite no entry names
 sprites = ["block/*_leaves"]   # sprite names, any number of * each
-blocks = ["oak_log", "grass_block:snowy=true"]   # optional: the sprites these blocks' models draw with, where no entry's sprites name them
+blocks = ["oak_log", "#logs", "grass_block:snowy=true"]   # optional: the sprites these blocks' (or #block_tags') models draw with, where no entry's sprites name them
 translucent = false        # optional: this id's sprites draw in the translucent pass, clear texels and all
 
 [[pages]]                  # optional: the options page's layout, the first the one it opens on
@@ -120,6 +128,7 @@ id = "noise"
 file = "noise.png"
 filter = "linear"          # optional: linear (default) or nearest
 wrap = "repeat"            # optional: repeat (default) or clamp
+# depth = 32               # optional: a texture_3d<f32> of 32 slices stacked top to bottom in the PNG
 
 [[lights]]                 # 256 at most: block_light_color's colour, the first entry that matches
 color = [0.3, 0.7, 1.0]    # each channel 0 to 4
@@ -204,9 +213,9 @@ keeps drawing. What a pack works with:
 - **`[entity]`**, `fn entity(input: EntityInput) -> Surface`: the lit colour of what is no block terrain (entities,
   block entities, dropped and framed items, particles; `input.kind` says which), from its texture, tint, vanilla's
   shade and hurt flash, its light and a normal, with the material stage's shadow maps and coloured lights. It returns
-  the material stage's `Surface`, so a pack lights both with one function. The game draws entities and block
-  entities through it so far (`kind` 0 and 1); items and particles keep Horizon's lighting until later releases, and
-  the reference lists what stays Horizon's.
+  the material stage's `Surface`, so a pack lights both with one function. The game draws entities, block
+  entities and items through it so far (`kind` 0, 1 and 2); particles and the first-person hand keep Horizon's
+  lighting until later releases, and the reference lists what stays Horizon's.
 - **`[frame] primaries`**: `"bt709"` (the default) or `"bt2020"`, the primaries of every colour a stage reads or
   returns. BT.2020 holds colours outside sRGB, which HDR displays show. It needs `blend = "linear"`. `Frame` says
   which in `primaries`, with that space's luminance weights in `luminance`, after `black_level`. `"bt2020"` passes
@@ -242,7 +251,7 @@ file = "tonemap.wgsl"
 file = "material.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the material cuts its own holes
 
-[entity]                   # optional: the colour of entities and block entities (items and particles later)
+[entity]                   # optional: the colour of entities, block entities and items (particles and the hand later)
 file = "entity.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the stage cuts or fades entities itself
 surface = true             # optional, default false: the stage gets `set_surface`, and `surface_at` reads entities too
@@ -311,6 +320,29 @@ no shadow into a pack's shadow map yet, and the first-person hand has no stage.
 
 ## Changelog
 
+- 2026-12-10: API 0.2 (addition, experimental): `[sky] scale`, 1, 0.5 or 0.25 (1 when absent): the pack's sky stage
+  is drawn at that share of the world's size and stretched over the world, at the frame's own format, so a float
+  frame keeps its values; Minecraft's sun, moon and stars stay sharp over it (#21385). A pack without the key is
+  unchanged. Older 0.2 builds refuse unknown `[sky]` keys, so a pack that sets it doesn't load there.
+- 2026-12-10: API 0.2 (addition, experimental): `Frame` gets `camera_block` and `camera_fraction` (the camera's
+  block as integers and its place in it, for world-anchored noise far from the origin), `has_skylight`,
+  `has_ceiling`, `min_y`, `world_height` and `logical_height`, and `darkness_factor`, the Darkness effect's
+  strength without its pulse, times the Darkness Effect option (#21385). Only a pack whose files name them has
+  them, so other packs' `Frame` is unchanged.
+- 2026-12-09: API 0.2 (addition, experimental): `[[textures]] depth = N` (2 to 256) makes the entry a
+  `texture_3d<f32>` of N slices, its PNG holding them stacked top to bottom, slice 0 first, so its height is N slices
+  of equal height. Its width and slice height are each at most 256 and its texels at most 16 MiB of RGBA8;
+  `horizon-shader check` refuses one that is not. The sampler wraps or clamps all three coordinates. Without `depth`
+  an entry is a `texture_2d<f32>` as before.
+- 2026-12-09: API 0.2 (change, experimental): a pack may declare 16 `[[resource]]` entries (was 8), and they now sit
+  at group 3 from binding 96 (was 64), two bindings each up to 127: 16 from 64 would have run into the ray scene's
+  lights and looks at 80 and 81. Passes name resources, not bindings, so a pack's WGSL is unchanged; the device's own
+  limits (sampled textures and storage per stage) still apply, and a pack over them is refused at load as before.
+- 2026-12-09: API 0.2 (change, experimental): a pack's `[entity]` stage now lights items too (`kind` 2): dropped
+  items, those in item frames and item displays, and translucent items (stained glass, ice, a slime block, also one a
+  mob holds, with the mob's `kind`) blended as before. `[[entity_materials]] items` names reach them. Under
+  `[entity] surface = true` the translucent items write the colour alone. Items stay out of the ray scene's entity
+  layer. A pack without `[entity]` is drawn as before.
 - 2026-12-07: API 0.2 (fix, experimental): `frame.dimension` is where the camera is, as documented: 2 in a
   dimension a data pack or a mod adds, and 1 in the End with Horizon's sky off. Before, it followed which sky and
   lighting Horizon drew: 1 under an End sky, -1 under the Nether's lighting and 0 otherwise, so a mod's

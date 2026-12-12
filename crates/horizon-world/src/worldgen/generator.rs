@@ -2198,6 +2198,9 @@ trait SeededPipeline: Send + Sync {
     /// `NoiseGeneratorSettings.disableMobGeneration`, which
     /// `NoiseBasedChunkGenerator.spawnOriginalMobs` reads.
     fn disable_mob_generation(&self) -> bool;
+    /// Whether the level is superflat (`FlatLevelSource`), whose `spawnOriginalMobs` places
+    /// nothing.
+    fn flat(&self) -> bool;
     /// The level's build range (minimum Y, height).
     fn level(&self) -> (i32, i32);
     fn surface_sample(
@@ -2397,6 +2400,9 @@ where
     }
     fn disable_mob_generation(&self) -> bool {
         self.settings.disable_mob_generation
+    }
+    fn flat(&self) -> bool {
+        self.flat.is_some()
     }
     fn level(&self) -> (i32, i32) {
         (self.settings.level_min_y, self.settings.level_height)
@@ -2863,6 +2869,49 @@ where
                 rz - iz as f32,
             )
         };
+        // Columns between lattice points whose corners stand far apart in height are sampled on
+        // their own: the chunk generator evaluates the parts of the graph outside `interpolated`
+        // at each block, so a step there (a cliff, a mod's wall) blended across a lattice 4 blocks
+        // wide drew up to 3 columns of terrain that chunks don't have, or left out ones they do.
+        // Sampling every column instead cost a hundred times as much (`lod_grid_bench`, level 0:
+        // 2.6 ms a tile against 261); this costs only where the corners differ, and only in the
+        // layers between the lowest and highest corner's surface, where the step can be.
+        let lattice_top = |ix: usize, iz: usize| {
+            (0..ny as usize)
+                .rev()
+                .find(|&iy| densities[volume.index([ix, iy, iz]).unwrap()] > 0.)
+                .map_or(i32::MIN, |iy| iy as i32 * step_y)
+        };
+        let tops: Vec<i32> = (0..nz as usize)
+            .flat_map(|iz| (0..nx as usize).map(move |ix| (ix, iz)))
+            .map(|(ix, iz)| lattice_top(ix, iz))
+            .collect();
+        // The lattice layers to sample on their own, if any.
+        let steep = |wx: i32, wz: i32| -> Option<(usize, usize)> {
+            if (wx - ox) % step_xz == 0 && (wz - oz) % step_xz == 0 {
+                return None;
+            }
+            let ix = ((wx - ox) / step_xz) as usize;
+            let iz = ((wz - oz) / step_xz) as usize;
+            let corner = |dx: usize, dz: usize| {
+                tops[(iz + dz).min(nz as usize - 1) * nx as usize + (ix + dx).min(nx as usize - 1)]
+            };
+            let corners = [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)];
+            let (low, high) = (
+                *corners.iter().min().unwrap(),
+                *corners.iter().max().unwrap(),
+            );
+            // Tops sit on the lattice, so a step of two layers (16 blocks) already shows.
+            if i64::from(high) - i64::from(low) < i64::from(2 * step_y) {
+                return None;
+            }
+            // The column's surface lies between the lowest corner's top layer and the layer above
+            // the highest one's: the layers whose values place it.
+            let layer = |top: i32| (top.max(0) / step_y) as usize;
+            let last = ny as usize - 1;
+            Some((layer(low), (layer(high) + 1).min(last)))
+        };
+        let mut own = vec![0.; ny as usize];
         let mut profile = vec![0.; ny as usize];
         let mut resolver = self.source.resolver(
             &self.climate,
@@ -2889,6 +2938,19 @@ where
                 let mut spans: Vec<(i32, i32, BlockStateId)> = Vec::new();
                 for (iy, density) in profile.iter_mut().enumerate() {
                     *density = value(wx, iy, wz);
+                }
+                if let Some((lo, hi)) = steep(wx, wz) {
+                    let layers = hi - lo + 1;
+                    let column = DensityVolume::new(
+                        [1, layers as i32, 1],
+                        [wx, band_min + lo as i32 * step_y, wz],
+                        [1, step_y, 1],
+                    )
+                    .map_err(stage("far density"))?;
+                    final_density
+                        .sample_volume(&mut context, &mut own[..layers], column)
+                        .map_err(stage("far density"))?;
+                    profile[lo..=hi].copy_from_slice(&own[..layers]);
                 }
                 for y in (band_min..band_max).rev() {
                     let iy = ((y - band_min) / step_y) as usize;
@@ -3286,8 +3348,19 @@ impl OverworldGenerator {
             )?;
             preset_json["dimensions"][dimension].clone()
         };
-        if stem["generator"]["type"].as_str() != Some("minecraft:noise") {
-            return Err(resource(format!("{dimension} is not a noise generator")));
+        match stem["generator"]["type"].as_str() {
+            Some("minecraft:noise") => {}
+            // `FlatLevelSource`: a data pack's level stem may be superflat too.
+            Some("minecraft:flat") => {
+                let flat = Self::flat_settings_of(&stem["generator"]["settings"])?;
+                return Self::flat_of_type(data, seed, &flat, with_structures, &stem["type"]);
+            }
+            other => {
+                return Err(resource(format!(
+                    "{dimension}'s generator {} is neither minecraft:noise nor minecraft:flat",
+                    other.unwrap_or("(none)")
+                )));
+            }
         }
         Ok(Self::from_stem(
             data,
@@ -3414,6 +3487,11 @@ impl OverworldGenerator {
     /// every other level.
     pub fn mod_mobs_at(&self, pos: ChunkPos) -> Option<bool> {
         self.pipeline.mod_mobs_at(pos)
+    }
+    /// Whether the level is superflat (`FlatLevelSource`): a superflat preset's or a level
+    /// stem's `minecraft:flat` generator.
+    pub fn is_flat(&self) -> bool {
+        self.pipeline.flat()
     }
     /// The noise range the noise settings asked for and the part of it
     /// inside the dimension's build height, when the settings reach past it.
@@ -3808,7 +3886,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("test:gone is not a noise generator")
+                .contains("test:gone's generator test:gone is neither")
         );
         assert!(open("minecraft:overworld").is_ok());
     }
@@ -4483,6 +4561,105 @@ mod tests {
             kept("minecraft:air", true, false, "minecraft:trees_plains"),
             None
         );
+    }
+
+    /// A data pack's level stem with a `minecraft:flat` generator opens as `FlatLevelSource`:
+    /// superflat (so `spawnOriginalMobs` places nothing), over its own dimension type's build
+    /// range, with no layers (a void) and over a type wholly above the Overworld's noise range.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pack_level_stem_with_a_flat_generator_opens_over_its_dimension_type() {
+        let root = test_root();
+        let registry: &'static BlockRegistry = Box::leak(Box::new(
+            crate::level::data::load_registry(&root).expect("registry"),
+        ));
+        let mut ov = WorldgenOverrides::default();
+        ov.set(
+            overrides::DIMENSION_TYPES,
+            "test:deep",
+            r#"{"min_y":-128,"height":384,"logical_height":384}"#.to_owned(),
+        );
+        ov.set(
+            overrides::DIMENSION_TYPES,
+            "test:high",
+            r#"{"min_y":512,"height":256,"logical_height":256}"#.to_owned(),
+        );
+        let flat = |ty: &str, layers: &str| {
+            format!(
+                r#"{{"type":"{ty}","generator":{{"type":"minecraft:flat","settings":{{"biome":"plains","layers":[{layers}]}}}}}}"#
+            )
+        };
+        let stone = r#"{"block":"stone","height":1}"#;
+        ov.set(
+            overrides::DIMENSIONS,
+            "test:floor",
+            flat("test:deep", stone),
+        );
+        ov.set(overrides::DIMENSIONS, "test:void", flat("test:deep", ""));
+        ov.set(overrides::DIMENSIONS, "test:high", flat("test:high", stone));
+        let data = GeneratorData::load_with(&root.join("worldgen"), registry, &ov).unwrap();
+        let open = |dimension| {
+            OverworldGenerator::for_world(data.clone(), 0, "minecraft:normal", dimension, false)
+        };
+        let floor = open("test:floor").expect("a flat level stem opens");
+        assert!(floor.is_flat(), "a flat stem's level is superflat");
+        assert_eq!(
+            floor.pipeline.level(),
+            (-128, 384),
+            "the stem's own build range"
+        );
+        assert!(
+            open("test:void").is_ok(),
+            "a flat stem with no layers opens"
+        );
+        let high = open("test:high").expect("a flat stem above the noise range opens");
+        assert_eq!(high.pipeline.level(), (512, 256));
+        assert!(
+            !open("minecraft:overworld").unwrap().is_flat(),
+            "the noise Overworld is not superflat"
+        );
+    }
+
+    /// `FlatLevelGeneratorSettings.CODEC` over a level stem's settings: ids may leave out
+    /// `minecraft:`, `lakes`/`features` default to false and the biome to Plains; `layers` is
+    /// required, a layer's height is in `0..=4064` and their sum is at most 4064.
+    #[test]
+    fn flat_stem_settings_read_as_the_codec_reads_them() {
+        let read =
+            |json: &str| OverworldGenerator::flat_settings_of(&serde_json::from_str(json).unwrap());
+        let s = read(
+            r#"{"layers":[{"block":"bedrock","height":1},{"block":"minecraft:dirt","height":2}],
+                "structure_overrides":"villages"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.layers,
+            [
+                ("minecraft:bedrock".into(), 1),
+                ("minecraft:dirt".into(), 2)
+            ]
+        );
+        assert_eq!(s.biome, "minecraft:plains");
+        assert_eq!(
+            s.structure_overrides,
+            Some(vec!["minecraft:villages".into()])
+        );
+        assert!(!s.lakes && !s.features);
+        assert_eq!(
+            read(r#"{"layers":[],"biome":"the_void"}"#).unwrap().biome,
+            "minecraft:the_void"
+        );
+        for refused in [
+            r#"{}"#,
+            r#"{"layers":[{"height":1}]}"#,
+            r#"{"layers":[{"block":"stone"}]}"#,
+            r#"{"layers":[{"block":"stone","height":-1}]}"#,
+            r#"{"layers":[{"block":"stone","height":2147483647}]}"#,
+            r#"{"layers":[{"block":"stone","height":4000},{"block":"dirt","height":65}]}"#,
+        ] {
+            assert!(read(refused).is_err(), "{refused}");
+        }
+        assert!(read(r#"{"layers":[{"block":"stone","height":4064}]}"#).is_ok());
     }
 
     /// A superflat Overworld of 331 layers (`bedrock,329*stone,grass_block`, top at Y 267):

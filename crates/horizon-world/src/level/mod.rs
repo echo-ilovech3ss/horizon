@@ -316,6 +316,8 @@ pub struct GameRules {
     /// `fire_spread_radius_around_player`: -1 spreads everywhere.
     pub fire_spread_radius_around_player: i32,
     pub spread_vines: bool,
+    /// `tnt_explodes`: off, `TntBlock.prime` lights no fuse.
+    pub tnt_explodes: bool,
 }
 impl Default for GameRules {
     fn default() -> Self {
@@ -330,6 +332,7 @@ impl Default for GameRules {
             spawn_monsters: true,
             fire_spread_radius_around_player: 128,
             spread_vines: true,
+            tnt_explodes: true,
         }
     }
 }
@@ -410,7 +413,9 @@ pub enum LevelEvent {
     },
     /// `TntBlock.prime`: spawn primed TNT at `pos`. The push angle is drawn
     /// by `new PrimedTnt` only on the successful path, so it belongs to the
-    /// client handler after the rule check, not here.
+    /// client handler after the rule check, not here. The primed sound and
+    /// game event follow as their own events. Only a prime that succeeded is
+    /// announced; each caller removes the block as vanilla's does.
     PrimeTnt { pos: BlockPos },
     /// Block-entity or entity side effects the caller implements: `"dispense"`
     /// (dispenser/dropper/crafter scheduled tick), `"brushable"` (a suspicious

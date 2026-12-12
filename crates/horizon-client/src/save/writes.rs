@@ -43,50 +43,61 @@ impl SaveDir {
         wait: bool,
     ) -> Result<()> {
         if !records.is_empty() {
-            let mut batch = Vec::with_capacity(records.len());
-            {
-                let mut pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
-                for (key, record) in records {
-                    let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
-                    pending.insert((folder, key.0, key.1), (seq, record.clone()));
-                    batch.push((key, record, seq));
-                }
+            self.submit(self.register(folder, records)?)?;
+        }
+        if wait {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    pub(super) fn register(
+        &self,
+        folder: Folder,
+        records: Vec<((i32, i32), Record)>,
+    ) -> Result<WriteBatch> {
+        let mut batch = Vec::with_capacity(records.len());
+        {
+            let mut pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
+            for (key, record) in records {
+                let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
+                pending.insert((folder, key.0, key.1), (seq, record.clone()));
+                batch.push((key, record, seq));
             }
-            // After the pending writes: a search reads the new chunks from here on.
-            self.outstanding
-                .portals
-                .written(folder, batch.iter().map(|(key, _, _)| *key));
+        }
+        // After the pending writes: a search reads the new chunks from here on.
+        self.outstanding
+            .portals
+            .written(folder, batch.iter().map(|(key, _, _)| *key));
+        Ok((folder, batch))
+    }
+    pub(super) fn submit(&self, (folder, batch): WriteBatch) -> Result<()> {
+        *self
+            .outstanding
+            .count
+            .lock()
+            .map_err(|_| "writer poisoned")? += 1;
+        let mut writer = self.writer.lock().map_err(|_| "writer poisoned")?;
+        let writer = writer.get_or_insert_with(|| self.start_writer());
+        let chunks = if folder == Folder::Region {
+            batch.len()
+        } else {
+            0
+        };
+        self.outstanding.chunks.fetch_add(chunks, Ordering::Release);
+        if writer.send.send((folder, batch)).is_err() {
+            self.outstanding.chunks.fetch_sub(chunks, Ordering::Release);
+            *self
+                .outstanding
+                .error
+                .lock()
+                .map_err(|_| "writer poisoned")? = Some("the region writer stopped".into());
             *self
                 .outstanding
                 .count
                 .lock()
-                .map_err(|_| "writer poisoned")? += 1;
-            let mut writer = self.writer.lock().map_err(|_| "writer poisoned")?;
-            let writer = writer.get_or_insert_with(|| self.start_writer());
-            let chunks = if folder == Folder::Region {
-                batch.len()
-            } else {
-                0
-            };
-            self.outstanding.chunks.fetch_add(chunks, Ordering::Release);
-            if writer.send.send((folder, batch)).is_err() {
-                self.outstanding.chunks.fetch_sub(chunks, Ordering::Release);
-                *self
-                    .outstanding
-                    .error
-                    .lock()
-                    .map_err(|_| "writer poisoned")? = Some("the region writer stopped".into());
-                *self
-                    .outstanding
-                    .count
-                    .lock()
-                    .map_err(|_| "writer poisoned")? -= 1;
-                self.outstanding.done.notify_all();
-                return Err("the region writer stopped".into());
-            }
-        }
-        if wait {
-            self.flush()?;
+                .map_err(|_| "writer poisoned")? -= 1;
+            self.outstanding.done.notify_all();
+            return Err("the region writer stopped".into());
         }
         Ok(())
     }
@@ -106,7 +117,19 @@ impl SaveDir {
             let mut buffer: std::collections::VecDeque<WriteBatch> =
                 std::collections::VecDeque::new();
             const MAX_BATCH_CHUNKS: usize = 64;
-            while let Some((kind, mut batch)) = buffer.pop_front().or_else(|| receive.recv().ok()) {
+            loop {
+                // A writer can sleep for the rest of a server's empty spell. Collect
+                // its heap when asked, after dropping the last batch and its locks.
+                horizon_threads::release_if_asked();
+                let (kind, mut batch) = if let Some(next) = buffer.pop_front() {
+                    next
+                } else {
+                    match receive.recv_timeout(horizon_threads::RELEASE_POLL) {
+                        Ok(next) => next,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                };
                 let mut batch_count = 1;
                 while batch.len() < MAX_BATCH_CHUNKS
                     && let Ok(next) = receive.try_recv()
@@ -125,23 +148,25 @@ impl SaveDir {
                     Folder::Poi => &poi_regions,
                 };
                 let folder = kind.name();
-                // IOWorker.pendingWrites: a chunk queued again since is
-                // written once, by its newest batch.
-                let newest = |k: &(i32, i32), seq: u64| {
-                    pending.lock().map_or(true, |p| {
-                        p.get(&(kind, k.0, k.1)).is_none_or(|p| p.0 <= seq)
-                    })
-                };
                 // Encoding can enter a mod, and a panic there must not end the thread: the batches
                 // behind this one, and every `flush`, would wait for it forever. The batch fails.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let resolved: Vec<_> = batch
-                        .iter()
-                        .filter(|(k, _, seq)| newest(k, *seq))
-                        .filter_map(|(k, r, _)| {
-                            Some((*k, resolve_poi(&root, cache, backend.as_deref(), *k, r)?))
-                        })
-                        .collect();
+                    let mut resolved = Vec::with_capacity(batch.len());
+                    for (key, record, seq) in &batch {
+                        // Producers can submit out of registration order. A missing entry
+                        // means a newer write already finished, including a deletion.
+                        let current = pending
+                            .lock()
+                            .map_err(|_| "pending writes poisoned")?
+                            .get(&(kind, key.0, key.1))
+                            .is_some_and(|p| p.0 == *seq);
+                        if current
+                            && let Some(record) =
+                                resolve_poi(&root, cache, backend.as_deref(), *key, record)
+                        {
+                            resolved.push((*key, record));
+                        }
+                    }
                     let records: Vec<_> = resolved.iter().map(|(k, r)| (*k, r)).collect();
                     write_region_records(&root, cache, folder, backend.as_deref(), &records)
                 }))

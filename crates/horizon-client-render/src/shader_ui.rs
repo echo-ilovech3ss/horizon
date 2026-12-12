@@ -556,6 +556,27 @@ impl ShaderScreen {
         self.native_written.clear();
         events
     }
+
+    /// Picks `next_pack` (empty for none), saving any unsaved options of the outgoing pack and
+    /// returning the events the Shader Packs screen emits.
+    pub fn pick_pack(&mut self, s: &mut Settings, next_pack: String) -> Vec<Event> {
+        let native = native(s).map(|p| p.0);
+        let mut events = Vec::new();
+        // The last pack's changed options are kept before the next one's are read.
+        if s.shader_options.as_ref().is_some_and(|o| o.changed) {
+            self.saving(s);
+            events.push(Event::ShaderOptions);
+        }
+        if let Some(prev) = native
+            && let Some(event) = self.save_native_pack(s, prev)
+        {
+            events.push(event);
+        }
+        s.horizon.shader_pack = next_pack;
+        events.push(Event::ShaderPack);
+        events.push(Event::OpenShaderOptions);
+        events
+    }
 }
 
 impl shell::Screen for ShaderScreen {
@@ -641,21 +662,10 @@ impl shell::Screen for ShaderScreen {
                 } else {
                     p.key.clone()
                 };
-                let mut outputs = Vec::new();
-                // The last pack's changed options are kept before the next one's are read.
-                if s.shader_options.as_ref().is_some_and(|o| o.changed) {
-                    self.saving(s);
-                    outputs.push(Output::Event(Event::ShaderOptions));
-                }
-                if let Some(prev) = native
-                    && let Some(event) = self.save_native_pack(s, prev)
-                {
-                    outputs.push(Output::Event(event));
-                }
-                s.horizon.shader_pack = next_pack;
-                outputs.push(Output::Event(Event::ShaderPack));
-                outputs.push(Output::Event(Event::OpenShaderOptions));
-                outputs
+                self.pick_pack(s, next_pack)
+                    .into_iter()
+                    .map(Output::Event)
+                    .collect()
             }
             Item::Folder => vec![Output::Event(Event::OpenShaderPackFolder)],
             Item::ShadowCache => {

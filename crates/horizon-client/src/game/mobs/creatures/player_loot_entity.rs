@@ -11,6 +11,11 @@ impl Game<'_> {
     ) -> horizon_world::loot::LootEntity {
         let own = |g: &Self| {
             let mut e = horizon_world::loot::LootEntity::new("minecraft:player");
+            e.on_fire = g.player.as_ref().is_some_and(|p| p.fire_ticks > 0);
+            e.position = g
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]);
             let slots = [
                 ("mainhand", g.stack_in(g.selected)),
                 ("offhand", g.stack_in(crate::game::shield::OFFHAND_SLOT)),

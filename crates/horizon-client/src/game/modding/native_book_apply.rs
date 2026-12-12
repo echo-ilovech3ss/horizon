@@ -238,6 +238,7 @@ impl Game<'_> {
                 .map(|slot| menu.slot(slot).cloned())
                 .collect(),
             result: menu.slot(crafting.result).cloned(),
+            recipe: menu.recipe_used().map(str::to_owned),
         });
         let host = self.lan.as_mut().ok_or(R::Changed)?;
         let gi = host

@@ -171,11 +171,16 @@ impl Game<'_> {
         let mut resume_sampled = None;
         let mut resume_guest = None;
         let mut pre_done_for: Option<u32> = None;
+        // The template mobs that hear `general_entity_tick` (#20596): no part
+        // subscribed resolves nothing, and a vanilla type never hears it.
+        let mut template_ticks = super::template_tick::TemplateTicks::resolve();
         loop {
             let mut pause = None;
             let mut retry_rider = None;
             let mut tick_pre_each: Option<(u32, Arc<horizon_client::mobs::MobType>)> = None;
             let mut tick_post_each: Option<(u32, Arc<horizon_client::mobs::MobType>)> = None;
+            // A template mob that ticked, for its mod's own tick after it.
+            let mut tick_template: Option<(u32, Arc<horizon_client::mobs::MobType>)> = None;
             // A mob's list is lifted while its world view is borrowed.  Once a
             // position write was captured, stop after this mob, restore the
             // list, and tell its writes while the live row is readable.
@@ -306,6 +311,9 @@ impl Game<'_> {
                         if !player_near
                             && clear_of_mobs
                             && m.is_static_mannequin()
+                            // A type that hears `general_entity_tick` takes the full tick, which
+                            // tells it once per tick as `Entity.tick` would.
+                            && !template_ticks.hears(&m.kind)
                             && m.position.y >= f64::from(base.world.bottom_y() - 64)
                         {
                             m.despawn = mod_api::Despawn::default();
@@ -733,6 +741,12 @@ impl Game<'_> {
                         died.remove(&m.id);
                     }
                     keep[slot] = kept;
+                    // `Entity.tick` overridden: the template's tick ran, the mod's
+                    // follows it, with the list back in the game, before the Post.
+                    // A mob its own tick removed hears none.
+                    if kept && !m.removed && template_ticks.hears(&m.kind) {
+                        tick_template = Some((m.id, m.kind.clone()));
+                    }
                     // ServerLevel ticks entities one after another: the ones
                     // after this mob see it as it is now.
                     let fresh = seen(m, uuid, world_items!(self));
@@ -757,6 +771,9 @@ impl Game<'_> {
                         tick_post_each = Some(post);
                         break;
                     }
+                    if tick_template.is_some() {
+                        break;
+                    }
                     if section_yield {
                         break;
                     }
@@ -767,6 +784,7 @@ impl Game<'_> {
                 && !section_yield
                 && tick_pre_each.is_none()
                 && tick_post_each.is_none()
+                && tick_template.is_none()
             {
                 break;
             }
@@ -821,8 +839,13 @@ impl Game<'_> {
                             self.sync_sleeping_mob(idx);
                         }
                     }
-                } else if let Some((id, kind)) = tick_post_each.take() {
-                    self.native_entity_tick_post(self.dim.id(), id, &kind.id);
+                } else {
+                    if let Some((id, kind)) = tick_template.take() {
+                        self.tick_template_mob(id, &kind.id);
+                    }
+                    if let Some((id, kind)) = tick_post_each.take() {
+                        self.native_entity_tick_post(self.dim.id(), id, &kind.id);
+                    }
                 }
             }))
             .err();

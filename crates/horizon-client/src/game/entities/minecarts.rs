@@ -825,7 +825,7 @@ impl Game<'_> {
         movement_left
     }
     /// `comeOffTrack`.
-    fn come_off_track(&self, c: &mut Minecart) {
+    fn come_off_track(&mut self, c: &mut Minecart) {
         let max = self.cart_max_speed(c);
         c.velocity.x = c.velocity.x.clamp(-max, max);
         c.velocity.z = c.velocity.z.clamp(-max, max);
@@ -977,9 +977,11 @@ impl Game<'_> {
             self.cart_inside_blocks(c, slot, here, here);
         }
         // OldMinecartBehavior.tick ends with pushAndPickupEntities, before
-        // AbstractMinecart.tick's updateFluidInteraction. The experiment still
-        // uses this fallback until its per-move pickup/push retry is ported.
-        self.push_from_ticked_cart(c, slot, index);
+        // AbstractMinecart.tick's updateFluidInteraction. The experiment
+        // instead pushes and picks up after each move (`move_cart`).
+        if !self.minecart_improvements() {
+            self.push_from_ticked_cart(c, slot, index);
+        }
         // AbstractMinecart.tick: updateFluidInteraction, a stream pushes the cart.
         c.in_water = c
             .push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context)
@@ -1436,6 +1438,182 @@ impl Game<'_> {
                 m.needs_sync = true;
             }
         }
+    }
+    /// `NewMinecartBehavior.pushAndPickupEntities`, run by
+    /// `AbstractMinecart.move` after each experimental move: a rideable
+    /// cart takes the first rider its 0.2-wider box offers; only when
+    /// the move collided does it then push what its own box holds
+    /// (players, iron golems, other carts, anyone riding something).
+    /// Returns whether the move continues: a rider was picked up and
+    /// nothing was pushed.
+    pub(super) fn new_cart_push_and_pickup(
+        &mut self,
+        c: &mut Minecart,
+        horizontal_collision: bool,
+        vertical_collision: bool,
+    ) -> bool {
+        let mut picked_up = false;
+        if c.kind == CartKind::Rideable && !self.cart_is_vehicle(c.id) {
+            let hitbox = c
+                .bounds()
+                .inflate(Vec3::new(f64::from(0.2f32), 0.0, f64::from(0.2f32)));
+            let (teams, own) = (self.mob_teams(), self.team_with_owner(c.id, || None));
+            let candidate = self
+                .mobs
+                .iter()
+                .find(|m| {
+                    !m.removed
+                        && m.extra.mount != Some(c.id)
+                        && hitbox.intersects(m.bounds())
+                        && offered_pickup(m.pushable(), m.species(), m.alive())
+                        && pushable_by(own, teams.of(Who::Mob(m.id)), true)
+                        && pickup_instead_of_push(m.species(), m.extra.mount.is_some(), false)
+                        && &*m.kind.id != "minecraft:player"
+                        && can_ride_cart(m.species(), m.extra.boarding_cooldown)
+                })
+                .map(|m| m.id);
+            if let Some(mob) = candidate
+                && self.native_mob_may_ride(mob, c.id, true)
+                && let Some(m) = self.mobs.iter_mut().find(|m| m.id == mob)
+            {
+                horizon_client::mobs::shulker::on_start_riding(m);
+                m.extra.mount = Some(c.id);
+                m.extra.passenger = true;
+                m.ai.nav.stop();
+                m.needs_sync = true;
+                picked_up = true;
+                self.seat_mob(mob);
+                self.break_leash(mob, true, false);
+                self.note_started_riding(c.id);
+                self.vehicle_picked_up();
+            }
+        }
+        if !horizontal_collision && !vertical_collision {
+            return false;
+        }
+        let mut pushed = false;
+        let reach = f64::from(1.0e-7f32);
+        let hitbox = c.bounds().inflate(Vec3::new(reach, reach, reach));
+        if c.kind == CartKind::Rideable {
+            // `EntitySelector.pushableBy(cart)`, as the pickup query above
+            // and vanilla's push query both apply it.
+            let (teams, own) = (self.mob_teams(), self.team_with_owner(c.id, || None));
+            let ids: Vec<u32> = self
+                .mobs
+                .iter()
+                .filter(|m| {
+                    !m.removed
+                        && hitbox.intersects(m.bounds())
+                        && pushable_by(own, teams.of(Who::Mob(m.id)), true)
+                })
+                .map(|m| m.id)
+                .collect();
+            for mob in ids {
+                let Some(j) = self.mobs.iter().position(|m| m.id == mob) else {
+                    continue;
+                };
+                let (species, player, passenger, own_passenger) = {
+                    let m = &self.mobs[j];
+                    (
+                        m.species(),
+                        &*m.kind.id == "minecraft:player",
+                        m.extra.mount.is_some(),
+                        m.extra.mount == Some(c.id),
+                    )
+                };
+                if !(player
+                    || species == Species::IronGolem
+                    || passenger
+                    || self.cart_is_vehicle(c.id))
+                {
+                    continue;
+                }
+                pushed = true;
+                // `Entity.push(cart)` is a no-op for this cart's own
+                // passenger (`isPassengerOfSameVehicle`), which the
+                // pickup above may just have boarded: vanilla still
+                // counts the push, so the move does not continue, but
+                // no impulse passes either way.
+                if own_passenger {
+                    continue;
+                }
+                // `entity.push(cart)`: `Entity.push(Entity)` both ways.
+                let other = self.mobs[j].position;
+                let Some(v) = super::boat_passengers::push_impulse(c.position, other) else {
+                    continue;
+                };
+                if !self.cart_is_vehicle(c.id) {
+                    c.velocity = c.velocity.subtract(v);
+                }
+                let m = &mut self.mobs[j];
+                if m.pushable() {
+                    m.velocity = m.velocity.add_vector(v);
+                    m.needs_sync = true;
+                }
+            }
+        }
+        // Another cart in the box: `AbstractMinecart.push` on it, whose
+        // `pushOtherMinecart` has no facing gate under the experiment.
+        let others: Vec<usize> = self
+            .carts
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.id != c.id && hitbox.intersects(o.bounds()))
+            .map(|(j, _)| j)
+            .collect();
+        for j in others {
+            pushed = true;
+            let (this, other_pos, other_vel, other_furnace) = (
+                c.velocity,
+                self.carts[j].position,
+                self.carts[j].velocity,
+                self.carts[j].kind == CartKind::Furnace,
+            );
+            let (mut xa, mut za) = (other_pos.x - c.position.x, other_pos.z - c.position.z);
+            let dd = xa * xa + za * za;
+            if dd < f64::from(1.0e-4f32) {
+                continue;
+            }
+            let d = dd.sqrt();
+            xa /= d;
+            za /= d;
+            let pow = (1.0 / d).min(1.0);
+            xa = xa * pow * f64::from(0.1f32) * 0.5;
+            za = za * pow * f64::from(0.1f32) * 0.5;
+            let ft = c.kind == CartKind::Furnace;
+            let (nt, no) = if other_furnace && !ft {
+                (
+                    Vec3::new(
+                        this.x * 0.2 + (other_vel.x - xa),
+                        this.y,
+                        this.z * 0.2 + (other_vel.z - za),
+                    ),
+                    Vec3::new(other_vel.x * 0.95, other_vel.y, other_vel.z * 0.95),
+                )
+            } else if !other_furnace && ft {
+                (
+                    Vec3::new(this.x * 0.95, this.y, this.z * 0.95),
+                    Vec3::new(
+                        other_vel.x * 0.2 + (this.x + xa),
+                        other_vel.y,
+                        other_vel.z * 0.2 + (this.z + za),
+                    ),
+                )
+            } else {
+                let (xdd, zdd) = ((other_vel.x + this.x) / 2.0, (other_vel.z + this.z) / 2.0);
+                (
+                    Vec3::new(this.x * 0.2 + (xdd - xa), this.y, this.z * 0.2 + (zdd - za)),
+                    Vec3::new(
+                        other_vel.x * 0.2 + (xdd + xa),
+                        other_vel.y,
+                        other_vel.z * 0.2 + (zdd + za),
+                    ),
+                )
+            };
+            c.velocity = nt;
+            self.carts.update(j, |o| o.velocity = no);
+        }
+        picked_up && !pushed
     }
     /// `positionRider` for the mobs in minecarts: each sits on the cart's
     /// passenger attachment, less its own vehicle attachment.

@@ -1314,13 +1314,12 @@ mod tests {
             .to_vec();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.into()).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let client =
+            rustls::ClientConfig::builder_with_provider(Arc::new(management_tls::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         let address = listen(Settings {
             tls: Some(tls),
             ..settings()

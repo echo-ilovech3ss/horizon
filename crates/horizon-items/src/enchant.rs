@@ -159,6 +159,8 @@ pub struct Enchantment {
     /// `description`'s translation key (`enchantment.minecraft.<name>`).
     pub description_key: String,
     pub max_level: u32,
+    /// `EnchantmentDefinition.min_level` (1 when the file leaves it out).
+    pub min_level: u32,
     pub weight: u32,
     pub anvil_cost: u32,
     pub min_cost: Cost,
@@ -187,7 +189,69 @@ pub struct ItemProps {
     /// `minecraft:brewing_fuel` present.
     pub brewing_fuel: bool,
 }
-#[derive(Clone, Default)]
+/// An enchantment provider (`EnchantmentProvider`,
+/// `data/<namespace>/enchantment_provider/**`), its holder set resolved to
+/// enchantment ids in HolderSet order at load.
+#[derive(Clone, Debug)]
+pub enum EnchantmentProvider {
+    /// `minecraft:single`: one enchantment at a sampled level.
+    Single {
+        enchantment: Arc<str>,
+        level: horizon_world::worldgen::value_provider::IntProvider,
+    },
+    /// `minecraft:by_cost`: `selectEnchantment` at a sampled cost.
+    ByCost {
+        pool: Vec<Arc<str>>,
+        cost: horizon_world::worldgen::value_provider::IntProvider,
+    },
+    /// `minecraft:by_cost_with_difficulty`: `selectEnchantment` at a cost
+    /// from `min_cost` spanning `max_cost_span` by the difficulty multiplier.
+    ByCostWithDifficulty {
+        pool: Vec<Arc<str>>,
+        min_cost: i32,
+        max_cost_span: i32,
+    },
+}
+
+/// The providers vanilla registers in code (`VanillaEnchantmentProviders`),
+/// before any data pack file replaces one. Their pool is the
+/// `#on_mob_spawn_equipment` tag's timeless members, which the loaded tags
+/// replace wholesale when the registry loads; an empty snapshot (tests)
+/// keeps the rest.
+fn vanilla_providers() -> HashMap<String, EnchantmentProvider> {
+    use horizon_world::worldgen::value_provider::IntProvider;
+    let single = |enchantment: &str, level: i32| EnchantmentProvider::Single {
+        enchantment: Arc::from(enchantment),
+        level: IntProvider::Constant(level),
+    };
+    HashMap::from([
+        (
+            "minecraft:pillager_spawn_crossbow".to_owned(),
+            single("minecraft:piercing", 1),
+        ),
+        (
+            "minecraft:raid/pillager_post_wave_3".to_owned(),
+            single("minecraft:quick_charge", 1),
+        ),
+        (
+            "minecraft:raid/pillager_post_wave_5".to_owned(),
+            single("minecraft:quick_charge", 2),
+        ),
+        (
+            "minecraft:raid/vindicator".to_owned(),
+            single("minecraft:sharpness", 1),
+        ),
+        (
+            "minecraft:raid/vindicator_post_wave_5".to_owned(),
+            single("minecraft:sharpness", 2),
+        ),
+        (
+            "minecraft:enderman_loot_drop".to_owned(),
+            single("minecraft:silk_touch", 1),
+        ),
+    ])
+}
+#[derive(Clone)]
 pub struct Enchantments {
     pub list: Vec<Enchantment>,
     index: HashMap<Arc<str>, usize>,
@@ -201,6 +265,25 @@ pub struct Enchantments {
     /// The mods' `isPrimaryItemFor` answers resolved for this snapshot
     /// (`ItemPart::is_primary_item_for`).
     primary_answers: crate::primary_items::PrimaryAnswerTable,
+    /// `EnchantmentProvider`s by id: vanilla's code registrations, replaced
+    /// file by file by the loaded `enchantment_provider` data.
+    pub providers: HashMap<String, EnchantmentProvider>,
+}
+impl Default for Enchantments {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            index: HashMap::new(),
+            custom_damage: HashMap::new(),
+            tags: HashMap::new(),
+            entity_tags: HashMap::new(),
+            damage_tags: HashMap::new(),
+            props: HashMap::new(),
+            lang: HashMap::new(),
+            primary_answers: Default::default(),
+            providers: vanilla_providers(),
+        }
+    }
 }
 
 fn string_list(v: &Value) -> Vec<String> {
@@ -261,6 +344,55 @@ pub fn level_name(level: u32) -> String {
         .map_or_else(|| level.to_string(), |s| (*s).to_owned())
 }
 
+/// A holder set (`#tag`, one id, or a list of both) resolved against the
+/// loaded enchantment tags, in HolderSet order.
+fn provider_pool(v: &Value, tags: &HashMap<String, Vec<Arc<str>>>) -> Vec<Arc<str>> {
+    let one = |entry: &str, out: &mut Vec<Arc<str>>| {
+        if let Some(tag) = entry.strip_prefix('#') {
+            if let Some(members) = tags.get(tag) {
+                out.extend(members.iter().cloned());
+            }
+        } else {
+            out.push(Arc::from(entry));
+        }
+    };
+    let mut out = Vec::new();
+    match v {
+        Value::String(id) => one(id, &mut out),
+        Value::Array(list) => {
+            for entry in list.iter().filter_map(Value::as_str) {
+                one(entry, &mut out);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+/// One `enchantment_provider` file (`EnchantmentProviderTypes`' codecs);
+/// `None` for a file no vanilla type reads, which keeps the registration
+/// already there.
+fn parse_provider(v: &Value, tags: &HashMap<String, Vec<Arc<str>>>) -> Option<EnchantmentProvider> {
+    use horizon_world::worldgen::value_provider::IntProvider;
+    let int_provider =
+        |field: &str| -> Option<IntProvider> { IntProvider::from_json(&v[field].to_string()).ok() };
+    match v["type"].as_str().unwrap_or("") {
+        "minecraft:single" => Some(EnchantmentProvider::Single {
+            enchantment: Arc::from(v["enchantment"].as_str()?),
+            level: int_provider("level")?,
+        }),
+        "minecraft:by_cost" => Some(EnchantmentProvider::ByCost {
+            pool: provider_pool(&v["enchantments"], tags),
+            cost: int_provider("cost")?,
+        }),
+        "minecraft:by_cost_with_difficulty" => Some(EnchantmentProvider::ByCostWithDifficulty {
+            pool: provider_pool(&v["enchantments"], tags),
+            min_cost: v["min_cost"].as_i64()? as i32,
+            max_cost_span: v["max_cost_span"].as_i64()? as i32,
+        }),
+        _ => None,
+    }
+}
+
 /// One registry entry from its definition (`Enchantment.DIRECT_CODEC`).
 fn parse_entry(
     id: &str,
@@ -314,6 +446,7 @@ fn parse_entry(
         }),
         description_key: key.to_owned(),
         max_level: v["max_level"].as_u64().unwrap_or(1) as u32,
+        min_level: v["min_level"].as_u64().unwrap_or(1) as u32,
         weight: v["weight"].as_u64().unwrap_or(1) as u32,
         anvil_cost: v["anvil_cost"].as_u64().unwrap_or(0) as u32,
         min_cost: Cost::parse(&v["min_cost"]),
@@ -502,6 +635,14 @@ impl Enchantments {
                 },
             );
         }
+        // `enchantment_provider` files over vanilla's code registrations,
+        // their holder sets resolved against the tags loaded above.
+        let mut providers = vanilla_providers();
+        for (id, v) in crate::items::data_files(root, "enchantment_provider", overlay) {
+            if let Some(provider) = parse_provider(&v, &tags) {
+                providers.insert(id, provider);
+            }
+        }
         Ok(Self {
             list,
             index,
@@ -512,6 +653,7 @@ impl Enchantments {
             props,
             lang,
             primary_answers: Default::default(),
+            providers,
         })
     }
     /// The `isPrimaryItemFor` answers the server resolved for this snapshot when its parts
@@ -574,12 +716,14 @@ impl Enchantments {
             {
                 let e = &effect["effect"];
                 let is_ignite = matches!(e["type"].as_str(), Some("minecraft:ignite" | "ignite"));
+                let mut scoped = *ctx;
+                scoped.enchantment_level = *level;
                 if !is_ignite
                     || effect["enchanted"] != "attacker"
                     || effect["affected"] != "victim"
                     || !effect
                         .get("requirements")
-                        .is_none_or(|r| self.condition(r, *level, ctx, random))
+                        .is_none_or(|r| self.condition(r, *level, &scoped, random))
                 {
                     continue;
                 }
@@ -864,6 +1008,59 @@ impl Enchantments {
         }
         None
     }
+    /// `EnchantmentHelper.enchantItemFromProvider`: the provider named `id`
+    /// enchants `stack`, as the picks its `upgrade`s leave. A missing
+    /// provider leaves the stack unenchanted (vanilla's `lookupOrThrow`
+    /// would fail the load, which the file parse already applied).
+    /// `special` is the difficulty instance's special multiplier.
+    pub fn enchant_from_provider<R: RandomSource>(
+        &self,
+        items: &Items,
+        id: &str,
+        random: &mut R,
+        stack: &ItemStack,
+        special: f32,
+    ) -> Levels {
+        let Some(provider) = self.providers.get(id) else {
+            return Vec::new();
+        };
+        match provider {
+            EnchantmentProvider::Single { enchantment, level } => {
+                let Some(definition) = self.get(enchantment) else {
+                    return Vec::new();
+                };
+                let sampled = level.sample(random).unwrap_or(1);
+                // `Mth.clamp(sample, min, max)` on the signed sample: a
+                // negative sample takes the minimum, never wraps to the
+                // maximum through an unsigned cast.
+                let lo = definition.min_level as i32;
+                let hi = definition.max_level as i32;
+                let level = if sampled < lo {
+                    lo
+                } else if sampled > hi {
+                    hi
+                } else {
+                    sampled
+                } as u32;
+                vec![(enchantment.clone(), level)]
+            }
+            EnchantmentProvider::ByCost { pool, cost } => {
+                let cost = cost.sample(random).unwrap_or(0);
+                self.select(items, random, stack, cost, pool)
+            }
+            EnchantmentProvider::ByCostWithDifficulty {
+                pool,
+                min_cost,
+                max_cost_span,
+            } => {
+                let top = min_cost + (special * *max_cost_span as f32) as i32;
+                let cost = random
+                    .next_int_between_inclusive(*min_cost, top)
+                    .unwrap_or(*min_cost);
+                self.select(items, random, stack, cost, pool)
+            }
+        }
+    }
     /// Select enchantments using the stack's enchantable component.
     pub fn select<R: RandomSource>(
         &self,
@@ -993,11 +1190,15 @@ impl Enchantments {
         mut value: f32,
     ) -> f32 {
         for effect in effects.as_array().into_iter().flatten() {
+            // Each effect is evaluated with its own enchantment's level as
+            // `ENCHANTMENT_LEVEL`, as vanilla builds the loot context.
+            let mut scoped = *ctx;
+            scoped.enchantment_level = level;
             if let Some(req) = effect.get("requirements")
                 && !self.condition(
                     req,
                     level,
-                    ctx,
+                    &scoped,
                     requirement_random.as_deref_mut().unwrap_or(&mut *random),
                 )
             {
@@ -1064,9 +1265,11 @@ impl Enchantments {
                 .flatten()
                 .zip(nodes)
             {
+                let mut scoped = *ctx;
+                scoped.enchantment_level = *level;
                 if entry
                     .get("requirements")
-                    .is_none_or(|req| self.condition(req, *level, ctx, random))
+                    .is_none_or(|req| self.condition(req, *level, &scoped, random))
                 {
                     value = node.apply(*level, random, value, custom);
                 }
@@ -1176,6 +1379,13 @@ impl Enchantments {
         ctx: &EffectContext<'_>,
         random: &mut LegacyRandom,
     ) -> bool {
+        // The level the evaluated effect belongs to: the context's when a
+        // value-effect loop scoped one in, else the caller's.
+        let level = if ctx.enchantment_level != 0 {
+            ctx.enchantment_level
+        } else {
+            level
+        };
         match c["type"].as_str().or(c["condition"].as_str()).unwrap_or("") {
             "minecraft:inverted" => !self.condition(&c["term"], level, ctx, random),
             "minecraft:all_of" => c["terms"]
@@ -1248,8 +1458,56 @@ impl Enchantments {
                 };
                 random.next_float() < chance
             }
+            // `LocationCheck.test`: the predicate at ORIGIN (the entity's
+            // position, or the captured place's origin). Without either the
+            // check fails, as a loot roll's does.
+            "minecraft:location_check" => {
+                let mut owned = horizon_world::loot::LootPlace::default();
+                let place = match ctx.place {
+                    Some(p) => Some(p),
+                    None => ctx.origin.map(|origin| {
+                        owned = horizon_world::loot::LootPlace {
+                            origin: Some(origin),
+                            ..Default::default()
+                        };
+                        &owned
+                    }),
+                };
+                let items = ctx.items;
+                horizon_world::loot::evaluate_location_check(c, place, None, &|registry, value| {
+                    location_holder_set(items, registry, value)
+                })
+            }
             _ => false,
         }
+    }
+}
+
+/// A `location_check`'s HolderSet (the block, fluid, biome and structure
+/// sets a `LocationPredicate` names) against the item tables the context
+/// carries: block and fluid tags resolve there. A biome or structure tag
+/// has no table here and resolves to nothing, so the check fails on it, as
+/// an unknown tag does; a bare id or list still names its entries.
+fn location_holder_set(items: Option<&Items>, registry: &str, value: &Value) -> Vec<String> {
+    let members = |tag: &str| -> Vec<String> {
+        let tags = match registry {
+            "block" => items.map(|i| &i.block_tag_order),
+            "fluid" => items.map(|i| &i.fluid_tag_order),
+            _ => None,
+        };
+        tags.and_then(|t| t.get(tag.trim_start_matches('#')))
+            .cloned()
+            .unwrap_or_default()
+    };
+    match value {
+        Value::String(s) if s.starts_with('#') => members(s),
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
     }
 }
 /// What enchantment requirement predicates can see.
@@ -1268,6 +1526,21 @@ pub struct EffectContext<'a> {
     /// The direct attacker's fall distance and whether it flies (elytra or
     /// abilities), for `movement` and `flags` predicates.
     pub direct_motion: Option<(f64, bool)>,
+    /// `LootContextParams.ORIGIN`: the entity's position, which
+    /// `Enchantment.entityContext` and `Enchantment.damageContext` set to
+    /// `entity.position()` (and `blockHitContext` to the hit block's centre).
+    pub origin: Option<[f64; 3]>,
+    /// The facts captured at [`Self::origin`] for a `location_check`
+    /// (dimension, biome, block, light, fluid, sky, structures), when the
+    /// caller could read them from its level. Without one, a `condition`'s
+    /// `location_check` tests the position alone, and a field it cannot
+    /// answer fails, as a loot roll without a captured place does.
+    pub place: Option<&'a horizon_world::loot::LootPlace>,
+    /// `LootContextParams.ENCHANTMENT_LEVEL`: the level of the enchantment
+    /// whose effect is being evaluated, as the value-effect loops set it
+    /// per effect. 0 outside one, where the level a caller passes to
+    /// [`Enchantments::condition`] stands.
+    pub enchantment_level: u32,
 }
 /// The fall distance and flying flag known for an `entity_properties` role.
 fn role_state(c: &Value, ctx: &EffectContext<'_>) -> Option<(f64, bool)> {
@@ -2000,6 +2273,7 @@ pub mod tests {
                 description: id.trim_start_matches("minecraft:").into(),
                 description_key: v["description"]["translate"].as_str().unwrap_or("").into(),
                 max_level: v["max_level"].as_u64().unwrap() as u32,
+                min_level: v["min_level"].as_u64().unwrap_or(1) as u32,
                 weight: v["weight"].as_u64().unwrap() as u32,
                 anvil_cost: v["anvil_cost"].as_u64().unwrap() as u32,
                 min_cost: Cost::parse(&v["min_cost"]),
@@ -2083,6 +2357,7 @@ pub mod tests {
             props,
             lang: HashMap::new(),
             primary_answers: Default::default(),
+            providers: vanilla_providers(),
         }
     }
     pub fn sample_items() -> Items {
@@ -2292,6 +2567,114 @@ pub mod tests {
         assert!((800.0..1200.0).contains(&kept), "{kept}");
     }
 
+    /// `LocationCheck.test` in enchantment requirements tests the predicate
+    /// at ORIGIN (the entity's position): a position bound holds inside it
+    /// and fails outside, an offset shifts the tested point, and no origin
+    /// fails. A field the place did not capture (here: dimension) fails.
+    #[test]
+    fn location_check_tests_against_the_context_origin() {
+        let e = sample();
+        let mut r = LegacyRandom::new(1);
+        let check = |offset_x: i64| {
+            json!({"type":"minecraft:location_check","offsetX":offset_x,
+                   "predicate":{"position":{"x":{"min":10.0,"max":20.0}}}})
+        };
+        let at = |origin: Option<[f64; 3]>| EffectContext {
+            origin,
+            ..Default::default()
+        };
+        assert!(e.condition(&check(0), 1, &at(Some([15.0, 64.0, 0.0])), &mut r));
+        assert!(!e.condition(&check(0), 1, &at(Some([25.0, 64.0, 0.0])), &mut r));
+        // The offset moves the tested point off the origin.
+        assert!(e.condition(&check(15), 1, &at(Some([5.0, 64.0, 0.0])), &mut r));
+        assert!(!e.condition(&check(0), 1, &at(None), &mut r));
+        let dimension = json!({"type":"minecraft:location_check",
+            "predicate":{"dimension":"minecraft:overworld"}});
+        assert!(!e.condition(&dimension, 1, &at(Some([15.0, 64.0, 0.0])), &mut r));
+        // An origin-only context captured no fluid: a fluid predicate
+        // naming the empty fluid fails there (uncaptured is not empty),
+        // while a place that captured the empty fluid matches it.
+        let empty_fluid = json!({"type":"minecraft:location_check",
+            "predicate":{"fluid":{"fluids":"minecraft:empty"}}});
+        assert!(
+            !e.condition(&empty_fluid, 1, &at(Some([15.0, 64.0, 0.0])), &mut r),
+            "origin-only context must not match the empty fluid"
+        );
+        let captured_empty = horizon_world::loot::LootPlace {
+            origin: Some([15.0, 64.0, 0.0]),
+            fluid: Some("minecraft:empty".to_owned()),
+            fluid_captured: true,
+            ..Default::default()
+        };
+        let in_place = EffectContext {
+            origin: Some([15.0, 64.0, 0.0]),
+            place: Some(&captured_empty),
+            ..Default::default()
+        };
+        assert!(e.condition(&empty_fluid, 1, &in_place, &mut r));
+    }
+
+    /// A `damage_protection` effect gated on `location_check` fires only
+    /// where the wearer's ORIGIN satisfies it: the entity-filtered value
+    /// path carries the origin through to the requirement.
+    #[test]
+    fn entity_filtered_effects_fire_at_their_origin() {
+        let def = json!({
+            "description":{"translate":"enchantment.minecraft.protection"},
+            "effects":{"minecraft:damage_protection":[{
+                "effect":{"type":"minecraft:add","value":3},
+                "requirements":{"type":"minecraft:location_check",
+                    "predicate":{"position":{"y":{"min":60.0}}}}
+            }]},
+            "slots":["armor"],"supported_items":"#minecraft:enchantable/armor"
+        });
+        let e = Enchantments::default()
+            .with_entries([("minecraft:protection", &def)])
+            .unwrap()
+            .unwrap();
+        let mut boots = ItemStack::new("minecraft:iron_boots", 1);
+        boots.enchant("minecraft:protection", 1);
+        let mut r = LegacyRandom::new(1);
+        let high = EffectContext {
+            origin: Some([0.0, 64.0, 0.0]),
+            ..Default::default()
+        };
+        let low = EffectContext {
+            origin: Some([0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
+        assert_eq!(
+            e.modify_value(
+                Some(&boots),
+                "minecraft:damage_protection",
+                &high,
+                &mut r,
+                0.0
+            ),
+            3.0
+        );
+        assert_eq!(
+            e.modify_value(
+                Some(&boots),
+                "minecraft:damage_protection",
+                &low,
+                &mut r,
+                0.0
+            ),
+            0.0
+        );
+        assert_eq!(
+            e.modify_value(
+                Some(&boots),
+                "minecraft:damage_protection",
+                &EffectContext::default(),
+                &mut r,
+                0.0
+            ),
+            0.0
+        );
+    }
+
     #[test]
     fn names_and_tooltip_order() {
         let e = sample();
@@ -2441,6 +2824,7 @@ mod ignite_tests {
             description: "fire_aspect".into(),
             description_key: String::new(),
             max_level: 2,
+            min_level: 1,
             weight: 2,
             anvil_cost: 4,
             min_cost: Cost::parse(&json!({"base":10,"per_level_above_first":20})),
@@ -2457,6 +2841,106 @@ mod ignite_tests {
             index,
             ..Default::default()
         }
+    }
+
+    /// `EnchantmentHelper.enchantItemFromProvider`: a `single` provider
+    /// upgrades its enchantment clamped to the definition's level range
+    /// without drawing random, and vanilla's code-registered providers
+    /// read their shipped levels.
+    #[test]
+    fn providers_enchant_and_clamp_like_vanilla() {
+        use horizon_world::worldgen::value_provider::IntProvider;
+        let definition = |id: &str, min_level, max_level| Enchantment {
+            id: Arc::from(id),
+            description: id.into(),
+            description_key: String::new(),
+            max_level,
+            min_level,
+            weight: 1,
+            anvil_cost: 1,
+            min_cost: Cost::parse(&json!({"base":1,"per_level_above_first":0})),
+            max_cost: Cost::parse(&json!({"base":50,"per_level_above_first":0})),
+            supported: vec![],
+            primary: None,
+            exclusive: HashSet::new(),
+            slots: vec![],
+            effects: json!({}),
+            native_post_attack: HashMap::new(),
+        };
+        let mut registry_hold = Enchantments {
+            list: vec![
+                definition("minecraft:piercing", 1, 4),
+                definition("minecraft:sharpness", 2, 5),
+            ],
+            index: HashMap::new(),
+            ..Default::default()
+        };
+        registry_hold.index = registry_hold
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.clone(), i))
+            .collect();
+        let items = Items::for_tests(Default::default());
+        let crossbow = ItemStack::new("minecraft:crossbow", 1);
+        let mut random = LegacyRandom::new(42);
+        let picked = registry_hold.enchant_from_provider(
+            &items,
+            "minecraft:pillager_spawn_crossbow",
+            &mut random,
+            &crossbow,
+            1.0,
+        );
+        assert_eq!(picked, vec![(Arc::from("minecraft:piercing"), 1)]);
+        assert_eq!(
+            format!("{random:?}"),
+            format!("{:?}", LegacyRandom::new(42)),
+            "a constant level draws nothing"
+        );
+
+        // A data pack's `single` at level 9 over a max-5 definition, and at
+        // level 1 under a min-2 definition, both clamp to the range.
+        registry_hold.providers.insert(
+            "test:over".into(),
+            EnchantmentProvider::Single {
+                enchantment: Arc::from("minecraft:sharpness"),
+                level: IntProvider::Constant(9),
+            },
+        );
+        registry_hold.providers.insert(
+            "test:under".into(),
+            EnchantmentProvider::Single {
+                enchantment: Arc::from("minecraft:sharpness"),
+                level: IntProvider::Constant(1),
+            },
+        );
+        let axe = ItemStack::new("minecraft:iron_axe", 1);
+        assert_eq!(
+            registry_hold.enchant_from_provider(&items, "test:over", &mut random, &axe, 1.0),
+            vec![(Arc::from("minecraft:sharpness"), 5)]
+        );
+        assert_eq!(
+            registry_hold.enchant_from_provider(&items, "test:under", &mut random, &axe, 1.0),
+            vec![(Arc::from("minecraft:sharpness"), 2)]
+        );
+        // A negative sample takes the minimum too (`Mth.clamp` on the signed
+        // value), never the maximum through an unsigned wrap.
+        registry_hold.providers.insert(
+            "test:negative".into(),
+            EnchantmentProvider::Single {
+                enchantment: Arc::from("minecraft:sharpness"),
+                level: IntProvider::Constant(-3),
+            },
+        );
+        assert_eq!(
+            registry_hold.enchant_from_provider(&items, "test:negative", &mut random, &axe, 1.0),
+            vec![(Arc::from("minecraft:sharpness"), 2)]
+        );
+        assert!(
+            registry_hold
+                .enchant_from_provider(&items, "test:missing", &mut random, &axe, 1.0)
+                .is_empty()
+        );
     }
 
     #[test]

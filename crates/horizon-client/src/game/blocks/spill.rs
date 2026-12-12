@@ -676,6 +676,11 @@ impl GameLevel<'_> {
     pub(super) fn drop_resources_now(&mut self, pos: BlockPos, state: BlockStateId) {
         let key = (pos.x, pos.y, pos.z);
         let at = [pos.x, pos.y, pos.z];
+        // Playerless: the breaker this level knows (`drop_entity`) is a mob,
+        // a machine or nobody, never a player. A player's break unpacks a
+        // loot shulker with the breaker in `break_block_as_player`, before
+        // the block goes, so this roll matches vanilla's `getDrops` with a
+        // non-player breaker.
         self.unpack_loot(super::container_loot::LootTarget::Block(key), None);
         if let Some(entity) = self.world.block_entities.get(&key) {
             let entity = entity.clone();
@@ -915,6 +920,10 @@ impl GameLevel<'_> {
         side_effects: bool,
     ) -> u8 {
         let key = (pos.x, pos.y, pos.z);
+        // Playerless: `preRemoveSideEffects` reads a container's items with
+        // no player. A shulker a player broke was already unpacked with the
+        // breaker by the break that drops it; a bare removal discards a
+        // shulker's contents either way.
         self.unpack_loot(super::container_loot::LootTarget::Block(key), None);
         // A replacement is a new block entity, even at the same position.
         // Headless servers cannot rely on renderer visibility to discard this state.

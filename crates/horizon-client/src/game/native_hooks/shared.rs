@@ -166,6 +166,18 @@ impl Game<'_> {
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
     fn apply_screen(&mut self, screen: Screen, owner: Option<&str>) {
         self.screen = screen;
+        if screen == Screen::Playing {
+            // `Gui.setScreen(null)`: `SoundManager.resume` (the grab below
+            // is its other half). A non-null screen never resumes here, so
+            // a pausing screen swapped for a non-pausing one stays paused.
+            self.audio.resume();
+            // `pause` still holds the value the last redraw computed: a
+            // screen closed before its first paused sound tick would leave
+            // `pause != sound_paused`, and the next tick's rising edge would
+            // pause again with no later resume. Vanilla's rising-edge check
+            // runs after the close, when the pause has already fallen.
+            self.sound_paused = self.pause;
+        }
         if let Some(owner) = owner {
             self.native_mod_screen = Some(owner.to_owned());
         }
@@ -1934,6 +1946,7 @@ impl GameLevel<'_> {
                 speed: [speed; 3],
                 count,
                 randomization: 0,
+                force: false,
             });
         true
     }
@@ -2886,7 +2899,7 @@ impl Game<'_> {
                     g.conn,
                     g.uuid,
                     g.name.clone(),
-                    crate::game::Dim::from_id(&g.dimension),
+                    crate::game::Dim::from_name(g.dimension),
                 )
             })
             .collect();
@@ -3880,8 +3893,35 @@ fn client_packet_view(packet: &horizon_protocol::packets::play::Clientbound) -> 
     packet_view(&TYPES, packet.id(), payload)
 }
 
-/// `client_packet_send`'s view of a packet the game sends: as `client_packet_view`.
-fn serverbound_packet_view(packet: &horizon_protocol::packets::play::Serverbound) -> ClientPacket {
+/// `server_packet`'s view of a clientbound play packet already encoded: its type by `id`, and for a
+/// custom payload (`payload` is the bytes after the id) its channel and bytes. A custom payload whose
+/// channel does not read is shown as a plain packet.
+pub(in crate::game) fn clientbound_body_view(id: i32, payload: &[u8]) -> ClientPacket {
+    use horizon_protocol::packets::configuration::CustomPayload;
+    use mod_api::Identifier;
+    use std::sync::LazyLock;
+
+    static TYPES: LazyLock<Vec<Identifier>> =
+        LazyLock::new(|| packet_types(horizon_protocol::ids::play::clientbound::NAMES));
+    let custom = (id == horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD)
+        .then(|| {
+            let mut reader = horizon_protocol::buf::Reader::new(payload);
+            use horizon_protocol::buf::{Codec, Ident};
+            let channel = Ident::read(&mut reader).ok()?;
+            Some(CustomPayload {
+                channel,
+                data: reader.rest().to_vec(),
+            })
+        })
+        .flatten();
+    packet_view(&TYPES, id, custom.as_ref())
+}
+
+/// `client_packet_send`'s view of a packet the game sends, and `serverbound_packet`'s of one a player
+/// sent: as `client_packet_view`.
+pub(in crate::game) fn serverbound_packet_view(
+    packet: &horizon_protocol::packets::play::Serverbound,
+) -> ClientPacket {
     use horizon_protocol::packets::play::Serverbound;
     use mod_api::Identifier;
     use std::sync::LazyLock;

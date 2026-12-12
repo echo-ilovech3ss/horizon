@@ -16,6 +16,9 @@ pub mod attributes;
 mod biome_resend;
 mod body;
 pub mod border;
+pub mod box_memo;
+pub mod brake;
+pub mod chunk_cache;
 pub mod chunk_watch;
 pub mod chunks;
 pub mod code_of_conduct;
@@ -43,6 +46,7 @@ pub mod import;
 mod io_pool;
 pub mod menu;
 pub mod menu_extra_rev;
+pub mod outgoing_watch;
 pub mod packet_counts;
 #[cfg(test)]
 mod payload_bounds_tests;
@@ -64,7 +68,7 @@ pub mod viewed_levels;
 pub mod waypoints;
 
 pub use body::Body;
-pub use conn::{Holding, PlayerSender, flush_all};
+pub use conn::{Holding, PlayerSender, Ruling, flush_all};
 use horizon_protocol::packets::play;
 use horizon_protocol::{
     GAME_VERSION, PROTOCOL_VERSION, crypto::uuid_string, packets::configuration::ClientInformation,
@@ -96,6 +100,15 @@ pub enum NetEvent {
     Packet(u32, Box<play::Serverbound>, usize),
     /// The connection ended (reason for the log).
     Left(u32, String),
+    /// A connection-local kick of this player, with its reason: the game
+    /// thread publishes it as the `player_kicked` hook (`HostEvent::Kicked`),
+    /// as a hub kick does, before the `Left` that ends the connection.
+    Kicked {
+        conn: u32,
+        player: u128,
+        name: String,
+        reason: String,
+    },
     /// PlayerList.disconnectAllPlayersWithProfile: a new login of this
     /// profile replaces the player already in the world.
     Duplicate(u128),
@@ -120,8 +133,11 @@ pub(crate) fn event_channel() -> (
     crate::net::ingress::Producer<NetEvent>,
     crate::net::ingress::Consumer<NetEvent>,
 ) {
-    crate::net::ingress::channel(96 << 20, NetEvent::ingress_charge)
-        .expect("positive incoming byte budget")
+    crate::net::ingress::channel(
+        horizon_protocol::buf::MAX_PACKET_HEAP,
+        NetEvent::ingress_charge,
+    )
+    .expect("positive incoming byte budget")
 }
 #[cfg(test)]
 pub(crate) fn event_channel_with_capacity(
@@ -164,6 +180,7 @@ impl NetEvent {
                 size_of::<play::Serverbound>().saturating_add(packet.as_ref().owned_heap_bytes())
             }
             Self::Left(_, reason) => reason.capacity(),
+            Self::Kicked { name, reason, .. } => name.capacity() + reason.capacity(),
             Self::Duplicate(_) => 0,
         };
         // Source snapshot, guest inbox, derived HostEvent batch and credit marker,
@@ -471,6 +488,9 @@ pub struct Shared {
     sync: Mutex<Arc<data::SyncData>>,
     pub events: crate::net::ingress::Producer<NetEvent>,
     pub config: NetConfig,
+    /// Far terrain (`lod_net`): what a Horizon player's connection asks, when the server
+    /// serves it.
+    pub far: Option<crate::lod_net::Front>,
     motd: Mutex<String>,
     max_players: AtomicUsize,
     hide_online_players: AtomicBool,
@@ -914,6 +934,15 @@ impl Lan {
     }
     /// ServerConnectionListener.startTcpServerListener with a configuration.
     pub fn start_with(sync: Arc<data::SyncData>, config: NetConfig) -> io::Result<Self> {
+        Self::start_far(sync, config, None)
+    }
+    /// [`Self::start_with`] for a server whose Horizon players ask `far` for far terrain
+    /// (`lod_net`): their requests are answered on their connections' threads.
+    pub fn start_far(
+        sync: Arc<data::SyncData>,
+        config: NetConfig,
+        far: Option<crate::lod_net::Front>,
+    ) -> io::Result<Self> {
         let (tx, events) = event_channel();
         let (listen, port, announce) = (config.listen, config.port, config.announce);
         let hide_online_players = config.hide_online_players;
@@ -947,6 +976,7 @@ impl Lan {
             status_asks: Mutex::new(std::collections::VecDeque::new()),
             handshake: handshake_gate::Gate::default(),
             random: Mutex::new(horizon_java_properties::now_millis() as u64 | 1),
+            far,
             config,
         });
         let mut lan = Self {

@@ -178,26 +178,27 @@ pub fn ambient(m: &Mob) -> Option<&'static str> {
 }
 /// `SnifferModel.setupAnim` (and `SniffletModel`'s baby transform).
 pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Animation>) {
-    let get = |n: &str| animations.get(&format!("SnifferAnimation.{n}"));
     p.xrot("head", s.x_rot.to_radians());
     p.yrot("head", s.y_rot.to_radians());
     let walk = if state(m) == SEARCHING {
-        "SNIFFER_SNIFF_SEARCH"
+        "SnifferAnimation.SNIFFER_SNIFF_SEARCH"
     } else {
-        "SNIFFER_WALK"
+        "SnifferAnimation.SNIFFER_WALK"
     };
-    if let Some(a) = get(walk) {
+    if let Some(a) = animations.get(walk) {
         a.apply_walk(s.pos, s.speed, 9.0, 100.0, p);
     }
     let age = s.age;
     for (st, name) in [
-        (&m.anim.states[3], "SNIFFER_DIG"),
-        (&m.anim.states[2], "SNIFFER_LONGSNIFF"),
-        (&m.anim.states[4], "SNIFFER_STAND_UP"),
-        (&m.anim.states[0], "SNIFFER_HAPPY"),
-        (&m.anim.states[1], "SNIFFER_SNIFFSNIFF"),
+        (&m.anim.states[3], "SnifferAnimation.SNIFFER_DIG"),
+        (&m.anim.states[2], "SnifferAnimation.SNIFFER_LONGSNIFF"),
+        (&m.anim.states[4], "SnifferAnimation.SNIFFER_STAND_UP"),
+        (&m.anim.states[0], "SnifferAnimation.SNIFFER_HAPPY"),
+        (&m.anim.states[1], "SnifferAnimation.SNIFFER_SNIFFSNIFF"),
     ] {
-        if let (Some(ms), Some(a)) = (st.millis(age), get(name)) {
+        if let Some(ms) = st.millis(age)
+            && let Some(a) = animations.get(name)
+        {
             a.apply(ms, 1.0, p);
         }
     }

@@ -38,6 +38,15 @@ pub struct EntityType {
     /// Omitted slots inherit the template selection.
     #[serde(default)]
     pub sounds: EntitySounds,
+    /// a living type's box width in blocks, given with `height` as
+    /// `EntityType.Builder.sized(width, height)` takes them. Both omitted,
+    /// the type keeps its template's box and eyes.
+    #[serde(default, deserialize_with = "deserialize_width")]
+    pub width: Option<f32>,
+    /// a living type's box height in blocks, given with `width`. Its eyes are
+    /// then vanilla's default for the box, `0.85 * height`.
+    #[serde(default, deserialize_with = "deserialize_height")]
+    pub height: Option<f32>,
 }
 
 fn deserialize_passenger_attachments<'de, D: serde::Deserializer<'de>>(
@@ -109,8 +118,58 @@ impl EntityType {
                 self.template
             ));
         }
+        if self.width.is_some() || self.height.is_some() {
+            return Err(format!(
+                "{name}: only a living type has a width and height (its template is {})",
+                self.template
+            ));
+        }
         Ok(())
     }
+
+    /// A living type's declared box: `width` and `height` both or neither,
+    /// each finite and above 0.
+    pub(super) fn validate_box(&self, name: &str) -> Result<(), String> {
+        match (self.width, self.height) {
+            (None, None) => Ok(()),
+            (Some(width), Some(height)) => {
+                for (field, value) in [("width", width), ("height", height)] {
+                    if !(value.is_finite() && value > 0.0) {
+                        return Err(format!("{name}: {field} is a finite number above 0"));
+                    }
+                }
+                Ok(())
+            }
+            (Some(_), None) => Err(format!("{name}: width is given without height")),
+            (None, Some(_)) => Err(format!("{name}: height is given without width")),
+        }
+    }
+
+    /// The eye height of a declared box, `EntityDimensions.scalable`'s default
+    /// (`height * 0.85F`, in float arithmetic); None when the type keeps its
+    /// template's box.
+    pub fn eye_height(&self) -> Option<f32> {
+        self.width.and(self.height).map(|height| height * 0.85)
+    }
+}
+
+/// A box side read as a number of any size and narrowed to `f32` as `sized` takes it, so
+/// one past `f32` becomes infinite and is refused by [`EntityType::validate_box`] naming
+/// the field, whatever float parsing serde_json was built with.
+/// A value that is not a number is refused naming `field`.
+fn deserialize_side<'de, D: serde::Deserializer<'de>>(
+    d: D,
+    field: &str,
+) -> Result<Option<f32>, D::Error> {
+    let value = f64::deserialize(d)
+        .map_err(|e| serde::de::Error::custom(format!("{field} is not a number: {e}")))?;
+    Ok(Some(value as f32))
+}
+fn deserialize_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+    deserialize_side(d, "width")
+}
+fn deserialize_height<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+    deserialize_side(d, "height")
 }
 
 fn deserialize_shadow<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
@@ -126,6 +185,99 @@ fn deserialize_shadow<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f
 #[cfg(test)]
 mod tests {
     use crate::{Package, content::Content};
+
+    const MANIFEST: &str = r#"id = "bird"
+name = "Bird"
+version = "1.0"
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+"#;
+
+    /// One entity type file `data/bird/horizon/entity_type/mob.json` read
+    /// as a package's content (an item `bird:gem` beside it, for thrown types).
+    fn read(file: &str) -> Result<Content, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("box.hmod");
+        let files: &[(&str, &[u8])] = &[
+            (
+                "data/bird/horizon/item/gem.json",
+                br#"{"template": "minecraft:diamond"}"#,
+            ),
+            ("data/bird/horizon/entity_type/mob.json", file.as_bytes()),
+        ];
+        std::fs::write(&path, Package::write_files(MANIFEST, files).unwrap()).unwrap();
+        let package = Package::read(&path).unwrap();
+        Content::read(&path, &package.manifest)
+    }
+
+    /// A living type declares its box as `sized(width, height)` does: both
+    /// read, its eyes `0.85 * height` in float arithmetic; both omitted, none.
+    #[test]
+    fn a_living_type_reads_its_declared_box() {
+        let content = read(r#"{"template": "minecraft:zombie", "width": 1.4, "height": 0.9}"#);
+        let t = &content.unwrap().entity_types[0];
+        assert_eq!((t.width, t.height), (Some(1.4), Some(0.9)));
+        assert_eq!(t.eye_height(), Some(0.9f32 * 0.85f32));
+        let content = read(r#"{"template": "minecraft:zombie"}"#).unwrap();
+        let t = &content.entity_types[0];
+        assert_eq!((t.width, t.height, t.eye_height()), (None, None, None));
+    }
+
+    /// A box that is not one is refused naming the file and the field: a side
+    /// at 0 or below, past `f32` or not a number, one side without the other, a box on a
+    /// thrown type and a misspelt field.
+    #[test]
+    fn a_bad_box_is_refused_naming_the_file_and_the_field() {
+        let name = "data/bird/horizon/entity_type/mob.json";
+        let zombie = |rest: &str| format!(r#"{{"template": "minecraft:zombie"{rest}}}"#);
+        let snowball = |rest: &str| {
+            format!(r#"{{"template": "minecraft:snowball", "item": "bird:gem"{rest}}}"#)
+        };
+        for (file, why) in [
+            (
+                zombie(r#", "width": 0, "height": 1.8"#),
+                "width is a finite number above 0",
+            ),
+            (
+                zombie(r#", "width": 0.6, "height": -1"#),
+                "height is a finite number above 0",
+            ),
+            (
+                zombie(r#", "width": 1e100, "height": 1.8"#),
+                "width is a finite number above 0",
+            ),
+            (
+                zombie(r#", "width": "1.4", "height": 1.8"#),
+                "width is not a number",
+            ),
+            (
+                zombie(r#", "width": 0.6, "height": null"#),
+                "height is not a number",
+            ),
+            (zombie(r#", "width": 0.6"#), "width is given without height"),
+            (
+                zombie(r#", "height": 1.8"#),
+                "height is given without width",
+            ),
+            (
+                zombie(r#", "widht": 0.6, "height": 1.8"#),
+                "unknown field `widht`",
+            ),
+            (
+                snowball(r#", "width": 0.6, "height": 0.6"#),
+                "only a living type has a width and height",
+            ),
+        ] {
+            let error = read(&file).unwrap_err();
+            assert!(
+                error.contains(name) && error.contains(why),
+                "{file}: {error}"
+            );
+        }
+        // the thrown type itself, with no box, still loads.
+        read(&snowball("")).unwrap();
+    }
 
     #[test]
     fn shadow_admission_rejects_negative_and_nonfinite_values_with_filename() {

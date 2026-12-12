@@ -600,6 +600,22 @@ impl Game<'_> {
 
     // ---- the registry ----
 
+    /// `ItemStack.isItemEnabled(level.enabledFeatures())`: the item's
+    /// required features (vanilla's default set when it declares none) are
+    /// a subset of the level's enabled features, whose own empty list is
+    /// that same default set.
+    fn item_enabled(&self, stack: &ItemStack) -> bool {
+        let enabled = mod_api::FeatureFlags::new(self.enabled_feature_ids().clone());
+        let required: &[String] = match self.items().items.get(&stack.item) {
+            Some(info) => &info.required_features,
+            None => &[],
+        };
+        if required.is_empty() {
+            return enabled.contains("minecraft:vanilla");
+        }
+        required.iter().all(|feature| enabled.contains(feature))
+    }
+
     /// `DispenserBlock.getDispenseMethod(..).dispense(source, stack)`: what the
     /// slot holds afterwards.
     pub(super) fn dispense_item(
@@ -664,6 +680,15 @@ impl Game<'_> {
                 self.dispenser_event(event, pos, 0);
                 self.dispenser_event(2000, pos, data_value(facing));
             }
+            return Ok(left);
+        }
+        // `DispenserBlock.getDispenseMethod`: an item the level does not
+        // enable dispenses with `DEFAULT_BEHAVIOR` — a plain drop — never
+        // its registered behaviour.
+        if !self.item_enabled(&stack) {
+            let left = self.default_execute(pos, facing, stack);
+            self.dispenser_event(CLICK, pos, 0);
+            self.dispenser_event(2000, pos, data_value(facing));
             return Ok(left);
         }
         let item = stack.item.to_string();
@@ -2749,6 +2774,55 @@ mod tests {
                     "minecraft:block.dispenser.dispense"
                 );
             });
+        });
+    }
+
+    /// `DispenserBlock.getDispenseMethod`: a snowball whose required feature
+    /// (`minecraft:redstone_experiments`) the level has not enabled drops as
+    /// `DEFAULT_BEHAVIOR` drops it, instead of launching; enabling the
+    /// feature restores its registered projectile behaviour.
+    #[test]
+    #[ignore = "daily"]
+    fn a_feature_the_level_does_not_enable_drops_instead_of_launching() {
+        use horizon_client::chunk::Chunk;
+        use std::sync::Arc;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let mut items = game.items().clone();
+            Arc::make_mut(&mut items.items)
+                .get_mut("minecraft:snowball")
+                .unwrap()
+                .required_features = vec!["minecraft:redstone_experiments".into()];
+            game.server_items = Some(Arc::new(items));
+
+            let dispense = |game: &mut Game<'_>| {
+                game.dispense_item(
+                    (5, 64, 5),
+                    Direction::East,
+                    ItemStack::new("minecraft:snowball", 1),
+                )
+                .unwrap()
+            };
+            assert_eq!(dispense(game), None);
+            assert!(game.creatures.projectiles.is_empty(), "nothing launches");
+            assert_eq!(game.dropped.len(), 1);
+            assert_eq!(
+                game.dropped[0].stack,
+                ItemStack::new("minecraft:snowball", 1)
+            );
+
+            game.level.enabled_features = [
+                "minecraft:vanilla".to_string(),
+                "minecraft:redstone_experiments".to_string(),
+            ]
+            .into();
+            assert_eq!(dispense(game), None);
+            assert_eq!(game.creatures.projectiles.len(), 1, "the snowball launches");
+            assert_eq!(game.dropped.len(), 1, "nothing more drops");
         });
     }
 

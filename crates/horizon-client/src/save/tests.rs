@@ -8,6 +8,23 @@ fn a_bare_file_name_syncs_the_working_directory() {
 }
 
 #[test]
+fn a_dat_file_past_the_cap_is_refused_unread() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("level.dat");
+    std::fs::write(&path, [0u8; 9]).unwrap();
+    assert_eq!(super::read_dat_bytes(&path, 9).unwrap(), vec![0; 9]);
+    assert_eq!(
+        super::read_dat_bytes(&path, 8).unwrap_err(),
+        DatIssue::Unreadable("file too large".into())
+    );
+    assert_eq!(
+        super::read_dat_bytes(&dir.path().join("missing.dat"), 8).unwrap_err(),
+        DatIssue::Missing
+    );
+}
+
+#[test]
 fn transient_mod_tickets_hold_chunks_without_reopening_them_on_restart() {
     use super::*;
     let root = tempfile::tempdir().unwrap();
@@ -4035,7 +4052,7 @@ fn level_save_rule_files_round_trip_without_byte_changes() {
         if absent_mod {
             let mut data = super::read_saved_data(&dir, "game_rules").unwrap();
             super::put(&mut data, "absent:rule", super::Tag::Long(42));
-            super::write_saved_data(&dir, "game_rules", data).unwrap();
+            super::write_saved_data(&dir, "game_rules", data);
         }
         let mut before_level = super::read_dat(&dir.join("level.dat")).unwrap();
         let path = super::saved_data_path(&dir, "game_rules");
@@ -4129,8 +4146,7 @@ fn legacy_bare_saved_rules_load_under_canonical_keys() {
             ("keep_inventory", super::Tag::Byte(1)),
             ("random_tick_speed", super::Tag::Int(7)),
         ]),
-    )
-    .unwrap();
+    );
     let level = super::Level::read(&dir).unwrap();
     assert_eq!(level.game_rules.get("minecraft:keep_inventory"), Some(&1));
     assert_eq!(
@@ -4152,8 +4168,7 @@ fn level_save_preserves_absent_mod_rules() {
         &dir,
         "game_rules",
         super::Tag::compound([("absent:rule", super::Tag::Long(42))]),
-    )
-    .unwrap();
+    );
     level.game_rules.insert("minecraft:advance_time".into(), 0);
     level.write(&dir).unwrap();
     assert_eq!(
@@ -4279,7 +4294,7 @@ fn world_stem_compatibility_flags_unstable_and_customized_worlds() {
     let edit = |change: &dyn Fn(&mut Tag)| {
         let mut tag = settings.clone();
         change(&mut tag);
-        write_saved_data(&dir, "world_gen_settings", tag).unwrap();
+        write_saved_data(&dir, "world_gen_settings", tag);
     };
     fn dimension<'a>(tag: &'a mut Tag, key: &str) -> &'a mut Tag {
         tag.get_mut("dimensions").unwrap().get_mut(key).unwrap()
@@ -4528,7 +4543,7 @@ fn forced_chunks_survive_dimension_restarts_and_removals() {
             );
             tickets.push(other.clone());
         }
-        write_saved_data(&path, "chunk_tickets", data).unwrap();
+        write_saved_data(&path, "chunk_tickets", data);
         forced.remove(&(-1, -1));
         save.save_chunk_tickets(&forced, &[]).unwrap();
         drop(save);

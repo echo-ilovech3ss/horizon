@@ -427,12 +427,20 @@ impl Game<'_> {
 /// box at the hit point to an entity's box grown by the hit margin
 /// (`ProjectileUtil.computeMargin`), for entities that meet the potion's box
 /// grown by (4, 2, 4); none when it is 16 or more.
-fn splash_distance_sqr(at: Vec3, age: u32, bounds: Aabb) -> Option<f64> {
-    let potion = Aabb::new(
+/// The potion's box at `at`.
+fn splash_box(at: Vec3) -> Aabb {
+    Aabb::new(
         Vec3::new(at.x - 0.125, at.y, at.z - 0.125),
         Vec3::new(at.x + 0.125, at.y + 0.25, at.z + 0.125),
-    );
-    if !potion.inflate(Vec3::new(4.0, 2.0, 4.0)).intersects(bounds) {
+    )
+}
+/// The area a splash at `at` reaches (`getBoundingBox().inflate(4, 2, 4)`): a box that does not meet it is not hit.
+fn splash_area(at: Vec3) -> Aabb {
+    splash_box(at).inflate(Vec3::new(4.0, 2.0, 4.0))
+}
+fn splash_distance_sqr(at: Vec3, age: u32, bounds: Aabb) -> Option<f64> {
+    let potion = splash_box(at);
+    if !splash_area(at).intersects(bounds) {
         return None;
     }
     let margin = ((f64::from(age) - 2.0) / 20.0).clamp(0.0, 0.3);
@@ -623,6 +631,57 @@ pub(super) fn thrown_projectile(stack: ItemStack, position: Vec3, by_player: boo
     };
     Projectile::new(kind, position, by_player.then_some(Who::Player))
 }
+/// The player's equipment slots in `EquipmentSlot.VALUES` order, for
+/// `EnchantmentHelper.runIterationOnEquipment` (body and saddle hold
+/// nothing a player wears).
+const PLAYER_EQUIPMENT_SLOTS: [&str; 6] = ["mainhand", "offhand", "feet", "legs", "chest", "head"];
+
+/// `EquipmentSlotGroup.test` / `Enchantment.matchingSlot`: whether an
+/// enchantment's slot group `group` covers `slot`.
+fn slot_group_covers(group: &str, slot: &str) -> bool {
+    match group {
+        "any" => true,
+        "hand" => slot == "mainhand" || slot == "offhand",
+        "armor" => matches!(slot, "feet" | "legs" | "chest" | "head" | "body"),
+        _ => group == slot,
+    }
+}
+
+/// Whether any `damage_protection` effect on the equipment reads the
+/// location (a `location_check` anywhere in its requirements): vanilla
+/// recomputes `getDamageProtection` per hit against the live level, so a
+/// cached table would go stale when the player crosses where that check
+/// changes; such equipment bypasses the cache instead.
+pub(super) fn protection_reads_location(
+    equipment: &[Option<ItemStack>],
+    enchantments: &horizon_items::enchant::Enchantments,
+) -> bool {
+    fn reads_location(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Array(a) => a.iter().any(reads_location),
+            serde_json::Value::Object(o) => {
+                o.get("type").and_then(serde_json::Value::as_str)
+                    == Some("minecraft:location_check")
+                    || o.get("condition").and_then(serde_json::Value::as_str)
+                        == Some("minecraft:location_check")
+                    || o.values().any(reads_location)
+            }
+            _ => false,
+        }
+    }
+    equipment.iter().flatten().any(|stack| {
+        stack.all_enchantments().iter().any(|(id, _)| {
+            enchantments.get(id).is_some_and(|def| {
+                def.effects["minecraft:damage_protection"]
+                    .as_array()
+                    .is_some_and(|effects| {
+                        effects.iter().any(|e| reads_location(&e["requirements"]))
+                    })
+            })
+        })
+    })
+}
+
 /// Whether armor protects as the armor its protection was last worked out for: the same
 /// items, counts and components. The damage (wear) is left out: `getDamageProtection`
 /// reads only the enchantments, and every hit wears the armor.
@@ -959,6 +1018,7 @@ impl Game<'_> {
                 speed: [1.0; 3],
                 count: 1,
                 randomization: 0,
+                force: false,
             });
         }
         self.audio
@@ -1688,18 +1748,42 @@ impl Game<'_> {
     /// `EnchantmentHelper.getDamageProtection` after equipment changes. This
     /// does not tick effects or clear absorption while a hit is in progress.
     pub(in crate::game) fn refresh_armor_protection(&mut self) {
-        // EnchantmentHelper.getDamageProtection per damage type, recomputed on armor change: a
-        // change of the enchantments, not the wear every hit puts on the armor.
-        if !self
-            .potions
-            .protection_for
-            .as_ref()
-            .is_some_and(|(generation, cached)| {
-                *generation == self.damage_tag_generation
-                    && same_protection_armor(cached, &self.armor)
-            })
+        // `EnchantmentHelper.runIterationOnEquipment`: every
+        // `EquipmentSlot.VALUES` the player has (mainhand, offhand, feet,
+        // legs, chest, head), each enchantment only in a slot group it
+        // works in (`Enchantment.matchingSlot`) — a protection enchantment
+        // on the held sword counts, and one held out of its slot does not.
+        // Recomputed on an equipment change: a change of the enchantments,
+        // not the wear every hit puts on the armor.
+        let equipment: Vec<Option<ItemStack>> = vec![
+            self.inventory[self.selected].clone(),
+            self.offhand.clone(),
+            self.armor[3].clone(),
+            self.armor[2].clone(),
+            self.armor[1].clone(),
+            self.armor[0].clone(),
+        ];
+        // A location-gated effect reads where the player stands now, so
+        // its table is never served from the cache (see
+        // `protection_reads_location`).
+        let gated = protection_reads_location(&equipment, &self.stations().enchantments);
+        if gated
+            || !self
+                .potions
+                .protection_for
+                .as_ref()
+                .is_some_and(|(generation, cached)| {
+                    *generation == self.damage_tag_generation
+                        && same_protection_armor(cached, &equipment)
+                })
         {
-            let armor: Vec<Option<ItemStack>> = self.armor.to_vec();
+            // `Enchantment.damageContext`: ORIGIN (and its captured place)
+            // is the player's position, so a location-gated protection
+            // effect reads the level it lands in.
+            let place = self
+                .player
+                .as_ref()
+                .map(|p| self.loot_place_at([p.position.x, p.position.y, p.position.z], None));
             let mut table = Vec::new();
             let e = &self.stations().enchantments;
             let mut random = horizon_core::random::LegacyRandom::new(0);
@@ -1708,26 +1792,39 @@ impl Game<'_> {
                     items: Some(self.items()),
                     damage_type: Some(&def.name),
                     this: Some("minecraft:player"),
+                    origin: place.as_ref().and_then(|p| p.origin),
+                    place: place.as_ref(),
                     ..Default::default()
                 };
-                let total: f32 = armor
-                    .iter()
-                    .flatten()
-                    .map(|s| {
-                        e.modify_value(
-                            Some(s),
+                let mut total = 0.0f32;
+                for (stack, slot) in equipment.iter().zip(PLAYER_EQUIPMENT_SLOTS) {
+                    let Some(stack) = stack else { continue };
+                    for (id, level) in stack.all_enchantments().iter() {
+                        let Some(enchantment) = e.get(id) else {
+                            continue;
+                        };
+                        if !enchantment
+                            .slots
+                            .iter()
+                            .any(|group| slot_group_covers(group, slot))
+                        {
+                            continue;
+                        }
+                        total += e.modify_value_with(
+                            id,
+                            *level,
                             "minecraft:damage_protection",
                             &ctx,
                             &mut random,
                             0.0,
-                        )
-                    })
-                    .sum();
+                        );
+                    }
+                }
                 if total > 0.0 {
                     table.push((def.name.clone(), total));
                 }
             }
-            self.potions.protection_for = Some((self.damage_tag_generation, armor));
+            self.potions.protection_for = Some((self.damage_tag_generation, equipment));
             if let Some(p) = self.player.as_mut() {
                 p.status.protection = table;
             }
@@ -2605,8 +2702,24 @@ impl Game<'_> {
         }
         let duration_scale = f64::from(stack.potion_duration_scale());
         // Every player in range (`ThrownSplashPotion.applySplash` over
-        // `LivingEntity`s, the players among them).
-        self.for_each_player(|g| g.splash_on_player(&effects, at, age, owner, duration_scale));
+        // `LivingEntity`s, the players among them): only those whose box meets
+        // the potion's box grown by 4, 2, 4 can be reached (`splash_distance_sqr`);
+        // a margin on every side covers any difference between a guest row's box and
+        // its body's (a move this tick: 2; a pose the row announced before the body
+        // took it: both boxes stand on the same feet, so they differ by at most the
+        // larger one's reach, `Guest::body_extent`, which a scale or an `entity_size`
+        // listener can make more than the standing 1.8), `splash_on_player` tests exactly.
+        let largest = self.lan.as_ref().map_or(1.8, |host| {
+            host.hub
+                .guests
+                .iter()
+                .fold(1.8_f64, |m, g| m.max(g.body_extent()))
+        });
+        let margin = 2.0 + (largest - 1.8);
+        let reach = splash_area(at).inflate(Vec3::new(margin, margin, margin));
+        self.for_each_player_meeting(reach, |g| {
+            g.splash_on_player(&effects, at, age, owner, duration_scale)
+        });
         // Mobs take the instant effects (undead invert healing and harming).
         let undead = &self.stations().enchantments.entity_tags;
         let mut hits = Vec::new();

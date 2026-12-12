@@ -239,6 +239,7 @@ horizon-client game::persist::lookup_order_tests::orbs_keep_their_section_entry_
 horizon-client game::piglins::tests::an_alerted_zombified_piglin_targets_the_attacker_not_its_nearest_player lib daily resources
 horizon-client game::rectangular_recipe_remainder_tests::rectangular_recipe_for_preserves_two_custom_remainder_cells lib daily resources
 horizon-client game::remote::interaction_event_tests::mapping_press_tests::a_callback_click_survives_until_the_next_tick lib daily resources
+horizon-client game::remote::interaction_event_tests::mapping_press_tests::a_screen_close_grab_on_a_remote_client_blocks_the_first_attack lib daily resources
 horizon-client game::remote::interaction_event_tests::mapping_press_tests::a_screen_drops_the_clicks_and_holds_nothing lib daily resources
 horizon-client game::remote::interaction_event_tests::mapping_press_tests::clicking_attack_on_a_block_starts_the_break_and_punches lib daily resources
 horizon-client game::remote::interaction_event_tests::mapping_press_tests::clicking_attack_on_nothing_punches_and_waits_out_the_miss_cooldown lib daily resources

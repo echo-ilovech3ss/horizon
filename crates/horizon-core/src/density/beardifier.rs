@@ -1,6 +1,6 @@
 //! Structure terrain adaptation from ordered rigid pieces and jigsaw junctions.
 //! Discovery/filtering of live structure starts is a separate world subsystem.
-use super::{DensitySampler, SampleError, SamplerContext, check_buffer};
+use super::{CellRangeMemo, DensitySampler, Interval, SampleError, SamplerContext, check_buffer};
 use crate::noise::DensityVolume;
 use std::sync::{Arc, OnceLock};
 
@@ -483,6 +483,24 @@ impl Beardifier {
     }
 }
 impl DensitySampler for Beardifier {
+    fn cell_range(
+        &self,
+        _: &SamplerContext,
+        cell: DensityVolume,
+        _: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        Some(
+            if self
+                .affected
+                .is_some_and(|bounds| bounds.intersects(cell.minimum(), cell.maximum()))
+            {
+                Interval::NAI
+            } else {
+                Interval::exact(0.0).unwrap()
+            },
+        )
+    }
+
     fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
         Ok(
             if self

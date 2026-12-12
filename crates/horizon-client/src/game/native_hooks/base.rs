@@ -933,6 +933,10 @@ impl Game<'_> {
     ) {
         self.fire_camera_distance(partial, mirrored, entity, distance);
     }
+    /// Whether client mods see the current camera as detached (`Camera.isDetached`).
+    pub(in crate::game) fn native_camera_detached(&self, detached: &mut Option<bool>) {
+        self.fire_camera_detached(detached);
+    }
     /// Change the colours of `biome` (`minecraft:plains`) on this client: the
     /// grass, foliage (leaves, vines), dry foliage (leaf litter) and water
     /// tints, 0xRRGGBB, as its biome file and the colormaps set them. Asked
@@ -4796,6 +4800,13 @@ impl Game<'_> {
     pub(in crate::game) fn options_page(&self) -> Option<String> {
         options_page_name(self.screen, self.ui.options.page())
     }
+    pub(in crate::game) fn named_options_page(
+        name: &str,
+    ) -> Option<horizon_client::options_ui::Page> {
+        OPTIONS_PAGE_NAMES
+            .iter()
+            .find_map(|&(page, id)| (id == name).then_some(page))
+    }
     /// The open menu's title (the block's name, or the one it was given),
     /// as plain text.
     pub(in crate::game) fn screen_title(&self) -> Option<String> {
@@ -4979,8 +4990,9 @@ impl Game<'_> {
         };
         let known: Vec<String> = ingredient
             .order
-            .into_iter()
+            .iter()
             .filter(|item| items.get(item).is_some())
+            .cloned()
             .collect();
         Ok((ingredient.items.is_empty() || !known.is_empty()).then(|| Ingredient::of(known)))
     }
@@ -5038,31 +5050,35 @@ impl Game<'_> {
     }
 }
 
+const OPTIONS_PAGE_NAMES: &[(horizon_client::options_ui::Page, &str)] = {
+    use horizon_client::options_ui::Page;
+    &[
+        (Page::Main, "main"),
+        (Page::Video, "video"),
+        (Page::Sound, "sound"),
+        (Page::Controls, "controls"),
+        (Page::KeyBinds, "key_binds"),
+        (Page::Mouse, "mouse"),
+        (Page::Chat, "chat"),
+        (Page::Accessibility, "accessibility"),
+        (Page::Language, "language"),
+        (Page::Font, "font"),
+        (Page::Packs, "packs"),
+        (Page::Mods, "mods"),
+        (Page::Graphics, "graphics"),
+        (Page::ShaderPacks, "shader_packs"),
+    ]
+};
+
 fn options_page_name(screen: Screen, page: horizon_client::options_ui::Page) -> Option<String> {
     if screen != Screen::Options {
         return None;
     }
-    use horizon_client::options_ui::Page;
-    Some(
-        match page {
-            Page::Main => "main",
-            Page::Video => "video",
-            Page::Sound => "sound",
-            Page::Controls => "controls",
-            Page::KeyBinds => "key_binds",
-            Page::Mouse => "mouse",
-            Page::Chat => "chat",
-            Page::Accessibility => "accessibility",
-            Page::Language => "language",
-            Page::Font => "font",
-            Page::Packs => "packs",
-            Page::Mods => "mods",
-            Page::Graphics => "graphics",
-            Page::ShaderPacks => "shader_packs",
-            _ => "other",
-        }
-        .to_owned(),
-    )
+    let name = OPTIONS_PAGE_NAMES
+        .iter()
+        .find_map(|&(named_page, id)| (named_page == page).then_some(id))
+        .unwrap_or("other");
+    Some(name.to_owned())
 }
 
 #[cfg(test)]

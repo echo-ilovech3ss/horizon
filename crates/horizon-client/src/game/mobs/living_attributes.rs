@@ -240,6 +240,31 @@ impl Game<'_> {
         }
     }
 
+    /// Builds the live map of every stand whose saved or written gravity no
+    /// map holds yet, before the stands tick: a stand's fall reads
+    /// `LivingEntity.getDefaultGravity` (the `minecraft:gravity` attribute)
+    /// from its first tick, not the 0.08 a mapless stand answers. The stands
+    /// tick before the equipment pass, which then reuses the built maps. A
+    /// built map is kept, so a stand that names no gravity costs one check,
+    /// looked at without a `&mut` (which the list counts as a touch).
+    pub(in crate::game) fn build_stand_gravity_maps(&self) {
+        if self.remote.is_some() || self.options.execution_role.is_client() {
+            return;
+        }
+        let catalog = self.motion.attributes.clone();
+        for a in &self.armor_stands {
+            if a.live.built().is_none() && a.live.unbuilt_names("minecraft:gravity") {
+                let _ = a.live.read(
+                    &catalog,
+                    "minecraft:armor_stand",
+                    "minecraft:gravity",
+                    horizon_world::attribute_map::ValueKind::Computed,
+                    Vec::new,
+                );
+            }
+        }
+    }
+
     /// `collectEquipmentChanges` of the mob `id` right away: equipment a mod
     /// wrote through a handle takes its attribute modifiers on the live map
     /// at once — its armor and the reads of arismoko/horizon#940 — not at the tick's pass.

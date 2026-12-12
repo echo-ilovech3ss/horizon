@@ -21,7 +21,7 @@ pub(super) fn pair<'a>(
 /// A `true` for a stack with no maximum damage is refused (`refuse_no_durability`), since the
 /// result's must be positive. An item with no such part costs one table lookup.
 fn combine_repairable(ctx: &Context, stack: &ItemStack) -> bool {
-    let info = ctx.facts(stack).map(|f| &f.info);
+    let info = ctx.facts(stack);
     let vanilla = stack.carries_component(info, "minecraft:max_damage")
         && stack.carries_component(info, "minecraft:damage");
     let mut repairable = vanilla;
@@ -52,7 +52,7 @@ fn refuse_no_durability(item: &str) {
 /// `RepairItemRecipe.assemble`: integer division truncates the five percent bonus.
 pub(super) fn assemble(ctx: &Context, stacks: &[&ItemStack]) -> Option<ItemStack> {
     let (first, second) = pair(ctx, stacks)?;
-    let info = |s: &ItemStack| ctx.facts(s).map(|f| &f.info);
+    let info = |s: &ItemStack| ctx.facts(s);
     let max = |s: &ItemStack| i64::from(s.max_damage(info(s)));
     let durability = max(first).max(max(second));
     // `ItemStack.getDamageValue` clamps the damage to `[0, max_damage]`: a patched component may exceed it.

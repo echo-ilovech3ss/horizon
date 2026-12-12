@@ -606,9 +606,10 @@ impl NamedDamage {
     pub const IS_FALL: u32 = 1 << 9;
     pub const BYPASSES_ENCHANTMENTS: u32 = 1 << 10;
     pub const SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO: u32 = 1 << 11;
+    pub const WITHER_IMMUNE_TO: u32 = 1 << 12;
 
     /// Each flag with the damage tag it stands for.
-    const TAG_FLAGS: [(u32, &'static str); 12] = [
+    const TAG_FLAGS: [(u32, &'static str); 13] = [
         (Self::IS_FIRE, "minecraft:is_fire"),
         (Self::BYPASSES_ARMOR, "minecraft:bypasses_armor"),
         (Self::NO_KNOCKBACK, "minecraft:no_knockback"),
@@ -630,6 +631,7 @@ impl NamedDamage {
             Self::SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO,
             "minecraft:sulfur_cube_with_block_immune_to",
         ),
+        (Self::WITHER_IMMUNE_TO, "minecraft:wither_immune_to"),
     ];
 
     pub const fn new(name: &'static str, tags: u32) -> Self {
@@ -975,6 +977,14 @@ impl Damage {
                 | DamageKind::WindCharge
                 | DamageKind::WitherSkull
         )
+    }
+    /// DamageTypeTags.WITHER_IMMUNE_TO: what a wither refuses outright.
+    /// Vanilla's tag holds only `drown`.
+    pub fn wither_immune_to(&self) -> bool {
+        if let DamageKind::Named(named) = self.kind {
+            return named.has(NamedDamage::WITHER_IMMUNE_TO);
+        }
+        matches!(self.kind, DamageKind::Drown)
     }
     /// `#sulfur_cube_with_block_immune_to`: the damage a cube with a block
     /// shrugs off and is only knocked about by.
@@ -5361,6 +5371,10 @@ impl Mob {
 #[cfg(test)]
 #[path = "mobs/lighting_tests.rs"]
 mod lighting_tests;
+
+#[cfg(test)]
+#[path = "mobs/content_box_tests.rs"]
+mod content_box_tests;
 
 /// `LivingEntity.elytraAnimationState`: eased wing angles and render interpolation.
 #[derive(Clone, Copy, Debug, Default)]

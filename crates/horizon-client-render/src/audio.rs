@@ -2159,8 +2159,19 @@ impl Audio {
         }
         Self::open(mixer)
     }
+    /// Another local player's listener says the first player's device, the one it is heard on.
+    pub fn follow_device(&mut self, name: &str) {
+        if self.backend.owner != 0 && self.device_name != name {
+            name.clone_into(&mut self.device_name);
+        }
+    }
+    /// Opens the output on the device `name` (empty: the system's). Another local player's
+    /// listener ([`Self::share`]) opens none: the output is the first player's.
     #[cfg(feature = "audio")]
     pub fn set_device(&mut self, name: &str) -> Result<()> {
+        if self.backend.owner != 0 {
+            return Ok(());
+        }
         if !self.backend.live && self._stream.is_none() && !self.engine.loaded {
             self.device_name = name.to_owned();
             return Ok(());
@@ -2174,6 +2185,9 @@ impl Audio {
     }
     #[cfg(not(feature = "audio"))]
     pub fn set_device(&mut self, name: &str) -> Result<()> {
+        if self.backend.owner != 0 {
+            return Ok(());
+        }
         self.device_name = name.to_owned();
         Ok(())
     }

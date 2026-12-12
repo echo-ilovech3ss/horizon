@@ -979,6 +979,8 @@ pub fn offline_skin() -> Option<&'static (Vec<u8>, bool)> {
     })
     .as_ref()
 }
+/// Atlas location shared by the launcher's offline player and GUI previews.
+pub const OFFLINE_SKIN_LOCATION: &str = "horizon/offline_skin";
 fn read_offline_skin(path: &std::path::Path, model: &str) -> Result<(Vec<u8>, bool), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let (w, h, rgba) = crate::hud::decode_bytes(&bytes).map_err(|e| e.to_string())?;
@@ -1249,6 +1251,13 @@ const BOUNDS: Bounds = Bounds {
 /// without end; the disk cache holds everything it drops.
 const MAX_SKIN_IMAGES: usize = 1024;
 impl Downloader {
+    /// Queue the launcher's already decoded offline skin for the next atlas upload.
+    pub fn queue_offline_skin(&mut self, rgba: &[u8]) {
+        if !self.queued.contains(OFFLINE_SKIN_LOCATION) {
+            self.queue(OFFLINE_SKIN_LOCATION.into(), rgba.to_vec());
+        }
+    }
+
     /// The decoded 64×64 RGBA image an atlas location holds, when it is
     /// still in memory (3D skin layers builds its geometry from it, and the
     /// disk cache backs whatever was dropped).

@@ -1176,24 +1176,12 @@ impl Game<'_> {
         self.native_lifecycle.begin_close();
         self.native_configs_server_stop();
         self.native_players_leaving();
-        // IntegratedServer.stopServer: teardownPublishedState.
-        self.stop_serving();
-        // PlayerList.removeAll: the owner and every guest leave the game, after a crash too,
-        // before the world's save (see `stop_dedicated`).
-        self.award_leave_game_to_all();
-        self.save_leaving_guests();
-        if let Some(host) = self.lan.as_mut() {
-            let conns: Vec<u32> = host.hub.guests.iter().map(|g| g.conn).collect();
-            for conn in conns {
-                host.hub.kick(
-                    conn,
-                    translatable("multiplayer.disconnect.server_shutdown", &[]),
-                );
-            }
-            let has_remote_guests = host.hub.guests.iter().any(|g| g.conn != 0);
-            if has_remote_guests {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        // teardownPublishedState, PlayerList.removeAll (owner and guests, after a crash
+        // too) and the shutdown kick, shared with the dedicated stop; the players are
+        // saved before the world, and no player's file after it.
+        let has_remote_guests = self.remove_all_players(true);
+        if has_remote_guests {
+            std::thread::sleep(Duration::from_millis(50));
         }
         self.finish_server_save(crashed)
     }
@@ -1249,7 +1237,7 @@ impl Game<'_> {
                     .guests
                     .iter()
                     .find(|g| Some(g.uuid) == owner)
-                    .map(|g| g.dimension.clone())
+                    .map(|g| g.dimension)
             });
             let Some(owner_dim) = owner_dim else {
                 return vec!["digest-sync: the owner is not in the world yet".to_owned()];
@@ -1277,7 +1265,7 @@ impl Game<'_> {
         if let Some(g) = host.hub.guests.iter().find(|g| g.uuid == owner && g.placed) {
             let conn = g.conn;
             // Commands.performCommand runs in the player's level.
-            let (back, theirs) = (self.dim, super::Dim::from_id(&g.dimension));
+            let (back, theirs) = (self.dim, super::Dim::from_name(g.dimension));
             let entered = theirs == back || self.enter_level(theirs).is_ok();
             if entered && let Some(swap) = self.enter_guest_in_dimension(conn, back) {
                 let command = command.strip_prefix('/').unwrap_or(command).to_owned();
@@ -1333,7 +1321,7 @@ impl Game<'_> {
         let owner = self.serving.as_ref().map(|s| s.owner);
         let dim = self.lan.as_ref().and_then(|h| {
             let g = h.hub.guests.iter().find(|g| Some(g.uuid) == owner)?;
-            Some(super::Dim::from_id(&g.dimension))
+            Some(super::Dim::from_name(g.dimension))
         });
         let back = dim.and_then(|d| self.enter_command_level(d));
         let out = f(self);

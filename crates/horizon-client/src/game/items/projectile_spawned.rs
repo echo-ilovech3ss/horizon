@@ -168,12 +168,23 @@ impl Game<'_> {
                     );
                     continue;
                 }
-                let Some(kind) = self.spawned_projectile(id).map(Projectile::entity_type) else {
+                let Some(projectile) = self.spawned_projectile(id) else {
                     return;
                 };
+                let (kind, origin) = (
+                    projectile.entity_type(),
+                    [
+                        projectile.position.x,
+                        projectile.position.y,
+                        projectile.position.z,
+                    ],
+                );
                 let ctx = EffectContext {
                     this: Some(kind),
                     items: Some(world_items!(self)),
+                    // `Enchantment.entityContext`: ORIGIN is the projectile's
+                    // position.
+                    origin: Some(origin),
                     ..Default::default()
                 };
                 let matches = conditional.get("requirements").is_none_or(|r| {

@@ -841,6 +841,44 @@ fn canceled_item_results_keep_the_stack_wrappers_side_effects() {
     });
 }
 
+/// `ItemStack.useOn`: a consuming item PartHook answer is a SUCCESS item
+/// interaction, so the server counts one use of the held item, exactly as
+/// the broadcast ItemAfterBlock path does.
+#[test]
+#[ignore = "daily"]
+fn item_part_use_on_awards_the_used_statistic_once() {
+    let observer = Observer::default();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "use_on_stat_observer",
+        Box::new(observer.clone()),
+    )]
+    .into();
+    crate::game::api_values::install_parts(&mods).unwrap();
+    mod_platform::testing::with_mods(mods, || {
+        with_interaction_game(false, |game| {
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            game.world.set(0, 64, 0, stone).unwrap();
+            game.forced_hit = Some(hit());
+            for expected in 1..=2 {
+                *observer.0.lock().unwrap() = Controls::default();
+                let used = game.stats.get("used", "minecraft:stick");
+                assert!(use_block(game, false));
+                assert_eq!(
+                    observer.0.lock().unwrap().steps.last(),
+                    Some(&Step::UseOnPart)
+                );
+                assert_eq!(game.stats.get("used", "minecraft:stick"), used + 1);
+                assert_eq!(game.stats.get("used", "minecraft:stick"), expected);
+            }
+        });
+    });
+}
+
 /// A spectator's click fires `right_click_block` on the client like anyone's, and a cancel
 /// answers in place of the server's menu turn: SUCCESS swings and ends the click, FAIL ends it,
 /// PASS goes on to the other hand.

@@ -506,14 +506,18 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
         m.heal(w.loop_context, 1.0);
     }
 }
-/// `WitherBoss.hurtServer` filter: not while charging, no direct AbstractArrow
-/// (including ThrownTrident) once powered, nothing from the undead.
+/// `WitherBoss.hurtServer` filter: nothing in `#wither_immune_to`, not
+/// while charging, no direct AbstractArrow (including ThrownTrident)
+/// once powered, nothing from the undead.
 pub fn accepts(
     m: &mut Mob,
     source: &super::Damage,
     attack: &crate::health::Attack,
     others_undead: bool,
 ) -> bool {
+    if source.wither_immune_to() {
+        return false;
+    }
     if m.extra.counter > 0 && !source.kind.bypasses_invulnerability() {
         return false;
     }
@@ -895,6 +899,46 @@ mod upstream_sync_tests {
                 Damage::of(kind),
             ));
             assert_eq!(m.health, 150.0);
+        }
+    }
+    /// `WitherBoss.hurtServer` refuses `#wither_immune_to` before the charging
+    /// check: vanilla's tag holds only `minecraft:drown`, but the refusal reads
+    /// the tag, so a registered type the tag names is refused whatever it is
+    /// called, and a `drown` the tag does not name lands.
+    #[test]
+    fn a_wither_refuses_damage_in_wither_immune_to() {
+        use crate::mobs::sensor_scan_tests::kind;
+        use crate::mobs::{Damage, DamageKind, NamedDamage};
+        use std::sync::Arc;
+        let mut kind = kind();
+        Arc::make_mut(&mut kind).species = Species::Wither;
+        let wither = || {
+            let mut m = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+            m.attrs.max_health = 300.0;
+            m.health = 150.0;
+            m
+        };
+        let mut test_level = crate::health::TestLevel::new(0);
+        let tagged = Damage::of(DamageKind::Named(NamedDamage::new(
+            "test:custom",
+            NamedDamage::WITHER_IMMUNE_TO,
+        )));
+        for source in [Damage::of(DamageKind::Drown), tagged] {
+            let mut m = wither();
+            assert!(
+                !m.damage(&mut test_level.level(), 1.0, source),
+                "{source:?} should be refused"
+            );
+            assert_eq!(m.health, 150.0);
+        }
+        let untagged_drown = Damage::of(DamageKind::Named(NamedDamage::new("minecraft:drown", 0)));
+        for source in [untagged_drown, Damage::of(DamageKind::Generic)] {
+            let mut m = wither();
+            assert!(
+                m.damage(&mut test_level.level(), 1.0, source),
+                "{source:?} should land"
+            );
+            assert_eq!(m.health, 149.0);
         }
     }
     /// A spawning wither rolled the three particles of `aiStep`'s

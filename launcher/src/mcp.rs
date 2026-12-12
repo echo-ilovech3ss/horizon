@@ -49,8 +49,9 @@ fn session_tools() -> Value {
             "confirm": { "type": "boolean", "description": "true once the player agreed to the extra game arguments in arg." } } } },
         { "name": "server", "description": "Start a Horizon dedicated server. It runs until server_stop or the end of this MCP session. Requires agreeing to the Minecraft EULA. CLI: horizon-launcher server",
           "inputSchema": { "type": "object", "properties": { "version": version, "allow_jar_downloads": jar_downloads, "dir": { "type": "string", "description": "The server's folder. Default: the launcher's server folder." }, "accept_eula": { "type": "boolean", "description": "Agree to the Minecraft EULA (https://aka.ms/MinecraftEULA) on the player's behalf. Only with their consent." } } } },
-        { "name": "server_command", "description": "Send a console command to the server started with server (for example \"list\" or \"say hello\"), and return the lines it printed in reply.",
-          "inputSchema": { "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] } },
+        { "name": "server_command", "description": "Send a console command to the server started with server (for example \"list\" or \"say hello\"), and return the lines it printed in reply. A console command runs at full permission, so it needs confirm: true, once the player agreed to this command.",
+          "annotations": { "destructiveHint": true },
+          "inputSchema": { "type": "object", "properties": { "command": { "type": "string" }, "confirm": { "type": "boolean", "description": "true once the player agreed to this console command." } }, "required": ["command", "confirm"] } },
         { "name": "server_log", "description": "The most recent lines of the server's console.",
           "inputSchema": { "type": "object", "properties": { "lines": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "How many lines (default 50)." } } } },
         { "name": "server_stop", "description": "Stop the server started with server cleanly (it saves the world), killing it if it does not stop within 30 seconds.", "inputSchema": none },
@@ -70,6 +71,19 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+}
+
+/// A console command runs at full permission (permission level 4 as the server console) and
+/// can op, ban or stop the server: like the tools that delete things, it needs the player's
+/// yes, carried as `confirm: true`. Reading the log stays free.
+fn server_command_needs_confirm(args: &Value) -> Result<(), String> {
+    if args.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return Err(
+            "server_command runs as the server console: ask the player, then call it with confirm: true"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// `play`'s extra game arguments go to the game as they are: `--server HOST`, `--session-file
@@ -189,6 +203,7 @@ impl Session {
                 ))
             }
             "server_command" => {
+                server_command_needs_confirm(args)?;
                 let server = self.running_server()?;
                 let before = server.log.lock().unwrap().len();
                 let command = arg_str(args, "command").ok_or("command is required")?;
@@ -412,6 +427,42 @@ mod tests {
         assert_eq!(play["name"], "play");
         assert_eq!(
             play["inputSchema"]["properties"]["confirm"]["type"],
+            "boolean"
+        );
+    }
+
+    #[test]
+    fn server_command_requires_confirm() {
+        // A console command is permission level 4: no confirm, no run, whatever it says.
+        for args in [
+            json!({ "command": "op Eve" }),
+            json!({ "command": "list", "confirm": false }),
+        ] {
+            assert!(
+                server_command_needs_confirm(&args)
+                    .unwrap_err()
+                    .contains("confirm"),
+                "{args}"
+            );
+        }
+        assert!(
+            server_command_needs_confirm(&json!({ "command": "list", "confirm": true })).is_ok()
+        );
+        // The tool advertises it: destructive, and confirm required.
+        let tools = session_tools();
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "server_command")
+            .unwrap();
+        assert_eq!(tool["annotations"]["destructiveHint"], true, "{tool}");
+        assert_eq!(
+            tool["inputSchema"]["required"],
+            json!(["command", "confirm"])
+        );
+        assert_eq!(
+            tool["inputSchema"]["properties"]["confirm"]["type"],
             "boolean"
         );
     }

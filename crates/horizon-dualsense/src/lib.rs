@@ -18,6 +18,8 @@ pub mod haptics;
 #[cfg(target_os = "ios")]
 #[path = "haptics_stub.rs"]
 pub mod haptics;
+#[cfg(not(target_os = "ios"))]
+mod retry;
 pub mod trigger;
 /// An Xbox One pad's output: its two handle motors and its two impulse triggers
 /// (docs/controllers.md "Xbox One and DualShock 4 output").

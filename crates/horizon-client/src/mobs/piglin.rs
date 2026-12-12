@@ -7,7 +7,7 @@ use super::{
     brain::{Ttl, living_near, melee_attack_by_age},
     goals::{
         Cx, Goal, HurtByTarget, LOOK, LookAtPlayer, MOVE, NearestTarget, Prey, RandomLookAround,
-        Stroll, TARGET, TargetState, goal_clone, target_continue,
+        Stroll, TARGET, TargetState, goal_clone, reduced, target_continue,
     },
 };
 use horizon_core::geometry::{Vec3, trig::Mth};
@@ -126,6 +126,20 @@ pub struct Memories {
     pub zombified: Option<Who>,
     /// A piglin's `NEAREST_VISIBLE_NEMESIS`: a wither skeleton or a wither.
     pub nemesis: Option<Who>,
+    /// `MemoryModuleType.ANGRY_AT`: who the piglin or brute is angry at, for
+    /// `extra.anger` ticks. `PiglinAi.maybeRetaliate` sets it for the hit
+    /// attacker, `setAngerTarget` from a broadcast or a hunt, and the guarded
+    /// block and universal anger for a player.
+    pub angry_at: Option<Who>,
+    /// A piglin's `NEAREST_TARGETABLE_PLAYER_NOT_WEARING_GOLD`: the UUID of
+    /// the visible player it may attack wearing no `#piglin_safe_armor`. The
+    /// identity rides with the memory, as vanilla's entity memory does, so a
+    /// player rebound between sensor ticks does not inherit it.
+    pub gold_less_player: Option<[i32; 4]>,
+    /// `MemoryModuleType.CANT_REACH_WALK_TARGET_SINCE`: the game time the
+    /// fight walk first failed to reach its target. `StopAttackingIfTargetInvalid`
+    /// drops the attack target once this is over 200 ticks old.
+    pub cant_reach_since: Option<i64>,
     /// A piglin's `NEAREST_PLAYER_HOLDING_WANTED_ITEM` is set.
     pub sees_loved: bool,
     /// Retreats other mobs' `broadcastRetreat` asked of this one, which its
@@ -148,12 +162,36 @@ pub struct Memories {
     /// doesn't barter.
     pub hit_stop: bool,
 }
+/// `PiglinAi.setAngerTarget` and `PiglinBruteAi.setAngerTarget`: remember
+/// `who` as `ANGRY_AT` for 600 ticks, erasing the can't-reach walk time. The
+/// caller has already checked the target is attackable (the attackable test
+/// is `PiglinAi.setAngerTarget`'s own) and sets the attack target itself.
+/// `target_species` is who `who` is, where the caller can see it: anger at
+/// a hoglin also starts the hunt wait on a piglin that may hunt
+/// (`dontKillAnyMoreHoglinsForAWhile`); a brute never hunts.
+pub fn set_anger_target(m: &mut Mob, who: Who, target_species: Option<Species>) {
+    m.extra.anger = 600;
+    m.extra.piglin.angry_at = Some(who);
+    m.extra.piglin.cant_reach_since = None;
+    if target_species == Some(Species::Hoglin) && m.species() == Species::Piglin && can_hunt(m) {
+        m.extra.ints[0] = time_between_hunts(m);
+    }
+    if who != Who::Player {
+        // The saved guarded-block entry named the old anger, if any; a mob
+        // anger supersedes it (its own UUID is not saved, per the codec note
+        // on `Memories`).
+        m.extra.piglin.guarded_angry_at = Some(None);
+    }
+}
+
 /// Existing guarded-block anger, with the causal player's authoritative UUID.
 /// This adds identity only; targeting and countdown keep their existing policy.
 pub fn set_guarded_anger_target(m: &mut Mob, player: Option<[i32; 4]>) {
     m.extra.anger = 600;
     m.ai.target = Some(Who::Player);
     m.extra.piglin.guarded_angry_at = Some(player);
+    m.extra.piglin.angry_at = Some(Who::Player);
+    m.extra.piglin.cant_reach_since = None;
 }
 
 /// `PiglinAi.setAngerTarget` with a player under the `universal_anger` rule:
@@ -162,6 +200,8 @@ pub fn set_guarded_anger_target(m: &mut Mob, player: Option<[i32; 4]>) {
 pub fn set_universal_anger_target(m: &mut Mob, player: Option<[i32; 4]>) {
     m.extra.anger = 600;
     m.extra.piglin.guarded_angry_at = Some(player);
+    m.extra.piglin.angry_at = Some(Who::Player);
+    m.extra.piglin.cant_reach_since = None;
     if m.species() == Species::Piglin {
         m.extra.piglin.universal_anger = 600;
     }
@@ -279,8 +319,8 @@ fn hoglin_sense(m: &mut Mob, w: &MobWorld) {
 }
 /// `PiglinSpecificSensor.doTick`: what a piglin sees: adult piglins (brutes
 /// too) and hoglins counted, the nearest baby hoglin, the nearest zombified
-/// piglin or zoglin, the nearest wither skeleton or wither, and a player
-/// holding gold.
+/// piglin or zoglin, the nearest wither skeleton or wither, a player holding
+/// gold, and `NEAREST_TARGETABLE_PLAYER_NOT_WEARING_GOLD`.
 fn piglin_sense(m: &mut Mob, w: &MobWorld) {
     let mut adults = Vec::new();
     let mut hoglins = 0;
@@ -288,15 +328,25 @@ fn piglin_sense(m: &mut Mob, w: &MobWorld) {
     let mut zombified = None;
     let mut nemesis = None;
     let mut loved = false;
+    let mut gold_less_player = None;
     for who in living_near(m, w) {
         match who {
             Who::Player => {
-                if !loved
-                    && w.selected_player()
-                        .is_some_and(|p| !p.spectator && holds_loved(w, p))
-                    && visible(m, w, who)
-                {
-                    loved = true;
+                if visible(m, w, who) {
+                    if !loved
+                        && w.selected_player()
+                            .is_some_and(|p| !p.spectator && holds_loved(w, p))
+                    {
+                        loved = true;
+                    }
+                    // `PiglinSpecificSensor.doTick`: the first visible player
+                    // wearing no safe armour that the piglin may attack.
+                    if gold_less_player.is_none()
+                        && w.selected_player().is_some_and(|p| !p.gold_armor)
+                        && m.can_target_player(w, m.attrs.follow_range, false)
+                    {
+                        gold_less_player = w.selected_player().map(|p| p.uuid);
+                    }
                 }
             }
             Who::Mob(id) => {
@@ -339,6 +389,7 @@ fn piglin_sense(m: &mut Mob, w: &MobWorld) {
     b.baby_hoglin = baby_hoglin;
     b.zombified = zombified;
     b.nemesis = nemesis;
+    b.gold_less_player = gold_less_player;
     b.sees_loved = loved;
 }
 /// `Brain.setActiveActivityToFirstValid`: the first valid activity of a
@@ -703,13 +754,14 @@ fn dismount_or_skip_mounting(m: &mut Mob, w: &MobWorld) {
     dismount(m, w);
     m.extra.piglin.ride = None;
 }
-/// `LivingEntity.stopRiding`: get off the vehicle, onto the spot
-/// `Animal.getDismountLocationForPassenger` finds beside it.
+/// `LivingEntity.stopRiding`: get off the vehicle, onto the spot its own
+/// `getDismountLocationForPassenger` finds (a strider's lava-avoiding
+/// search, a horse's sides, an animal's ring of blocks).
 fn dismount(m: &mut Mob, w: &MobWorld) {
     let Some(vehicle) = m.extra.mount else { return };
-    let at = w
-        .seen(vehicle)
-        .map(|s| super::riders::dismount_location(w, s, m.width(), m.height()));
+    let at = w.seen(vehicle).map(|s| {
+        super::riders::dismount_location(w, s, m.width(), m.height(), m.yaw, m.main_arm_left())
+    });
     super::riders::stop_riding(m, at);
 }
 /// `HoglinAi.piglinsOutnumberHoglins`: an adult hoglin counts itself and
@@ -771,6 +823,7 @@ pub fn set_avoid_target_and_dont_hunt(
     at: Vec3,
 ) {
     m.extra.anger = 0;
+    m.extra.piglin.angry_at = None;
     set_avoid_target(m, w, lr, who, at);
     m.extra.ints[0] = hunt_wait(lr);
 }
@@ -1064,6 +1117,10 @@ fn piglin_hurt(
         if by == Who::Player && w.universal_anger {
             broadcast_universal_anger(m, w, events);
         } else {
+            // `maybeRetaliate`: its own anger at the attacker, then the
+            // adults around it called to the same (`broadcastAngerTarget`
+            // sets theirs when the game applies it).
+            set_anger_target(m, by, species);
             // `maybeRetaliate`: `broadcastAngerTarget` calls the adult piglins around it
             // to the attacker, a brute's as a piglin's: the piglins and the brutes.
             broadcast_anger(m, w, by, at, events);
@@ -1331,8 +1388,9 @@ impl<G: Goal + Clone + 'static> Goal for NotRiding<G> {
     }
 }
 
-/// `PiglinAi.findNearestValidAttackTarget` and `PiglinBruteAi.findNearestValidAttackTarget`
-/// for the player: whether `StartAttacking` may take it.
+/// Whether a player target still stands: `findNearestValidAttackTarget`
+/// picks one — `ai_step` asks it before dropping the target when the anger
+/// or universal anger runs out.
 fn hostile_to_player(m: &Mob, w: &MobWorld) -> bool {
     // `StartAttacking` is in the idle and celebrate activities, not in the retreat.
     if m.is_baby() || m.extra.piglin.activity == Activity::Avoid {
@@ -1343,12 +1401,207 @@ fn hostile_to_player(m: &Mob, w: &MobWorld) -> bool {
         // `UNIVERSAL_ANGER` lasts the nearest visible attackable player, then
         // one not wearing gold.
         Species::Piglin => {
-            m.extra.anger > 0
+            (m.extra.anger > 0 && m.extra.piglin.angry_at == Some(Who::Player))
                 || m.extra.piglin.universal_anger > 0
                 || w.selected_player().is_some_and(|p| !p.gold_armor)
         }
         _ => true,
     }
+}
+/// `Sensing.hasLineOfSight` for the player, in the shape a `when` gate (a
+/// shared `&Mob`) can ask: the seen cache `sees` fills, else the same ray.
+fn sees_player(m: &Mob, w: &MobWorld) -> bool {
+    if let Some(v) = m.ai.seen_cache.iter().find(|(k, _)| *k == Who::Player) {
+        return v.1;
+    }
+    if super::ravager::blind(m) {
+        return false;
+    }
+    let Some(t) = w.target_info(Who::Player) else {
+        return false;
+    };
+    let eye = Vec3::new(m.position.x, m.eye_y(), m.position.z);
+    w.line_of_sight_for(
+        Some(m.position.y),
+        eye,
+        Vec3::new(t.position.x, t.eye_y, t.position.z),
+    )
+}
+/// `Sensor.isEntityAttackableIgnoringLineOfSight` for the player, in the
+/// shape a `when` gate (a shared `&Mob`) can ask: alive, not a spectator or
+/// creative, not spared, no ally, within the follow range scaled by the
+/// player's visibility (`TargetingConditions`: max(range * visibility, 2)).
+fn player_attackable_ignoring_los(m: &Mob, w: &MobWorld) -> bool {
+    let Some(p) = w.selected_player() else {
+        return false;
+    };
+    if !p.alive || p.spectator || p.creative || m.spares_players(w) || p.allies.contains(&m.id) {
+        return false;
+    }
+    let visibility = w.player_visibility(p, m.id, p.visibility_percent(m.species()));
+    let range = (m.attrs.follow_range * visibility).max(2.0);
+    m.distance_sqr(p.position) <= range * range
+}
+/// `PlayerSensor`'s `NEAREST_VISIBLE_ATTACKABLE_PLAYER` for the one player:
+/// attackable ignoring line of sight, and in sight.
+fn player_visible_attackable(m: &Mob, w: &MobWorld) -> bool {
+    player_attackable_ignoring_los(m, w) && sees_player(m, w)
+}
+/// The `ANGRY_AT` player, while the anger lasts and it stays attackable
+/// ignoring line of sight: the first branch of both find-target functions.
+fn angry_player_valid(m: &Mob, w: &MobWorld) -> bool {
+    m.extra.anger > 0
+        && m.extra.piglin.angry_at == Some(Who::Player)
+        && player_attackable_ignoring_los(m, w)
+}
+/// An `ANGRY_AT` mob, while the anger lasts and it stays attackable ignoring
+/// line of sight. While one stands, `findNearestValidAttackTarget` returns
+/// it ahead of every player and nemesis branch.
+fn angry_mob_valid(m: &Mob, w: &MobWorld) -> bool {
+    if m.extra.anger <= 0 {
+        return false;
+    }
+    let Some(Who::Mob(id)) = m.extra.piglin.angry_at else {
+        return false;
+    };
+    let Some(s) = w.seen(id) else {
+        return false;
+    };
+    let range = m.attrs.follow_range;
+    // The scaled range of `TargetingConditions`, as `reach_sqr` computes it
+    // for a mob target.
+    s.alive
+        && !s.playing_dead
+        && !m.spares_target(w, Who::Mob(id))
+        && m.distance_sqr(s.position) <= w.reach_sqr(id, m, range)
+}
+/// `StartAttacking`'s own gates for a piglin, shared by its player and
+/// nemesis goals: an adult, not retreating, not next to a zombified piglin
+/// (`findNearestValidAttackTarget` is empty while one is within 6 blocks),
+/// and no `ANGRY_AT` mob ahead of them.
+fn piglin_attack_gate(m: &Mob, w: &MobWorld) -> bool {
+    !m.is_baby()
+        && m.extra.piglin.activity != Activity::Avoid
+        && near_zombified(m, w).is_none()
+        && !angry_mob_valid(m, w)
+}
+/// `PiglinAi.findNearestValidAttackTarget`'s branches before the nemesis,
+/// in order: the `ANGRY_AT` mob or player (attackable ignoring line of
+/// sight), then under `UNIVERSAL_ANGER` the nearest visible attackable
+/// player. None while next to a zombified piglin, a baby or retreating:
+/// the whole function is empty then.
+fn piglin_angry_branch(m: &Mob, w: &MobWorld) -> Option<Who> {
+    if m.is_baby() || m.extra.piglin.activity == Activity::Avoid || near_zombified(m, w).is_some() {
+        return None;
+    }
+    if angry_mob_valid(m, w) {
+        return m.extra.piglin.angry_at;
+    }
+    if angry_player_valid(m, w) {
+        return Some(Who::Player);
+    }
+    if m.extra.piglin.universal_anger > 0 && player_visible_attackable(m, w) {
+        return Some(Who::Player);
+    }
+    None
+}
+/// `PiglinBruteAi.findNearestValidAttackTarget`'s first branch: the
+/// `ANGRY_AT` mob or player, attackable ignoring line of sight.
+fn brute_angry_branch(m: &Mob, w: &MobWorld) -> Option<Who> {
+    if angry_mob_valid(m, w) {
+        return m.extra.piglin.angry_at;
+    }
+    if angry_player_valid(m, w) {
+        return Some(Who::Player);
+    }
+    None
+}
+/// The anger branches of both find-target functions, taken ignoring line of
+/// sight within the visibility-scaled range, as `StartAttacking` takes the
+/// returned entity; a `NearestTarget` player goal would ask for sight and
+/// leave an unseen angry target to block every lower branch untaken. The
+/// universal-anger player is the branch's visible exception: kept only in
+/// sight, like the goal it replaces.
+#[derive(Clone, Debug)]
+struct AngryTarget {
+    branch: fn(&Mob, &MobWorld) -> Option<Who>,
+    found: Option<Who>,
+    st: TargetState,
+}
+impl AngryTarget {
+    fn new(branch: fn(&Mob, &MobWorld) -> Option<Who>) -> Self {
+        let mut st = TargetState::default();
+        st.unseen_memory = 60;
+        Self {
+            branch,
+            found: None,
+            st,
+        }
+    }
+}
+impl Goal for AngryTarget {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        TARGET
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        // `NearestTarget`'s interval: the branch is re-asked at the cadence
+        // the other target goals use.
+        if m.random.next_int_bound(reduced(10)).unwrap_or(1) != 0 {
+            return false;
+        }
+        self.found = (self.branch)(m, cx.w);
+        self.found.is_some()
+    }
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        let angry = match m.ai.target {
+            Some(Who::Player) => angry_player_valid(m, cx.w),
+            Some(Who::Mob(_)) => angry_mob_valid(m, cx.w),
+            None => false,
+        };
+        target_continue(&mut self.st, !angry, m, cx)
+    }
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        m.set_ai_target(cx.w, self.found);
+        let mut st = TargetState::default();
+        st.unseen_memory = 60;
+        self.st = st;
+    }
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        m.set_ai_target(cx.w, None);
+    }
+}
+/// The nemesis branch: after the anger branches, before the gold-less player.
+/// The suppressions ask whether a higher branch *stands*, not whether its
+/// goal's interval roll fires this tick, so a missed roll cannot invert
+/// the order.
+fn piglin_nemesis_gate(m: &Mob, w: &MobWorld) -> bool {
+    piglin_attack_gate(m, w)
+        && !angry_player_valid(m, w)
+        && !(m.extra.piglin.universal_anger > 0 && player_visible_attackable(m, w))
+}
+/// The last branch: the sensed player not wearing gold, suppressed while a
+/// sensed nemesis stands (the nemesis branch is first in vanilla).
+fn piglin_gold_less_player(m: &Mob, w: &MobWorld) -> bool {
+    piglin_attack_gate(m, w)
+        && m.extra
+            .piglin
+            .gold_less_player
+            .is_some_and(|uuid| w.selected_player().is_some_and(|p| p.uuid == uuid))
+        && !angry_player_valid(m, w)
+        && !(m.extra.piglin.universal_anger > 0 && player_visible_attackable(m, w))
+        && m.extra.piglin.nemesis.is_none()
+}
+/// `PiglinBruteAi.findNearestValidAttackTarget` for the player: the nearest
+/// visible attackable player, unless an `ANGRY_AT` mob stands ahead of it.
+fn brute_player_gate(m: &Mob, w: &MobWorld) -> bool {
+    !angry_mob_valid(m, w)
+}
+/// The brute's nemesis branch: after its anger and player branches, so it
+/// is suppressed while a visible attackable player stands, whatever the
+/// player goal's interval roll.
+fn brute_nemesis_gate(m: &Mob, w: &MobWorld) -> bool {
+    !angry_mob_valid(m, w) && !angry_player_valid(m, w) && !player_visible_attackable(m, w)
 }
 /// `BackUpIfTooClose.create(5, 0.75)` of `PiglinAi.initFightActivity`, behind
 /// `hasCrossbow`: with no walk target and the attack target in sight within 5
@@ -1404,30 +1657,55 @@ struct FightMelee {
     next_attack: i64,
 }
 
+/// `StopAttackingIfTargetInvalid.isTiredOfTryingToReachTarget`: the
+/// can't-reach time is over 200 ticks old.
+fn tired_of_reaching(m: &Mob, cx: &Cx) -> bool {
+    m.extra
+        .piglin
+        .cant_reach_since
+        .is_some_and(|since| cx.w.game_time - since > 200)
+}
+
 impl FightMelee {
-    /// `MoveToTargetSink.tryComputePath`: even a partial path is usable. Only
-    /// a missing path calls for a random step towards the target.
-    fn path_to_target(m: &mut Mob, w: &MobWorld, block: [i32; 3]) -> Option<super::path::Path> {
-        m.create_path_to(w, block, 0).or_else(|| {
+    /// `MoveToTargetSink.tryComputePath`: even a partial path is usable; only
+    /// a missing one calls for a random step towards the target. The primary
+    /// path's reach decides `CANT_REACH_WALK_TARGET_SINCE`: a reaching path
+    /// erases it, any other outcome stamps it (once) with this tick.
+    fn path_to_target(m: &mut Mob, cx: &mut Cx, block: [i32; 3]) -> Option<super::path::Path> {
+        let primary = m.create_path_to(cx.w, block, 0);
+        let can_reach = primary.as_ref().is_some_and(|p| p.reached);
+        let path = primary.or_else(|| {
             let toward = [
                 f64::from(block[0]) + 0.5,
                 f64::from(block[1]),
                 f64::from(block[2]) + 0.5,
             ];
-            let step = m.default_random_pos_towards(w, 10, 7, toward, f64::from(PI / 2.0))?;
-            m.create_path_to(w, block_of(Vec3::new(step[0], step[1], step[2])), 0)
-        })
+            let step = m.default_random_pos_towards(cx.w, 10, 7, toward, f64::from(PI / 2.0))?;
+            m.create_path_to(cx.w, block_of(Vec3::new(step[0], step[1], step[2])), 0)
+        });
+        if can_reach {
+            m.extra.piglin.cant_reach_since = None;
+        } else if m.extra.piglin.cant_reach_since.is_none() {
+            m.extra.piglin.cant_reach_since = Some(cx.w.game_time);
+        }
+        path
     }
 
     /// `MoveToTargetSink.checkExtraStartConditions`: core tries the walk
     /// queued by fight last tick, before fight updates that memory again.
     fn try_start_walk(&mut self, m: &mut Mob, cx: &mut Cx, block: [i32; 3], reached: bool) {
+        // `MoveToTargetSink.checkExtraStartConditions`: a reached target
+        // erases the can't-reach time even with no path under way, so a
+        // target that comes to the piglin is not dropped by an old stamp.
+        if reached {
+            m.extra.piglin.cant_reach_since = None;
+        }
         if self.path_end.is_some() || !self.walk {
             return;
         }
         if self.retry > 0 {
             self.retry -= 1;
-        } else if !reached && let Some(path) = Self::path_to_target(m, cx.w, block) {
+        } else if !reached && let Some(path) = Self::path_to_target(m, cx, block) {
             let duration = 150 + cx.level.random().next_int_bound(101).unwrap_or(0);
             self.path_end = Some(cx.w.game_time + i64::from(duration));
             self.path_target = block;
@@ -1440,6 +1718,10 @@ impl FightMelee {
     fn tick_walk(&mut self, m: &mut Mob, cx: &mut Cx, block: [i32; 3], reached: bool) {
         let Some(end) = self.path_end else { return };
         if cx.w.game_time > end || m.ai.nav.is_done() || !self.walk || reached {
+            // A reached walk erases the can't-reach time (`checkExtraStartConditions`).
+            if reached {
+                m.extra.piglin.cant_reach_since = None;
+            }
             if self.walk && !reached && m.ai.nav.stuck {
                 self.retry = cx.level.random().next_int_bound(40).unwrap_or(0);
             }
@@ -1452,7 +1734,7 @@ impl FightMelee {
             .map(|(a, b)| (f64::from(a) - f64::from(b)).powi(2))
             .sum::<f64>()
             > 4.0
-            && let Some(path) = Self::path_to_target(m, cx.w, block)
+            && let Some(path) = Self::path_to_target(m, cx, block)
         {
             self.path_target = block;
             m.nav_move_to_path(cx.w, Some(path), 1.0);
@@ -1473,13 +1755,21 @@ impl Goal for FightMelee {
             t.alive && t.can_be_seen_as_enemy && !t.creative && m.within_home_at(t.position)
         })
     }
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        // `StopAttackingIfTargetInvalid`: tired of trying to reach the target.
+        !tired_of_reaching(m, cx) && self.can_use(m, cx)
+    }
     fn start(&mut self, m: &mut Mob, _cx: &mut Cx) {
+        // `StartAttacking` setting the target erased the can't-reach time.
+        m.extra.piglin.cant_reach_since = None;
         m.ai.aggressive = true;
     }
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
-        // `StopAttackingIfTargetInvalid`: a creative player is no target.
-        if m.target_info(cx.w)
-            .is_some_and(|t| t.is_player && t.creative)
+        // `StopAttackingIfTargetInvalid`: a creative player is no target, and
+        // neither is one the piglin has given up reaching.
+        if tired_of_reaching(m, cx)
+            || m.target_info(cx.w)
+                .is_some_and(|t| t.is_player && t.creative)
         {
             m.set_ai_target(cx.w, None);
         }
@@ -1545,9 +1835,18 @@ pub fn register_piglin(m: &mut Mob) {
     let mut hurt = HurtByTarget::new().alert();
     hurt.ignore = vec![Species::Piglin, Species::PiglinBrute];
     m.ai.targets.add(1, hurt);
+    // `PiglinAi.findNearestValidAttackTarget`, in its order: the `ANGRY_AT`
+    // mob or player and the universal-anger player, then a nemesis, then a
+    // player not wearing gold.
+    m.ai.targets.add(2, AngryTarget::new(piglin_angry_branch));
+    m.ai.targets.add(
+        3,
+        NearestTarget::species(&[Species::WitherSkeleton, Species::Wither], true)
+            .when(piglin_nemesis_gate),
+    );
     m.ai.targets
-        .add(2, NearestTarget::player(true).when(hostile_to_player));
-    m.ai.targets.add(3, HuntHoglin::default());
+        .add(4, NearestTarget::player(true).when(piglin_gold_less_player));
+    m.ai.targets.add(5, HuntHoglin::default());
     // `PiglinAi.initMemories`: the first hunt waits too.
     m.extra.ints[0] = time_between_hunts(m);
 }
@@ -1625,6 +1924,13 @@ impl Goal for HuntHoglin {
             return;
         };
         m.ai.target = Some(target);
+        // `StartHuntingHoglin`: `setAngerTarget` on the hoglin (which also
+        // bars the next hunt while the anger stands, like `ANGRY_AT`).
+        let target_species = match target {
+            Who::Mob(id) => cx.w.seen(id).map(|s| s.species),
+            Who::Player => None,
+        };
+        set_anger_target(m, target, target_species);
         m.extra.ints[0] = time_between_hunts(m);
         let Who::Mob(hoglin) = target else { return };
         let range = m.attrs.follow_range;
@@ -1654,7 +1960,11 @@ impl Goal for HuntHoglin {
 pub fn register_brute(m: &mut Mob) {
     let g = &mut m.ai.goals;
     // `PiglinBruteAi` has no `FloatGoal`: a brute sinks in water.
-    // `PiglinBruteAi.initFightActivity`: `MeleeAttack.create(20)`.
+    // `PiglinBruteAi.initFightActivity`: `MeleeAttack.create(20)` plain.
+    // Its holding-a-usable-non-melee-weapon test asks
+    // `Mob.canUseNonMeleeWeapon`, false on `Mob` and never overridden by
+    // `PiglinBrute` (only `Piglin` overrides it), so no weapon test applies
+    // to a brute, crossbow in hand or not.
     g.add(2, FightMelee::default());
     // `PiglinBruteAi.createIdleMovementBehaviors`: `StrollToPoi(HOME, 0.6, 2,
     // 100)` ahead of the plain stroll, so a brute that drifts off walks back to
@@ -1665,9 +1975,17 @@ pub fn register_brute(m: &mut Mob) {
     let mut hurt = HurtByTarget::new().alert();
     hurt.ignore = vec![Species::Piglin, Species::PiglinBrute];
     m.ai.targets.add(1, hurt);
-    m.ai.targets.add(2, NearestTarget::player(true));
+    // `PiglinBruteAi.findNearestValidAttackTarget`, in its order: the
+    // `ANGRY_AT` mob or player, then the nearest visible attackable player,
+    // then a nemesis (a wither skeleton or the wither).
+    m.ai.targets.add(2, AngryTarget::new(brute_angry_branch));
     m.ai.targets
-        .add(3, NearestTarget::species(&[Species::WitherSkeleton], true));
+        .add(3, NearestTarget::player(true).when(brute_player_gate));
+    m.ai.targets.add(
+        4,
+        NearestTarget::species(&[Species::WitherSkeleton, Species::Wither], true)
+            .when(brute_nemesis_gate),
+    );
 }
 /// `PiglinBruteAi.HOME_CLOSE_ENOUGH_DISTANCE`: how near home the walk target
 /// counts as arrived.
@@ -2134,6 +2452,10 @@ pub fn ai_step(
     }
     if m.extra.anger > 0 {
         m.extra.anger -= 1;
+        if m.extra.anger == 0 {
+            // The `ANGRY_AT` memory runs out with the counter.
+            m.extra.piglin.angry_at = None;
+        }
         if m.extra.anger == 0
             && m.ai.target == Some(Who::Player)
             && !hostile_to_player(m, w)
@@ -2141,6 +2463,15 @@ pub fn ai_step(
         {
             m.ai.target = target;
         }
+    }
+    // `PiglinAi.initFightActivity`: `EraseMemoryIf(isNearZombified, ATTACK_TARGET)`.
+    if m.species() == Species::Piglin
+        && activity(m) == Activity::Fight
+        && near_zombified(m, w).is_some()
+        && m.ai.target.is_some()
+        && let super::TargetChange::Set(target) = w.change_target(m, true, None)
+    {
+        m.ai.target = target;
     }
     // `Brain.forgetOutdatedMemories`: `ADMIRING_DISABLED`, `DISABLE_WALK_TO_ADMIRE_ITEM`
     // and an `ADMIRING_ITEM` nothing is held for run out.
@@ -2644,6 +2975,9 @@ pub fn read_guarded_anger(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
     };
     m.extra.anger = ttl.max(0);
     m.extra.piglin.guarded_angry_at = Some(Some(uuid));
+    if m.extra.anger > 0 {
+        m.extra.piglin.angry_at = Some(Who::Player);
+    }
 }
 
 #[cfg(test)]
@@ -2931,6 +3265,504 @@ mod hurt_broadcast_tests {
             waits[0]
         );
         assert_eq!(waits[1], 42, "a piglin that cannot hunt starts no wait");
+    }
+}
+
+#[cfg(test)]
+mod target_priority_tests {
+    use super::*;
+    use crate::mobs::sensor_scan_tests::kind;
+    use crate::mobs::world::{test_player, with_test_world};
+    use std::sync::Arc;
+
+    fn mob(id: u32, species: Species, at: Vec3) -> Mob {
+        let mut kind = kind();
+        Arc::make_mut(&mut kind).species = species;
+        Mob::new(id, kind, at, 0.0)
+    }
+    /// Tick the target goals as the AI tick does, past their random interval,
+    /// until one takes a target.
+    fn acquire(m: &mut Mob, w: &MobWorld) -> Option<Who> {
+        let mut targets = std::mem::take(&mut m.ai.targets);
+        let mut level = crate::health::TestLevel::new(0);
+        let mut events = Vec::new();
+        let mut cx = Cx {
+            w,
+            level: &mut level.level(),
+            events: &mut events,
+        };
+        for _ in 0..200 {
+            targets.tick(m, &mut cx);
+            if m.ai.target.is_some() {
+                break;
+            }
+        }
+        let taken = m.ai.target;
+        m.ai.targets = targets;
+        taken
+    }
+
+    /// `PiglinAi.findNearestValidAttackTarget`: a visible nemesis (a wither
+    /// skeleton here) outranks a player not wearing gold, and an `ANGRY_AT`
+    /// player outranks the nemesis.
+    #[test]
+    #[ignore = "daily"]
+    fn a_piglin_picks_its_anger_then_a_nemesis_then_a_goldless_player() {
+        let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(3.0, 64.0, 0.0));
+        let items = crate::items::Items::empty();
+        let others = [skeleton.seen(None, &items)];
+        for angry in [false, true] {
+            let ran = with_test_world(&others, |w, _| {
+                let mut w = w.clone();
+                w.player = Some(test_player(Vec3::new(2.0, 64.0, 0.0)));
+                w.others = &others;
+                let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+                register_piglin(&mut piglin);
+                if angry {
+                    set_guarded_anger_target(&mut piglin, None);
+                    piglin.ai.target = None;
+                }
+                piglin_sense(&mut piglin, &w);
+                let want = if angry {
+                    Some(Who::Player)
+                } else {
+                    Some(Who::Mob(2))
+                };
+                assert_eq!(acquire(&mut piglin, &w), want, "angry={angry}");
+            });
+            assert!(ran, "vanilla data is missing");
+        }
+    }
+
+    /// `PiglinBruteAi.findNearestValidAttackTarget`: the nemesis a brute
+    /// attacks is a wither skeleton or the wither boss.
+    #[test]
+    #[ignore = "daily"]
+    fn a_brute_attacks_a_visible_wither_boss() {
+        let wither = mob(2, Species::Wither, Vec3::new(3.0, 64.0, 0.0));
+        let items = crate::items::Items::empty();
+        let others = [wither.seen(None, &items)];
+        let ran = with_test_world(&others, |w, _| {
+            let mut w = w.clone();
+            w.others = &others;
+            let mut brute = mob(1, Species::PiglinBrute, Vec3::new(0.0, 64.0, 0.0));
+            register_brute(&mut brute);
+            assert_eq!(acquire(&mut brute, &w), Some(Who::Mob(2)));
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `PiglinSpecificSensor.doTick`: the sensed player is
+    /// `NEAREST_TARGETABLE_PLAYER_NOT_WEARING_GOLD` only while it wears no
+    /// safe armour.
+    #[test]
+    #[ignore = "daily"]
+    fn the_sensor_remembers_a_goldless_player_only() {
+        for gold in [false, true] {
+            let ran = with_test_world(&[], |w, _| {
+                let mut w = w.clone();
+                let mut player = test_player(Vec3::new(2.0, 64.0, 0.0));
+                player.gold_armor = gold;
+                let uuid = player.uuid;
+                w.player = Some(player);
+                let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+                piglin_sense(&mut piglin, &w);
+                assert_eq!(
+                    piglin.extra.piglin.gold_less_player,
+                    (!gold).then_some(uuid),
+                    "gold={gold}"
+                );
+            });
+            assert!(ran, "vanilla data is missing");
+        }
+    }
+
+    /// `PiglinBruteAi.findNearestValidAttackTarget`: an `ANGRY_AT` mob
+    /// outranks the visible player, however near.
+    #[test]
+    #[ignore = "daily"]
+    fn a_brutes_anger_at_a_mob_comes_before_the_player() {
+        let zombie = mob(9, Species::ZombifiedPiglin, Vec3::new(4.0, 64.0, 0.0));
+        let items = crate::items::Items::empty();
+        let others = [zombie.seen(None, &items)];
+        let ran = with_test_world(&others, |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(2.0, 64.0, 0.0)));
+            w.others = &others;
+            let mut brute = mob(1, Species::PiglinBrute, Vec3::new(0.0, 64.0, 0.0));
+            register_brute(&mut brute);
+            set_anger_target(&mut brute, Who::Mob(9), Some(Species::ZombifiedPiglin));
+            // Vanilla's first branch returns the angry mob itself.
+            assert_eq!(acquire(&mut brute, &w), Some(Who::Mob(9)));
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `MoveToTargetSink.tryComputePath` stamps `CANT_REACH_WALK_TARGET_SINCE`
+    /// when the fight walk cannot reach its target, `setAngerTarget` erases
+    /// it, and `StopAttackingIfTargetInvalid` drops the target once it is
+    /// over 200 ticks old.
+    #[test]
+    #[ignore = "daily"]
+    fn an_unreachable_target_is_given_up_after_200_ticks() {
+        use crate::mobs::world::with_built_test_world;
+        use horizon_world::registry::BlockRegistry;
+        fn build(world: &mut crate::world::World, registry: &BlockRegistry) {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for cx in -4..4 {
+                for cz in -4..4 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for x in -16..16 {
+                for z in -16..16 {
+                    world.set(x, 63, z, stone).unwrap();
+                }
+            }
+            // A stone shell around the player's blocks at (8, 64..65, 0).
+            for x in 7..10 {
+                for y in 64..67 {
+                    for z in -1..2 {
+                        if (x, y) != (8, 64) && (x, y, z) != (8, 65, 0) {
+                            world.set(x, y, z, stone).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        let ran = with_built_test_world(&[], build, |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(8.0, 64.0, 0.0)));
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            piglin.ai.target = Some(Who::Player);
+            let mut level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut goal = FightMelee::default();
+            {
+                let mut cx = Cx {
+                    w: &w,
+                    level: &mut level.level(),
+                    events: &mut events,
+                };
+                // The first tick only queues the walk (`walk` is set at its
+                // end); the next ones try it.
+                for _ in 0..3 {
+                    goal.tick(&mut piglin, &mut cx);
+                }
+            }
+            let since = piglin
+                .extra
+                .piglin
+                .cant_reach_since
+                .expect("the walk failed");
+            w.game_time = since + 201;
+            let mut cx = Cx {
+                w: &w,
+                level: &mut level.level(),
+                events: &mut events,
+            };
+            assert!(
+                !goal.can_continue(&mut piglin, &mut cx),
+                "tired of reaching"
+            );
+            goal.stop(&mut piglin, &mut cx);
+            assert_eq!(piglin.ai.target, None, "the target is given up");
+            // A fresh anger erases the can't-reach time.
+            piglin.extra.piglin.cant_reach_since = Some(1);
+            set_anger_target(&mut piglin, Who::Player, None);
+            assert_eq!(piglin.extra.piglin.cant_reach_since, None);
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// Tick the fight goals once and say whether the melee goal started.
+    fn melee_running(m: &mut Mob, w: &MobWorld) -> bool {
+        let mut goals = std::mem::take(&mut m.ai.goals);
+        let mut level = crate::health::TestLevel::new(0);
+        let mut events = Vec::new();
+        let mut cx = Cx {
+            w,
+            level: &mut level.level(),
+            events: &mut events,
+        };
+        goals.tick(m, &mut cx);
+        let running = goals.is_running("MeleeAttack");
+        m.ai.goals = goals;
+        running
+    }
+
+    /// A floor with a stone wall at x=2, between a piglin at the origin and
+    /// a player at x=5: within follow range, but out of sight.
+    fn wall_build(
+        world: &mut crate::world::World,
+        registry: &horizon_world::registry::BlockRegistry,
+    ) {
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        for cx in -4..4 {
+            for cz in -4..4 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+            }
+        }
+        for x in -16..16 {
+            for z in -16..16 {
+                world.set(x, 63, z, stone).unwrap();
+            }
+        }
+        for y in 64..67 {
+            for z in -1..2 {
+                world.set(2, y, z, stone).unwrap();
+            }
+        }
+    }
+
+    /// `Sensor.isEntityAttackableIgnoringLineOfSight`: the range is scaled
+    /// by the player's visibility (`TargetingConditions`), so an invisible
+    /// player 10 blocks away (scaled range 2) is no angry branch and does
+    /// not block the nemesis.
+    #[test]
+    #[ignore = "daily"]
+    fn an_invisible_player_beyond_the_scaled_range_does_not_block_the_nemesis() {
+        let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(3.0, 64.0, 0.0));
+        let items = crate::items::Items::empty();
+        let others = [skeleton.seen(None, &items)];
+        let ran = with_test_world(&others, |w, _| {
+            let mut w = w.clone();
+            let mut player = test_player(Vec3::new(10.0, 64.0, 0.0));
+            player.invisible = true;
+            w.player = Some(player);
+            w.others = &others;
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            register_piglin(&mut piglin);
+            set_guarded_anger_target(&mut piglin, None);
+            piglin.ai.target = None;
+            assert!(!angry_player_valid(&piglin, &w), "scaled range is 2 blocks");
+            assert_eq!(acquire(&mut piglin, &w), Some(Who::Mob(2)));
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `PiglinAi.findNearestValidAttackTarget`: the universal-anger branch
+    /// needs the nearest *visible* attackable player; one behind a wall
+    /// falls through to the nemesis.
+    #[test]
+    #[ignore = "daily"]
+    fn an_unseen_universal_anger_player_does_not_block_the_nemesis() {
+        use crate::mobs::world::with_built_test_world;
+        let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(-3.0, 64.0, 0.0));
+        let items = crate::items::Items::empty();
+        let others = [skeleton.seen(None, &items)];
+        let ran = with_built_test_world(&others, wall_build, |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(5.0, 64.0, 0.0)));
+            w.others = &others;
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            register_piglin(&mut piglin);
+            piglin.extra.piglin.universal_anger = 600;
+            assert!(
+                piglin_nemesis_gate(&piglin, &w),
+                "the unseen player is no universal branch"
+            );
+            assert_eq!(acquire(&mut piglin, &w), Some(Who::Mob(2)));
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// The `ANGRY_AT` branch ignores line of sight: an angry player behind
+    /// a wall, within the scaled range, is still the target.
+    #[test]
+    #[ignore = "daily"]
+    fn an_occluded_angry_player_is_still_attacked() {
+        use crate::mobs::world::with_built_test_world;
+        let ran = with_built_test_world(&[], wall_build, |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(5.0, 64.0, 0.0)));
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            register_piglin(&mut piglin);
+            set_guarded_anger_target(&mut piglin, None);
+            piglin.ai.target = None;
+            assert_eq!(acquire(&mut piglin, &w), Some(Who::Player));
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `PiglinBruteAi.findNearestValidAttackTarget`: the visible player
+    /// branch precedes the nemesis, whatever the goals' interval rolls.
+    #[test]
+    #[ignore = "daily"]
+    fn a_brutes_nemesis_waits_for_the_visible_player() {
+        let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(3.0, 64.0, 0.0));
+        let items = crate::items::Items::empty();
+        let others = [skeleton.seen(None, &items)];
+        let ran = with_test_world(&others, |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(2.0, 64.0, 0.0)));
+            w.others = &others;
+            let mut brute = mob(1, Species::PiglinBrute, Vec3::new(0.0, 64.0, 0.0));
+            register_brute(&mut brute);
+            assert!(
+                !brute_nemesis_gate(&brute, &w),
+                "the player branch is first"
+            );
+            assert_eq!(acquire(&mut brute, &w), Some(Who::Player));
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `PiglinAi.findNearestValidAttackTarget`: the nemesis branch precedes
+    /// the gold-less player, whatever the goals' interval rolls.
+    #[test]
+    #[ignore = "daily"]
+    fn a_piglins_goldless_player_waits_for_the_nemesis() {
+        let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(3.0, 64.0, 0.0));
+        let items = crate::items::Items::empty();
+        let others = [skeleton.seen(None, &items)];
+        let ran = with_test_world(&others, |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(2.0, 64.0, 0.0)));
+            w.others = &others;
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            register_piglin(&mut piglin);
+            piglin_sense(&mut piglin, &w);
+            assert!(piglin.extra.piglin.nemesis.is_some(), "the nemesis is seen");
+            assert!(
+                !piglin_gold_less_player(&piglin, &w),
+                "the nemesis branch is first"
+            );
+            assert_eq!(acquire(&mut piglin, &w), Some(Who::Mob(2)));
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `PiglinSpecificSensor` remembers the player entity itself: a gold
+    /// wearer rebound as the selected player before the next sensor tick
+    /// does not inherit the gold-less memory.
+    #[test]
+    #[ignore = "daily"]
+    fn a_goldless_memory_does_not_transfer_to_a_rebound_player() {
+        let ran = with_test_world(&[], |w, _| {
+            let mut w = w.clone();
+            let mut sensed = test_player(Vec3::new(2.0, 64.0, 0.0));
+            sensed.uuid = [1, 0, 0, 0];
+            w.player = Some(sensed);
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            register_piglin(&mut piglin);
+            piglin_sense(&mut piglin, &w);
+            assert!(
+                piglin_gold_less_player(&piglin, &w),
+                "the sensed gold-less player passes the gate"
+            );
+            let mut rebound = test_player(Vec3::new(1.0, 64.0, 0.0));
+            rebound.uuid = [2, 0, 0, 0];
+            rebound.gold_armor = true;
+            w.player = Some(rebound);
+            assert!(
+                !piglin_gold_less_player(&piglin, &w),
+                "a different, gold-wearing player is not the sensed one"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `MoveToTargetSink.checkExtraStartConditions`: reaching the target
+    /// erases the can't-reach time even when no path is active, so an
+    /// adjacent target is not dropped 201 ticks after an old stamp.
+    #[test]
+    #[ignore = "daily"]
+    fn reaching_the_target_erases_the_cant_reach_time_without_a_path() {
+        use crate::mobs::world::with_built_test_world;
+        let ran = with_built_test_world(&[], wall_build, |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(0.9, 64.0, 0.5)));
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.5, 64.0, 0.5));
+            piglin.ai.target = Some(Who::Player);
+            piglin.extra.piglin.cant_reach_since = Some(w.game_time);
+            let mut level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut goal = FightMelee::default();
+            let mut cx = Cx {
+                w: &w,
+                level: &mut level.level(),
+                events: &mut events,
+            };
+            goal.tick(&mut piglin, &mut cx);
+            assert_eq!(piglin.extra.piglin.cant_reach_since, None);
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `MeleeAttack.isHoldingUsableNonMeleeWeapon`: `Mob.canUseNonMeleeWeapon`
+    /// is false and only `Piglin` overrides it, so a crossbow in a brute's
+    /// hand never blocks its melee, while a piglin's does.
+    #[test]
+    #[ignore = "daily"]
+    fn a_brute_with_a_crossbow_still_melees_but_a_piglin_does_not() {
+        let ran = with_test_world(&[], |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(1.5, 64.0, 0.5)));
+            let mut brute = mob(1, Species::PiglinBrute, Vec3::new(0.5, 64.0, 0.5));
+            register_brute(&mut brute);
+            brute.extra.set_main_hand(Some("minecraft:crossbow".into()));
+            brute.ai.target = Some(Who::Player);
+            assert!(
+                melee_running(&mut brute, &w),
+                "the brute melee is never weapon-blocked"
+            );
+
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.5, 64.0, 0.5));
+            register_piglin(&mut piglin);
+            piglin
+                .extra
+                .set_main_hand(Some("minecraft:crossbow".into()));
+            piglin.ai.target = Some(Who::Player);
+            assert!(
+                !melee_running(&mut piglin, &w),
+                "the piglin keeps its weapon test"
+            );
+
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.5, 64.0, 0.5));
+            register_piglin(&mut piglin);
+            piglin
+                .extra
+                .set_main_hand(Some("minecraft:golden_sword".into()));
+            piglin.ai.target = Some(Who::Player);
+            assert!(melee_running(&mut piglin, &w), "a sword is a melee weapon");
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `PiglinAi.setAngerTarget`: anger at a hoglin starts the hunt wait
+    /// (600–2400 ticks) on a piglin that may hunt; other anger does not,
+    /// and a brute never hunts.
+    #[test]
+    fn anger_at_a_hoglin_starts_the_hunt_wait() {
+        let mut piglin = mob(1, Species::Piglin, Vec3::ZERO);
+        piglin.extra.ints[0] = 0;
+        set_anger_target(&mut piglin, Who::Mob(2), Some(Species::Hoglin));
+        assert!(
+            (600..=2400).contains(&piglin.extra.ints[0]),
+            "hunt wait {}",
+            piglin.extra.ints[0]
+        );
+
+        let mut piglin = mob(1, Species::Piglin, Vec3::ZERO);
+        piglin.extra.ints[0] = 0;
+        set_anger_target(&mut piglin, Who::Player, None);
+        assert_eq!(piglin.extra.ints[0], 0);
+
+        let mut piglin = mob(1, Species::Piglin, Vec3::ZERO);
+        piglin.extra.ints[0] = 0;
+        piglin.extra.piglin.cannot_hunt = true;
+        set_anger_target(&mut piglin, Who::Mob(2), Some(Species::Hoglin));
+        assert_eq!(piglin.extra.ints[0], 0, "cannot hunt");
+
+        let mut brute = mob(1, Species::PiglinBrute, Vec3::ZERO);
+        brute.extra.ints[0] = 0;
+        set_anger_target(&mut brute, Who::Mob(2), Some(Species::Hoglin));
+        assert_eq!(brute.extra.ints[0], 0, "a brute never hunts");
     }
 }
 

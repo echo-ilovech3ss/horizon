@@ -151,11 +151,18 @@ pub(super) struct CoreTables {
     pub(super) environment: Environment,
     pub(super) collision: Arc<BlockCollisionRegistry<'static>>,
 }
+pub(super) type BehaviourSources = (
+    serde_json::Value,
+    Vec<horizon_client::blocks::GameplayProjection>,
+);
 /// The block facts and the tables read from them.
 pub(super) struct GameplayTables {
-    pub(super) behaviour_json: serde_json::Value,
+    /// The parsed `block-behaviours.json` and the gameplay projection, kept
+    /// for `rest.behaviours` when the block facts were decoded from the
+    /// sources. `None` when they came from the snapshot: the behaviours then
+    /// load by themselves, from their own snapshot or the sources.
+    pub(super) behaviour_sources: Option<BehaviourSources>,
     pub(super) facts: BlockFacts,
-    pub(super) gameplay_projection: Vec<horizon_client::blocks::GameplayProjection>,
     pub(super) light: LightTables,
     pub(super) motion: MotionResources,
 }
@@ -339,16 +346,32 @@ pub(super) fn gameplay_tables(
     progress: &Progress,
 ) -> std::result::Result<GameplayTables, String> {
     let facts_step = startup::step("core.block_facts");
-    // Read whole, then parsed from the buffer: `serde_json::from_reader`
-    // pulls through a `BufReader` and is measurably slower on a file this
-    // size than one read plus `from_slice`, which is how `BlockFacts` next
-    // door already reads its own. Same value either way.
-    let behaviour_json: serde_json::Value =
-        horizon_world::json_file::read(&root.join("block-behaviours.json"))
-            .map_err(|e| e.to_string())?;
-    let (facts, gameplay_projection) =
-        BlockFacts::load_with_projection(root, assets.registry, &behaviour_json, parallel)
-            .map_err(|e| e.to_string())?;
+    // The game folder's snapshot when it matches this build and these
+    // sources: parsing the two documents below is most of this step.
+    let (facts, behaviour_sources) = match BlockFacts::load_snapshot(root, assets.registry) {
+        Some(facts) => (facts, None),
+        None => {
+            // Stamps of the sources before they are read, so the background
+            // snapshot store can skip its write if they change under the
+            // load (metadata only; the hash stays on the store's thread).
+            let stamps_before =
+                horizon_world::level::data::snapshots::source_stamps(root).ok();
+            // Read whole, then parsed from the buffer: `serde_json::from_reader`
+            // pulls through a `BufReader` and is measurably slower on a file this
+            // size than one read plus `from_slice`, which is how `BlockFacts` next
+            // door already reads its own. Same value either way.
+            let behaviour_json: serde_json::Value =
+                horizon_world::json_file::read(&root.join("block-behaviours.json"))
+                    .map_err(|e| e.to_string())?;
+            let (facts, gameplay_projection) =
+                BlockFacts::load_with_projection(root, assets.registry, &behaviour_json, parallel)
+                    .map_err(|e| e.to_string())?;
+            if let Some(stamps_before) = &stamps_before {
+                facts.store_snapshot(root, assets.registry, stamps_before);
+            }
+            (facts, Some((behaviour_json, gameplay_projection)))
+        }
+    };
     drop(facts_step);
     progress.set(2);
     let (light, motion) = std::thread::scope(|scope| {
@@ -416,9 +439,8 @@ pub(super) fn gameplay_tables(
     Ok(GameplayTables {
         light: light?,
         motion: motion?,
-        behaviour_json,
+        behaviour_sources,
         facts,
-        gameplay_projection,
     })
 }
 
@@ -680,9 +702,8 @@ pub(super) fn load_resources(
         visibility,
         gameplay:
             GameplayTables {
-                behaviour_json,
+                behaviour_sources,
                 facts,
-                gameplay_projection,
                 light,
                 motion,
             },
@@ -801,8 +822,7 @@ pub(super) fn load_resources(
                     &resource_root,
                     &resources,
                     &assets,
-                    &behaviour_json,
-                    &gameplay_projection,
+                    behaviour_sources.as_ref(),
                     entity_models.as_deref(),
                     item_defaults.as_ref(),
                     visibility,
@@ -832,8 +852,7 @@ pub(super) fn load_resources(
             &resolved,
             &resources,
             &assets,
-            &behaviour_json,
-            &gameplay_projection,
+            behaviour_sources.as_ref(),
             entity_models.as_deref(),
             item_defaults.as_ref(),
             visibility,

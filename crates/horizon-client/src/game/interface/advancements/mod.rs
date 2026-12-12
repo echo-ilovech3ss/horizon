@@ -332,7 +332,7 @@ impl adv::World for View<'_, '_> {
     }
     /// `CampfireBlock.isSmokeyPos`: share the beehive smoke test.
     fn smokey(&self, p: [i32; 3]) -> bool {
-        horizon_client::beehive::smokey(&self.0.mob_world_base(&[]), p)
+        self.0.smokey_at(p)
     }
     fn block_entity_nbt(&self, p: [i32; 3]) -> Option<horizon_core::nbt::Tag> {
         self.0.block_entity_nbt(p)
@@ -1460,15 +1460,24 @@ impl Game<'_> {
             .recipe_book
             .add_recipes(&world_stations!(self).recipe_index, &rewards);
         for table in &a.rewards.loot {
-            let items = world_items!(self).loot_table(table, false, None, &mut self.world.random);
+            let items = self.roll_advancement_loot(table);
             for s in items {
                 // Inventory.add returns false when anything is left, and
                 // AdvancementRewards then drops that remainder with no
                 // pickup sound. A stack the inventory takes whole plays
                 // entity.item.pickup at the player's feet.
                 if let Some(rest) = self.add_stack_to_inventory(s) {
-                    if let Some(eye) = self.eye_position() {
-                        self.spawn_item(rest, eye, [0.0; 3], 0);
+                    // `player.drop(rest, false)`: the main hand swings and
+                    // the stack leaves from the eyes along the view, then
+                    // `setNoPickUpDelay` and `setTarget(player.getUUID())`
+                    // restrict it to the rewarded player.
+                    let target = self.acting_player_uuid();
+                    if let Some(id) = self.drop_stack_from_eyes(rest, false)
+                        && let Some(item) =
+                            self.dropped.iter_mut().rev().find(|d| d.id == id)
+                    {
+                        item.pickup_delay = 0;
+                        item.target = Some(target);
                     }
                 } else {
                     self.advancement_pickup_sound();
@@ -1479,6 +1488,44 @@ impl Game<'_> {
             self.run_advancement_reward_function(function);
         }
         unlocked
+    }
+    /// `AdvancementRewards.grant`'s loot roll: `LootParams` with
+    /// THIS_ENTITY the player and ORIGIN the player's position, on the
+    /// player's level (`LootContextParamSets.ADVANCEMENT_REWARD`), so a
+    /// reward table's location and entity conditions read the player, as
+    /// the predicate-check path already does.
+    fn roll_advancement_loot(&mut self, table: &str) -> Vec<ItemStack> {
+        let Some(at) = self
+            .player
+            .as_ref()
+            .map(|p| [p.position.x, p.position.y, p.position.z])
+        else {
+            return world_items!(self).loot_table(table, false, None, &mut self.world.random);
+        };
+        let place = self.loot_place_at(at, None);
+        let this = self.killer_loot_entity(None);
+        let data = horizon_client::structure_blocks::loot_data(
+            &self.options.resources,
+            &self.pack_files(),
+            self.res.item_defaults(),
+        );
+        let items = world_items!(self);
+        let random = &mut self.world.random;
+        match data {
+            Some(data) => {
+                let matcher = |p: &Value, e: &horizon_world::loot::LootEntity| {
+                    data.entity_matches(p, Some(e))
+                };
+                horizon_world::loot::with_native_loot_place(place, || {
+                    items.loot_table_with_target(table, false, None, &this, &matcher, random)
+                })
+            }
+            None => horizon_world::loot::with_native_loot_place(place, || {
+                items
+                    .roll_loot_table(table, None, true, random)
+                    .unwrap_or_default()
+            }),
+        }
     }
     /// `InventoryChangeTrigger`, checked when the inventory changes.
     pub(super) fn check_inventory_trigger(&mut self) {
@@ -3058,6 +3105,62 @@ mod tests {
             assert!(game.adv.progress.has(ID, "worn"));
         });
         std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// `AdvancementRewards.grant` with a full inventory: the remainder
+    /// leaves by `player.drop(rest, false)` (main-hand swing, from the
+    /// eyes along the view over `eyeY - 0.3`, the player's own random),
+    /// then `setNoPickUpDelay` and `setTarget(player.getUUID())`.
+    #[test]
+    #[ignore = "daily"]
+    fn reward_loot_remainder_drops_targeted_at_the_eyes_with_view_motion() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let at = Vec3::new(8.5, 64.0, 8.5);
+            game.player =
+                Some(horizon_client::motion::PlayerMotion::new(game.motion, at).unwrap());
+            game.yaw = 90.0;
+            game.pitch = 0.0;
+            for slot in &mut game.inventory {
+                *slot = Some(ItemStack::new("minecraft:stone", 64));
+            }
+            game.offhand = Some(ItemStack::new("minecraft:stone", 64));
+            let uuid = game.acting_player_uuid();
+            let eye = game.eye_position().unwrap();
+            let mut random = game.player.as_ref().unwrap().random.clone();
+            let velocity = horizon_client::entities::drop_motion(
+                &mut random,
+                game.yaw,
+                game.pitch,
+                false,
+            );
+            let before = game.dropped.len();
+            let advancement = adv::Advancement {
+                id: "test:reward_loot".to_owned(),
+                parent: None,
+                display: None,
+                criteria: vec![],
+                requirements: vec![],
+                rewards: adv::Rewards {
+                    loot: vec!["minecraft:gameplay/cat_morning_gift".to_owned()],
+                    ..adv::Rewards::default()
+                },
+            };
+            game.grant_rewards(&advancement);
+            assert_eq!(game.dropped.len(), before + 1, "the remainder drops");
+            let item = game.dropped.iter().last().unwrap();
+            assert_eq!(item.target, Some(uuid), "only the rewarded player");
+            assert_eq!(item.pickup_delay, 0, "setNoPickUpDelay");
+            assert_eq!(
+                [item.position.x, item.position.y, item.position.z],
+                [eye[0], eye[1] - f64::from(0.3f32), eye[2]],
+                "eyeY - 0.3"
+            );
+            assert_eq!(
+                [item.velocity.x, item.velocity.y, item.velocity.z],
+                velocity,
+                "the view motion from the player's random"
+            );
+        });
     }
 
     #[test]

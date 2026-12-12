@@ -871,22 +871,23 @@ impl Game<'_> {
             else {
                 continue;
             };
-            let at = if broken {
-                self.removed_vehicle_dismount_point(
-                    m.position,
-                    f64::from(m.width()),
-                    f64::from(m.height()),
-                    y,
+            let removed = || {
+                (
+                    self.removed_vehicle_dismount_point(
+                        m.position,
+                        f64::from(m.width()),
+                        f64::from(m.height()),
+                        y,
+                    ),
+                    None,
                 )
+            };
+            let (at, pose) = if broken {
+                removed()
             } else if let Some(boat) = self.boats.iter().find(|b| b.id == id) {
-                self.boat_mob_dismount(boat, m)
+                self.boat_mob_dismount_full(boat, m)
             } else {
-                self.removed_vehicle_dismount_point(
-                    m.position,
-                    f64::from(m.width()),
-                    f64::from(m.height()),
-                    y,
-                )
+                removed()
             };
             let m = self.mob_object_mut(rider).unwrap();
             m.extra.mount = None;
@@ -894,6 +895,10 @@ impl Game<'_> {
             m.extra.boarding_cooldown = BOARDING_COOLDOWN;
             m.position = at;
             m.previous = at;
+            // `setPose`: the dismount pose the boat's search fit.
+            if let Some(pose) = pose {
+                horizon_client::mobs::riders::apply_dismount_pose(m, pose.into());
+            }
             self.snap_mob_passengers(rider);
         }
     }

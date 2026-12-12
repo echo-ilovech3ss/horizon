@@ -3,7 +3,7 @@
 use crate::{
     Result,
     buf::{
-        Bool, Byte, Codec, Ident, Int, List, Long, Nbt, Opt, Reader, Str, StrN, UByte, Uuid,
+        Bool, Byte, Codec, Ident, Int, List, ListN, Long, Nbt, Opt, Reader, Str, StrN, UByte, Uuid,
         VarInt, Writer,
     },
     packet, packet_enum,
@@ -46,6 +46,22 @@ packet!(
 );
 packet!(KnownPack { namespace: String => Str, id: String => Str, version: String => Str });
 packet!(SelectKnownPacks { packs: Vec<KnownPack> => List<KnownPack> });
+/// ServerboundSelectKnownPacks.STREAM_CODEC: at most 64 packs (`ByteBufCodecs.list(64)`); the
+/// clientbound packet's list has no limit.
+pub struct ServerboundKnownPacks;
+impl Codec<SelectKnownPacks> for ServerboundKnownPacks {
+    fn read(r: &mut Reader) -> Result<SelectKnownPacks> {
+        Ok(SelectKnownPacks {
+            packs: ListN::<KnownPack, 64>::read(r)?,
+        })
+    }
+    fn write(v: &SelectKnownPacks, w: &mut Writer) {
+        SelectKnownPacks::write(v, w)
+    }
+    fn validate(v: &SelectKnownPacks) -> Result<()> {
+        ListN::<KnownPack, 64>::validate(&v.packs)
+    }
+}
 packet!(CodeOfConduct { text: String => Str });
 
 /// ServerLinks.UntrustedEntry's `type` (Either<KnownLinkType, Component>): a
@@ -218,7 +234,7 @@ packet_enum!(Serverbound, crate::ids::configuration::serverbound {
     KeepAlive(KeepAlive) = KEEP_ALIVE,
     Pong(Ping) = PONG,
     ResourcePack(ResourcePackResponse) = RESOURCE_PACK,
-    SelectKnownPacks(SelectKnownPacks) = SELECT_KNOWN_PACKS,
+    SelectKnownPacks(SelectKnownPacks) = SELECT_KNOWN_PACKS => ServerboundKnownPacks,
     AcceptCodeOfConduct(Empty) = ACCEPT_CODE_OF_CONDUCT,
     CustomClickAction(CustomClickAction) = CUSTOM_CLICK_ACTION,
 });

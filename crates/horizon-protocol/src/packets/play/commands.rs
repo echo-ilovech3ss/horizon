@@ -246,11 +246,15 @@ pub struct Commands {
 impl Codec<Commands> for Commands {
     fn read(r: &mut Reader) -> Result<Self> {
         let n = r.count(r.remaining().min(MAX_COMMAND_NODES))?;
-        let mut nodes = Vec::with_capacity(n.min(4096));
+        let mut nodes = r.vec_for(n)?;
         for _ in 0..n {
             let flags = r.u8()?;
             let count = r.count(r.remaining())?;
-            let children = (0..count).map(|_| r.varint()).collect::<Result<_>>()?;
+            let mut children = r.vec_for(count)?;
+            for _ in 0..count {
+                Reader::grow_charged(&mut children, count);
+                children.push(r.varint()?);
+            }
             let redirect = if flags & 8 != 0 {
                 Some(r.varint()?)
             } else {
@@ -270,6 +274,7 @@ impl Codec<Commands> for Commands {
                     suggestions = Some(r.string(32767)?);
                 }
             }
+            Reader::grow_charged(&mut nodes, n);
             nodes.push(CommandNode {
                 kind,
                 executable: flags & 4 != 0,
