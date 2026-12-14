@@ -59,7 +59,7 @@ fn pack(image: Option<&str>) -> Post {
 /// A frame at `size` in a window of `window` pixels that draws the pack's colour everywhere.
 fn draws(gpu: &Fixture, post: &mut PackPost, size: [u32; 2], window: [u32; 2]) {
     let pixels = gpu
-        .frame(post, size, window, &mut |_, _, _, _| {})
+        .frame(post, size, window, &mut |_, _, _, _, _| {})
         .expect("the frame is drawn");
     assert_eq!(pixels.len(), (window[0] * window[1]) as usize);
     for p in pixels {
@@ -74,7 +74,7 @@ fn draws(gpu: &Fixture, post: &mut PackPost, size: [u32; 2], window: [u32; 2]) {
 /// The same frame with no room for the first thing it makes: given up.
 fn is_given_up(gpu: &Fixture, post: &mut PackPost, size: [u32; 2], window: [u32; 2]) {
     NO_ROOM.set(1);
-    let frame = gpu.frame(post, size, window, &mut |_, _, _, _| {});
+    let frame = gpu.frame(post, size, window, &mut |_, _, _, _, _| {});
     assert_eq!(NO_ROOM.replace(0), 0, "nothing was made that could fail");
     assert!(frame.is_none(), "the frame was drawn");
 }

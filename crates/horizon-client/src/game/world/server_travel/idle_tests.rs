@@ -141,19 +141,30 @@ fn portal_blocks_near_finds_the_three_portal_blocks_and_nothing_else() {
     let mut resources = None;
     let (mut game, _rx) = server(&mut resources);
     let at = Vec3::new(AT[0], AT[1], AT[2]);
-    assert!(!game.portal_blocks_near(at), "open air");
+    // A standing player's box (`Avatar.POSES` standing): 0.6 by 1.8.
+    let near = |game: &Game<'_>| game.portal_blocks_near(at, 0.6, 1.8);
+    assert!(!near(&game), "open air");
     place(&mut game, "minecraft:stone", [0, 101, 0]);
-    assert!(!game.portal_blocks_near(at), "stone in the box");
+    assert!(!near(&game), "stone in the box");
     for name in [
         "minecraft:nether_portal",
         "minecraft:end_portal",
         "minecraft:end_gateway",
     ] {
         place(&mut game, name, [0, 101, 0]);
-        assert!(game.portal_blocks_near(at), "{name} in the box");
+        assert!(near(&game), "{name} in the box");
         place(&mut game, "minecraft:air", [0, 101, 0]);
         place(&mut game, name, [2, 100, 0]);
-        assert!(!game.portal_blocks_near(at), "{name} outside the box");
+        assert!(!near(&game), "{name} outside the box");
         place(&mut game, "minecraft:air", [2, 100, 0]);
     }
+    // The swimming box (0.6 by 0.6) over feet at y 100 stops below the
+    // block at y 101, which the standing box reaches.
+    place(&mut game, "minecraft:nether_portal", [0, 101, 0]);
+    assert!(near(&game), "the standing box reaches y 101's block");
+    assert!(
+        !game.portal_blocks_near(at, 0.6, 0.6),
+        "the swimming box stops at y 100.6"
+    );
+    place(&mut game, "minecraft:air", [0, 101, 0]);
 }

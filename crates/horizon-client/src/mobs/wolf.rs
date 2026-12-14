@@ -1,30 +1,19 @@
 //! `Wolf`'s body armour: `Wolf.canArmorAbsorb`, the `Wolf.actuallyHurt` that
 //! takes a hit instead of the wolf's health, and the `Wolf.hurtArmor` that
 //! wears the piece on a hit it did not take.
-use super::{Damage, DamageKind, Mob, MobEvent, Species, WOLF_ARMOR_DURABILITY};
+use super::{Damage, Mob, MobEvent, Species, WOLF_ARMOR_DURABILITY};
 use horizon_core::equipment_slot::EquipmentSlot;
 
-/// `Wolf.canArmorAbsorb`: it wears wolf armor and the damage type is not in
-/// `#bypasses_wolf_armor` (drowning, magic, thorns, in a wall, out of the
-/// world and the untyped kills).
+/// `Wolf.canArmorAbsorb`: it wears wolf armor and the damage type is neither
+/// in `#bypasses_wolf_armor` (cramming, drowning, dry out, freeze, in a wall,
+/// indirect magic, magic, outside the border, starve, thorns, wither) nor in
+/// `#bypasses_invulnerability` (out of the world, the untyped kill). The
+/// untyped `generic` is in neither tag, so the armour takes it.
 pub fn armor_absorbs(m: &Mob, source: &Damage) -> bool {
     m.species() == Species::Wolf
         && m.extra.body_id() == Some("minecraft:wolf_armor")
-        && !matches!(
-            source.kind,
-            DamageKind::Drown
-                | DamageKind::Magic
-                | DamageKind::IndirectMagic
-                | DamageKind::InWall
-                | DamageKind::Thorns
-                | DamageKind::OutOfWorld
-                | DamageKind::Cramming
-                | DamageKind::Generic
-                | DamageKind::GenericKill
-                | DamageKind::OutsideBorder
-                | DamageKind::Starve
-                | DamageKind::Wither
-        )
+        && !source.kind.bypasses_wolf_armor()
+        && !source.kind.bypasses_invulnerability()
 }
 
 /// `Wolf.hurtArmor` -> `doHurtEquipment`: the body piece wears by
@@ -67,16 +56,24 @@ fn wear(m: &mut Mob, amount: i32, cracks: bool) {
         [0.95_f32, 0.69, 0.32].iter().filter(|t| left < **t).count()
     };
     let before = m.extra.body_damage();
-    let after = before + amount;
+    // Saturating: an absorbed hit of `i32::MAX` after `ceil` (a `/damage`
+    // amount past the cap, now absorbed since `generic` bypasses nothing)
+    // must break the piece, not overflow `before + amount`.
+    let after = before.saturating_add(amount);
+    let broken = after >= WOLF_ARMOR_DURABILITY;
+    // `Wolf.actuallyHurt` reads the crackiness again off the slot after
+    // `hurtAndBreak`: a piece this hit broke is gone, and an empty slot reads
+    // `Crackiness.NONE`.
+    let after_crack = if broken { 0 } else { crack(after) };
     let at = [m.position.x, m.position.y, m.position.z];
-    if after >= WOLF_ARMOR_DURABILITY {
-        let broken = m.extra.body_stack().cloned();
+    if broken {
+        let broken_stack = m.extra.body_stack().cloned();
         m.extra.set_body_stack(None);
         // `LivingEntity.onEquippedItemBroken`: the body slot's break event,
         // which each client's `breakItem` turns into the break sound and five
         // crumbs. The stack goes along: a window that is its own client has
         // already lost it from the slot.
-        if let Some(stack) = broken {
+        if let Some(stack) = broken_stack {
             m.outbox.push(MobEvent::EquipmentBroke {
                 mob: m.id,
                 slot: EquipmentSlot::Body,
@@ -86,21 +83,21 @@ fn wear(m: &mut Mob, amount: i32, cracks: bool) {
         }
     } else {
         m.extra.set_body_damage(after);
-        if cracks && crack(before) != crack(after) {
-            // `Entity.playSound`: on the wolf's own source, and none from a silent wolf.
-            if !m.silent {
-                let sound = m.played_sound("item.wolf_armor.crack", 1.0, 1.0);
-                m.outbox.push(sound);
-            }
-            // Twenty scutes fly off, a block above the wolf's feet.
-            m.outbox.push(MobEvent::ItemParticles {
-                item: "minecraft:armadillo_scute",
-                at: [at[0], at[1] + 1.0, at[2]],
-                spread: [0.2, 0.1, 0.2],
-                speed: 0.1,
-                count: 20,
-            });
+    }
+    if cracks && crack(before) != after_crack {
+        // `Entity.playSound`: on the wolf's own source, and none from a silent wolf.
+        if !m.silent {
+            let sound = m.played_sound("item.wolf_armor.crack", 1.0, 1.0);
+            m.outbox.push(sound);
         }
+        // Twenty scutes fly off, a block above the wolf's feet.
+        m.outbox.push(MobEvent::ItemParticles {
+            item: "minecraft:armadillo_scute",
+            at: [at[0], at[1] + 1.0, at[2]],
+            spread: [0.2, 0.1, 0.2],
+            speed: 0.1,
+            count: 20,
+        });
     }
 }
 

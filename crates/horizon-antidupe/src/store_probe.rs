@@ -61,7 +61,7 @@ fn a_live_store_counted_and_timed() {
     )
     .unwrap();
     let started = Instant::now();
-    let ledger = Ledger::open(config, &scratch).unwrap();
+    let ledger = Ledger::open(config.clone(), &scratch).unwrap();
     println!("open: {:?}", started.elapsed());
     let mut inner = ledger.inner.lock().unwrap();
     let state = &inner.state;
@@ -164,5 +164,14 @@ fn a_live_store_counted_and_timed() {
     );
     drop(inner);
     drop(ledger);
+    let snapshot = scratch.join("horizon-antidupe/snapshot.bin");
+    println!(
+        "snapshot after the checkpoint: {} bytes",
+        fs::metadata(&snapshot).unwrap().len()
+    );
+    let started = Instant::now();
+    let reopened = Ledger::open(config, &scratch).unwrap();
+    println!("reopen from it: {:?}", started.elapsed());
+    drop(reopened);
     let _ = fs::remove_dir_all(&scratch);
 }

@@ -88,7 +88,7 @@ fn picture(gpu: &Gpu, boss_world_fog: bool) -> Vec<[u8; 4]> {
         sky_end: 96.0,
         cloud_end: 96.0,
     });
-    gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {})
+    gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {})
 }
 
 /// Where the view ray through pixel (`column`, `row`) meets the fan: from (0, -16, 0) to eight

@@ -105,6 +105,42 @@ vanilla biome source or one a native mod registered: a chunk generator and a bio
 and `register_chunk_generator` and `register_biome_source` are native only, as is
 `register_density_function_type`.
 
+## Starting the spawn search on an island
+
+A native mod can choose where the server starts looking for a spawn in its
+own world preset. Register a `PresetSpawnCenter` once in `Hooks::register`.
+Use the world preset id as the name.
+
+```rust
+use mod_api::{Compound, PresetSpawnCenter, Registrar};
+
+struct Island;
+
+impl PresetSpawnCenter for Island {
+    fn center(&self, seed: i64, _overworld: &Compound) -> Option<[i32; 2]> {
+        let x = if seed & 1 == 0 { -4104 } else { 4104 };
+        Some([x, 120])
+    }
+}
+
+fn register_island(registrar: &mut dyn Registrar) {
+    registrar.register_preset_spawn_center("islands", Island);
+}
+```
+
+For a mod named `example`, only a world saved with preset `example:islands`
+uses this provider. It receives the level seed and that world's saved
+`minecraft:overworld` stem, including any edits to the generator. Use the
+stem when two worlds with the same seed can have different settings.
+
+Return an absolute block column `[x, z]`. The normal search starts at the
+chunk containing that column. Horizon still picks the actual spawn position
+and checks space for the player. Returning `None` or a point outside the
+border keeps the generator's usual origin. Flat worlds keep their flat
+spawn rules. A cancelled `create_spawn_position` supplies the whole position
+before the search starts. Loading a world with an existing spawn does not
+move it.
+
 ## Sending a player to a dimension
 
 There is no portal to a registered level. A mod sends an entity there with
@@ -345,6 +381,31 @@ The source may come from a mod that loads later. A level whose world lacks one o
 biomes refuses to open, naming the source and the biome, as does a level stem naming a source that
 is gone. A wasm mod's registrar refuses `register_biome_source`, naming the source: `BiomeSource`
 is not bound by the generated wasm worker interface.
+
+### Configured biome mappers
+
+A native mod can register a `BiomeMapperType` with `register_biome_mapper_type`. A noise
+generator's level stem selects the mapper and saves its settings beside the base biome source:
+
+```json
+{
+  "type": "mymod:highlands",
+  "base": {"type": "minecraft:multi_noise", "preset": "minecraft:overworld"},
+  "config": {"enabled": true}
+}
+```
+
+The factory decodes the `config` object when the level opens. Its contents follow the
+same NBT representation as the rest of the stem, and the object is limited to 64 KiB.
+The level holds the returned mapper with its own settings. Its `additional_biomes`
+must name biomes already present in the world. The engine uses those ids and the base
+source's ids for structures and decoration.
+
+For each quart cell, `map` receives the base source's selected biome, the quart
+coordinates and the world seed. Return `None` to keep the base biome or an index into
+`additional_biomes` to replace it. An invalid index or a returned error fails sampling.
+A mapper cannot wrap another mapper. Its id shares the namespace of other native
+biome sources, and the registrar accepts mapper factories from native mods.
 
 ### Density function types
 

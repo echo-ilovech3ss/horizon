@@ -35,6 +35,7 @@ fn plan_at(at: BlockPos) -> Plan {
         width: 0.6,
         height: 1.8,
         end: false,
+        end_entry: false,
     }
 }
 

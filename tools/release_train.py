@@ -103,6 +103,7 @@ LAUNCHER_PATHS = [
     "crates/horizon-server-files/",
     "crates/horizon-server-launch/",
     "crates/horizon-shader-api/",
+    "crates/horizon-simd/",
     "crates/horizon-system/",
     "crates/horizon-telemetry/",
     "crates/horizon-theme/",

@@ -30,7 +30,9 @@ pub struct MovingPiston {
     /// `PistonMovingBlockEntity.deathTicks`: on a client the entity waits
     /// five ticks past progress 1.0 before placing the block itself.
     pub death_ticks: i32,
-    /// Identity of this block entity (a replaced entity is a new ticker).
+    /// Identity of this block entity (a replaced entity is a new ticker),
+    /// from [`horizon_core::ticker_seq`]: it also says when its ticker joined
+    /// the list, against the other block entities' tickers.
     pub id: u64,
 }
 impl MovingPiston {
@@ -719,7 +721,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 b.fluid(state),
             );
             self.set_block(*pos, b.air(), 18);
-            self.game_event(*pos, "minecraft:block_destroy");
+            self.game_event_state(*pos, "minecraft:block_destroy", state);
             to_update.push(state);
         }
         for (i, pos) in to_push.iter().enumerate().rev() {
@@ -851,7 +853,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 volume: 0.5,
                 pitch,
             });
-            self.game_event(pos, "minecraft:block_activate");
+            self.game_event_state(pos, "minecraft:block_activate", extended_state);
         } else if a == 1 || a == 2 {
             self.moving_piston_final_tick(rel(pos, direction));
             let moving = self.moving_piston_state(direction, sticky);
@@ -920,7 +922,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 volume: 0.5,
                 pitch,
             });
-            self.game_event(pos, "minecraft:block_deactivate");
+            self.game_event_state(pos, "minecraft:block_deactivate", moving);
         }
         !refused
     }
@@ -1017,14 +1019,26 @@ impl Behaviours {
             .map(|(p, m)| (*p, m.id))
             .collect();
         for (pos, id) in tickers {
-            if !level.is_ticking_chunk(pos.chunk()) || !ticks.moving_piston_has(pos, id) {
-                continue;
-            }
-            super::change_cause::scope(
-                || super::change_cause::ChangeCause::Piston,
-                || self.sim(level, ticks).moving_piston_tick(pos),
-            );
+            self.tick_moving_piston(level, ticks, pos, id);
         }
+    }
+    /// One ticker of [`Self::tick_block_entities`]: the moving piston at `pos`
+    /// whose block entity is `id`, unless an earlier ticker replaced or
+    /// removed it, or its chunk does not tick.
+    pub fn tick_moving_piston<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        id: u64,
+    ) {
+        if !level.is_ticking_chunk(pos.chunk()) || !ticks.moving_piston_has(pos, id) {
+            return;
+        }
+        super::change_cause::scope(
+            || super::change_cause::ChangeCause::Piston,
+            || self.sim(level, ticks).moving_piston_tick(pos),
+        );
     }
     /// `ClientLevel.blockEvent`: the client re-runs the block's
     /// `triggerEvent` on its own level (a piston's `moveBlocks` builds the

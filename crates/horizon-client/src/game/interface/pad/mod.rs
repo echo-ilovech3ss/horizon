@@ -11,9 +11,7 @@ use horizon_client::{
     Result,
     controller_notice::{Notice, NoticeId, Priority},
     controller_ui::Device,
-    gamepad::{
-        self, Button, Edges, GlyphOf, GlyphStyle, HealthWatch, MenuJob, PadState, Route, Rumble,
-    },
+    gamepad::{self, Button, Edges, GlyphOf, GlyphStyle, MenuJob, PadState, Route, Rumble},
     keymapping::SNEAK,
     pad_glyph::{Glyph, Glyphs},
 };
@@ -137,12 +135,23 @@ pub(super) struct Pads {
     /// The drop about to happen is the pad's stack form: it has no Control for `drop_whole_stack`.
     /// On a server the drop waits for the tick.
     pub(super) drop_stack: bool,
-    /// The player's health between polls (a drop is damage taken).
-    health: HealthWatch,
     /// The gameplay guide's facts and the tick they were read in.
     guide_facts: Option<(u64, horizon_client::gameplay_guide::Facts)>,
     /// The guide's rows as last drawn.
     pub(super) guide_shown: Vec<guide::Shown>,
+    /// What the last gameplay tick took from the stick; `None` since a context or a player
+    /// change, when the stick starts from rest.
+    stick_sample: std::cell::Cell<Option<StickSample>>,
+}
+
+/// The movement keys a gameplay tick took from the stick.
+#[derive(Clone, Copy)]
+struct StickSample {
+    keys: [bool; 4],
+    /// The stock stick's own, which the next tick keeps within a margin so a stick resting on an
+    /// edge doesn't flicker them (`gamepad::eight_direction_keys_held`); a mod's
+    /// `ControllerMove` answer has none to keep.
+    stock: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -353,13 +362,6 @@ impl Pads {
         })
     }
 
-    /// A new player entity took over (spawn, respawn, a server joined, a
-    /// dimension change): its health is not compared with the old one's.
-    /// The radial menu closes with it, in `Game::pad_player_replaced`.
-    pub(super) fn player_replaced(&mut self) {
-        self.health.forget();
-    }
-
     /// The active pad is a Nintendo one going by its letters.
     fn by_letter(&self, settings: &gamepad::PadSettings) -> bool {
         settings.by_letter(self.style)
@@ -502,16 +504,6 @@ impl Game<'_> {
         self.pad_radial_frame();
         self.pad_drop_frame();
         self.pad_output_frame();
-        // Damage from any source, here or on a server; nothing counts on
-        // the title screen.
-        let health = self
-            .player
-            .as_ref()
-            .filter(|_| self.title.is_none())
-            .map(|p| p.health.health());
-        if let Some(damage) = self.pad.health.observe(health) {
-            self.pad_rumble(Rumble::Hurt(damage));
-        }
         let ticking = self.title.is_none() && self.screen == Screen::Playing && !self.pause;
         let mut due = Vec::new();
         for button in std::mem::take(&mut self.pad.late_releases) {
@@ -603,6 +595,7 @@ impl Game<'_> {
         }
         self.pad.state.left = [0.0; 2];
         self.pad.state.right = [0.0; 2];
+        self.pad.stick_sample.set(None);
         self.pad.late_releases.clear();
         for (button, down) in self.pad.edges.cancel() {
             self.pad_button_logged(event_loop, button, down);
@@ -885,10 +878,13 @@ impl Game<'_> {
         Some(self.pad.state.left)
     }
 
-    /// Read only at the gameplay movement tick, not when a HUD or tutorial observes keys.
-    pub(super) fn pad_move_for_tick(&self, external_server: bool) -> (Option<[f32; 2]>, bool) {
+    /// Read only at the gameplay movement tick, not when a HUD or tutorial observes keys. The
+    /// move vector, the one-tick square-movement opt-out, and the keys a stock stick holds (none
+    /// when a mod's `ControllerMove` answered).
+    pub(super) fn pad_move_for_tick(&self, external_server: bool) -> super::play_input::TickMove {
         let Some(axes) = self.pad_move_axes() else {
-            return (None, false);
+            self.pad.stick_sample.set(None);
+            return (None, false, None);
         };
         let deadzone = self.settings.controller.move_deadzone;
         if self.riding.is_none()
@@ -907,13 +903,52 @@ impl Game<'_> {
             if let Some(movement) = movement
                 && let Some(direction) = bounded_move_override(movement.direction)
             {
+                self.pad.stick_sample.set(Some(StickSample {
+                    keys: horizon_client::sprint::axis_keys(direction),
+                    stock: false,
+                }));
                 return (
                     (direction != [0.0; 2]).then_some(direction),
                     movement.bypass_square_movement,
+                    None,
                 );
             }
         }
-        (gamepad::move_vector(axes, deadzone), false)
+        let stick = gamepad::move_vector(axes, deadzone);
+        let previous = self.pad.stick_sample.get().filter(|sample| sample.stock);
+        let keys = stick.map_or([false; 4], |v| {
+            gamepad::eight_direction_keys_held(v, previous.map_or([false; 4], |s| s.keys))
+        });
+        self.pad
+            .stick_sample
+            .set(Some(StickSample { keys, stock: true }));
+        // On a server the stick moves as the keys it holds (`tick.rs`), which a margin keeps
+        // steady: the tick gets their heading, whose keys are exactly those.
+        let held = stick.map(|_| keys);
+        if external_server {
+            return (gamepad::heading(keys), false, held.filter(|k| *k != [false; 4]));
+        }
+        (stick, false, held)
+    }
+
+    /// A gameplay tick another context owns (a screen, a loading level): the stick starts from
+    /// rest at the next one it plays.
+    pub(super) fn pad_stick_rest(&self) {
+        self.pad.stick_sample.set(None);
+    }
+
+    /// The movement keys the stick holds: those the last gameplay tick moved and sent, none of
+    /// them included, or the raw stick's from rest while no tick has read it.
+    pub(super) fn pad_movement_keys(&self) -> [bool; 4] {
+        if self.pad_move_axes().is_none() {
+            return [false; 4];
+        }
+        match self.pad.stick_sample.get() {
+            Some(sample) => sample.keys,
+            None => self
+                .pad_move()
+                .map_or([false; 4], gamepad::eight_direction_keys),
+        }
     }
 
     /// The right stick turns the view, once per frame (`Entity.turn`).

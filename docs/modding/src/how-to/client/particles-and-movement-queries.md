@@ -24,6 +24,17 @@ layer particle sprites and resource-pack and stack-component overrides. It retur
 Setup, Reloading and World, on native and wasm. Resolve again after resource reloads.
 It allocates a sprite list only when called; it adds no per-tick work.
 
+`client_particle_added` is asked where vanilla's `ParticleEngine.createParticle`
+runs, for every particle the game creates on this client: the event carries the
+particle's `options`, `position` and `velocity`, and setting `cancelled` keeps
+the particle from being created, as a particle limiter or a
+no-explosion-particles mod does. It is asked after the distance and
+Particles-setting thinning, with the client's `LoopContext`, so answer fast. A
+mod's own `add_particle` is asked too, so spawning from inside the hook asks
+again; particles a mod pushes directly and the vibration signal do not pass
+through it. Recolouring or resizing a particle is not in this cut. Delivery to
+wasm mods is not yet exercised; native mods are the proven path.
+
 ## Client fireworks
 
 `ClientHost::create_fireworks` draws a firework's explosions from a `FireworksRequest`: the
@@ -57,3 +68,16 @@ level-dependent shape inputs come from the actual level. To query the
 stored block, first read `level.block_state(host, pos)` and pass that state.
 This server read returns block-local boxes, or `None` for a
 stale handle, closed level or client. Parked levels are supported.
+
+## Ambient block effects
+
+`block_animate_tick` is vanilla's `Block.animateTick`: each client tick the
+client picks 667 positions within 16 blocks of the player and 667 within 32,
+and a listening mod is told each loaded pick's block `state` and `pos`, air
+and stone included. Check the state first and answer fast. The event's `random` is a
+copy of the client's animate random as the pick found it; drawing from it does
+not move vanilla's stream, so listening changes no vanilla particle or
+selection. Picks are told after the tick's vanilla animate ticks, in pick
+order, with the state each pick found; add ambient particles with
+`add_particle` and play sounds through the `ClientHost`. A screen scene's
+picks are not told.

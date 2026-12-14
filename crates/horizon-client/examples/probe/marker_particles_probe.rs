@@ -189,7 +189,7 @@ pub fn main() -> Result<()> {
             engine.requested = Some(Vec::new());
             engine.camera = [0.5, 64.5, 0.5];
             engine.seed_randoms(case["seed"].as_i64().ok_or("seed")?, 0, 0);
-            animate_tick(&tables, &mut engine, &ctx, [0, 64, 0]);
+            animate_tick(&tables, &mut engine, &ctx, [0, 64, 0], None);
             writeln!(out, "== {index} tick")?;
             for (name, p, volume, pitch, _) in &engine.sounds {
                 write!(out, "sound {name}")?;
@@ -305,7 +305,7 @@ pub fn main() -> Result<()> {
         };
         engine.seed_randoms(1057, 0, 0);
         engine.requested = Some(Vec::new());
-        animate_tick(&tables, &mut engine, &ctx, [0, 64, 0]);
+        animate_tick(&tables, &mut engine, &ctx, [0, 64, 0], None);
         for (options, p, v) in engine.requested.take().ok_or("requests")? {
             assert_eq!(options.ty, ParticleType::BlockMarker);
             assert_eq!(v, [0.0; 3]);

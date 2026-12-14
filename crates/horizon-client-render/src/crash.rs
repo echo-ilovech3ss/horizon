@@ -688,12 +688,30 @@ fn deliver(home: &Path, report: Report) -> Option<PathBuf> {
 /// The report for a hung server tick, written by the watchdog thread (`ServerWatchdog`): the
 /// stack is the server thread's, read from the watchdog (`horizon_threads::stack_dump`), as
 /// vanilla's report carries the server thread's stack; without it, the details say why.
+/// Vanilla's "Performance stats" category (`ServerWatchdog.run`): the random tick
+/// rate and the level stats, snapshotted by the tick loop before it hung.
 pub fn report_watchdog(
     home: &Path,
     side: &'static str,
     message: String,
     server_stack: Result<String, horizon_threads::stack_dump::NoStack>,
+    random_tick_rate: String,
+    level_stats: String,
 ) -> Option<PathBuf> {
+    deliver(
+        home,
+        watchdog_report(side, message, server_stack, random_tick_rate, level_stats),
+    )
+}
+
+/// The watchdog report before it is delivered (`report_watchdog`).
+fn watchdog_report(
+    side: &'static str,
+    message: String,
+    server_stack: Result<String, horizon_threads::stack_dump::NoStack>,
+    random_tick_rate: String,
+    level_stats: String,
+) -> Report {
     let mut details = system_details(side);
     let stack = match server_stack {
         Ok(stack) => stack_lines(&stack, false),
@@ -702,20 +720,19 @@ pub fn report_watchdog(
             String::new()
         }
     };
-    deliver(
-        home,
-        Report {
-            time: Local::now(),
-            headers: mod_headers(),
-            description: "Watching Server".into(),
-            error: format!("{message} (Watching Server)"),
-            stack,
-            thread: thread_name(side),
-            side,
-            details,
-            log: crate::logging::recent_lines(),
-        },
-    )
+    details.push(("Random tick rate".into(), random_tick_rate));
+    details.push(("Level stats".into(), level_stats));
+    Report {
+        time: Local::now(),
+        headers: mod_headers(),
+        description: "Watching Server".into(),
+        error: format!("{message} (Watching Server)"),
+        stack,
+        thread: thread_name(side),
+        side,
+        details,
+        log: crate::logging::recent_lines(),
+    }
 }
 
 /// The report for a game that went over the player's RAM limit (`ram_limit`), written by the
@@ -1391,6 +1408,28 @@ mod tests {
         assert_eq!(
             attributed("boom".into()),
             "boom\nin native mod runtime, hook dispatch"
+        );
+    }
+
+    /// `ServerWatchdog.run`'s "Performance stats": the random tick rate and the
+    /// level stats ride along with the system details.
+    #[test]
+    fn a_watchdog_report_carries_the_performance_stats() {
+        let report = watchdog_report(
+            "server",
+            "ServerWatchdog detected that a single server tick took 61.00 seconds (should be max 0.05)"
+                .into(),
+            Ok("server stack".into()),
+            "7".into(),
+            "minecraft:overworld: players: 1, entities: 2 [minecraft:pig:2], block_entities: 0 [], block_ticks: 3, fluid_ticks: 4, chunk_source: Chunks[S] W: 9 E: 2".into(),
+        );
+        let text = report.text();
+        assert!(text.contains("\tRandom tick rate: 7"), "{text}");
+        assert!(
+            text.contains(
+                "\tLevel stats: minecraft:overworld: players: 1, entities: 2 [minecraft:pig:2]"
+            ),
+            "{text}"
         );
     }
 

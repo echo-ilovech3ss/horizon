@@ -65,10 +65,23 @@ fn sees(m: &mut Mob, w: &MobWorld, target: Target) -> bool {
         }),
     }
 }
-/// `GoatAi.RAM_TARGET_CONDITIONS` for an armor stand: `mobGriefing` on, and
-/// `canBeSeenAsEnemy` (not `Invulnerable`).
+/// `GoatAi.RAM_TARGET_CONDITIONS`' selector, its world-border part
+/// (`WorldBorder.isWithinBounds(AABB)`: both the near corner and the far
+/// corner, shrunk by `1e-5`, inside): no ram target outside the border is
+/// picked or hit. A world with no border in this snapshot has none to be
+/// outside of.
+fn within_border(w: &MobWorld, bounds: horizon_core::geometry::Aabb) -> bool {
+    w.border.is_none_or(|b| {
+        let lo = bounds.min_position();
+        let hi = bounds.max_position();
+        let shrink = f64::from(1e-5_f32);
+        b.is_within_bounds(lo.x, lo.z, 0.0) && b.is_within_bounds(hi.x - shrink, hi.z - shrink, 0.0)
+    })
+}
+/// `GoatAi.RAM_TARGET_CONDITIONS` for an armor stand: `mobGriefing` on,
+/// `canBeSeenAsEnemy` (not `Invulnerable`), and inside the world border.
 fn rams_stand(w: &MobWorld, t: &TargetInfo) -> bool {
-    w.mob_griefing && t.can_be_seen_as_enemy
+    w.mob_griefing && t.can_be_seen_as_enemy && within_border(w, t.bounds)
 }
 
 /// The lowered head and the ram behaviours' state. `RAM_COOLDOWN_TICKS` is a
@@ -98,7 +111,7 @@ pub fn register(m: &mut Mob) {
 /// activity first, so the ram cooldown runs, and the long jump activity wants
 /// no tempting player, no breed target and no walk target (the navigation is
 /// idle).
-pub(super) fn long_jump_activity(m: &Mob, w: &MobWorld) -> bool {
+pub(super) fn long_jump_activity(m: &mut Mob, w: &MobWorld) -> bool {
     ram_cooldown(m) > 0 && m.ai.nav.is_done() && !tempted(m, w) && !breeding(m, w)
 }
 /// `TemptingSensor.forAnimal`: a player within 10 blocks holds goat food.
@@ -117,14 +130,22 @@ fn tempted(m: &Mob, w: &MobWorld) -> bool {
 }
 /// `AnimalMakeLove.checkExtraStartConditions`: the goat is in love and an
 /// adult goat in love is near, so `BREED_TARGET` is set or about to be.
-fn breeding(m: &Mob, w: &MobWorld) -> bool {
+/// `findValidBreedPartner` searches the *visible* living entities for one
+/// that is not panicking, so a panicking or unseen partner sets no target.
+fn breeding(m: &mut Mob, w: &MobWorld) -> bool {
+    if m.extra.in_love <= 0 {
+        return false;
+    }
     let id = m.id;
-    m.extra.in_love > 0
-        && w.nearby(m.position, 8.0, move |s| {
-            s.id != id && s.species == super::Species::Goat && s.in_love && !s.baby
+    let partners: Vec<u32> = w
+        .nearby(m.position, 8.0, move |s| {
+            s.id != id && s.species == super::Species::Goat && s.in_love && !s.baby && !s.panicking
         })
-        .next()
-        .is_some()
+        .map(|s| s.id)
+        .collect();
+    partners
+        .into_iter()
+        .any(|partner| m.sees(w, Who::Mob(partner)))
 }
 
 /// `Goat.handleEntityEvent`: 58 lowers the head, 59 raises it.
@@ -284,6 +305,7 @@ fn nearest_target(m: &mut Mob, w: &MobWorld) -> Option<Target> {
         && !p.creative
         && !p.spectator
         && !p.allies.contains(&m.id)
+        && within_border(w, p.bounds)
         && m.distance_sqr(p.position) <= SENSE_RANGE * SENSE_RANGE
         && m.sees(w, Who::Player)
     {
@@ -292,7 +314,10 @@ fn nearest_target(m: &mut Mob, w: &MobWorld) -> Option<Target> {
     let id = m.id;
     let mobs: Vec<(u32, f64)> = w
         .nearby(m.position, SENSE_RANGE, |s| {
-            s.id != id && s.species != super::Species::Goat && !s.playing_dead
+            s.id != id
+                && s.species != super::Species::Goat
+                && !s.playing_dead
+                && within_border(w, s.bounds)
         })
         .map(|s| (s.id, m.distance_sqr(s.position)))
         .collect();
@@ -330,8 +355,7 @@ impl Goal for Ram {
         ram_cooldown(m) <= 0 && !tempted(m, cx.w) && !breeding(m, cx.w)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let g = &m.extra.goat;
-        match g.phase {
+        match m.extra.goat.phase {
             Phase::Done => false,
             Phase::Prepare => {
                 // `GoatAi.updateActivity` runs every tick: a player who starts
@@ -339,13 +363,18 @@ impl Goal for Ram {
                 // activity away and `PrepareRamNearestTarget.stop` starts the
                 // cooldown. (A charge under way keeps `RAM_TARGET`; only its own
                 // `canStillUse` ends that one.)
-                !tempted(m, cx.w)
-                    && !breeding(m, cx.w)
-                    && g.time <= PREPARE_TIME_OUT
-                    && g.candidate
-                        .is_some_and(|c| target_info(cx.w, c.target).is_some_and(|t| t.alive))
+                let g = &m.extra.goat;
+                let (time, target_alive) = (
+                    g.time,
+                    g.candidate
+                        .is_some_and(|c| target_info(cx.w, c.target).is_some_and(|t| t.alive)),
+                );
+                !tempted(m, cx.w) && !breeding(m, cx.w) && time <= PREPARE_TIME_OUT && target_alive
             }
-            Phase::RamStart | Phase::Ram => g.ram_target.is_some() && g.time <= RAM_TIME_OUT,
+            Phase::RamStart | Phase::Ram => {
+                let g = &m.extra.goat;
+                g.ram_target.is_some() && g.time <= RAM_TIME_OUT
+            }
         }
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -540,34 +569,39 @@ fn ram_tick(m: &mut Mob, cx: &mut Cx) {
     }
 }
 /// The first living thing in the goat's box that `RAM_TARGET_CONDITIONS`
-/// allow: a player, a mob, then an armor stand while `mobGriefing` is on.
+/// allow. Vanilla takes `getNearbyEntities(...).get(0)`: the level's entity
+/// list order, filtered by the conditions (not a goat, inside the world
+/// border, an armor stand only while `mobGriefing` is on). This side keeps
+/// its mobs in snapshot order and the player and armor stands in separate
+/// lists, so the charge scans the mobs in snapshot order first, then the
+/// player, then the stands: a player does not jump the queue, and a
+/// candidate outside the border is passed over for the next inside it.
 fn rammed(m: &Mob, w: &MobWorld) -> Option<Target> {
     let bounds = m.bounds();
+    if let Some(s) = w.others_near(bounds).find(|s| {
+        s.id != m.id
+            && s.alive
+            && s.species != super::Species::Goat
+            && !s.playing_dead
+            && within_border(w, s.bounds)
+            && s.bounds.intersects(bounds)
+    }) {
+        return Some(Target::Living(Who::Mob(s.id)));
+    }
     if let Some(p) = w.selected_player()
         && p.alive
         && !p.creative
         && !p.spectator
         && !p.allies.contains(&m.id)
+        && within_border(w, p.bounds)
         && p.bounds.intersects(bounds)
     {
         return Some(Target::Living(Who::Player));
     }
-    let mob = w
-        .others_near(bounds)
-        .find(|s| {
-            s.id != m.id
-                && s.alive
-                && s.species != super::Species::Goat
-                && !s.playing_dead
-                && s.bounds.intersects(bounds)
-        })
-        .map(|s| Target::Living(Who::Mob(s.id)));
-    mob.or_else(|| {
-        w.armor_stands
-            .iter()
-            .find(|(_, t)| rams_stand(w, t) && t.bounds.intersects(bounds))
-            .map(|&(stand, _)| Target::Stand(stand))
-    })
+    w.armor_stands
+        .iter()
+        .find(|(_, t)| rams_stand(w, t) && t.bounds.intersects(bounds))
+        .map(|&(stand, _)| Target::Stand(stand))
 }
 /// `RamTarget.hasRammedHornBreakingBlock`: the block one step ahead, or the
 /// one above it, snaps a horn.
@@ -843,6 +877,69 @@ mod ram_tests {
         assert!(ran, "vanilla data is missing");
     }
 
+    /// `AnimalMakeLove.findValidBreedPartner` searches the visible living
+    /// entities for a partner that is not panicking, so neither a panicking
+    /// nor an unseen in-love goat sets `BREED_TARGET`: the ram activity is
+    /// not suppressed for either, only for a calm partner in sight.
+    #[test]
+    #[ignore = "daily"]
+    fn a_panicking_or_unseen_partner_does_not_block_a_ram() {
+        use crate::mobs::world::with_built_test_world;
+        let kind = fake_goat();
+        let mut partner = Mob::new(9, kind.clone(), Vec3::new(2.5, 64.0, 0.5), 0.0);
+        partner.extra.in_love = 600;
+        let mut goat = Mob::new(7, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+        goat.extra.in_love = 600;
+        let ram_due = |goat: &mut Mob, w: &MobWorld| {
+            let mut damage = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            Ram.can_use(
+                goat,
+                &mut Cx {
+                    w,
+                    level: &mut damage.level(),
+                    events: &mut events,
+                },
+            )
+        };
+        // A calm partner in sight is a breed target: no ram.
+        let calm = [partner.seen(None, &crate::items::Items::empty())];
+        let ran = with_test_world(&calm, |w, _| {
+            let mut goat = goat.clone();
+            assert!(!ram_due(&mut goat, w), "a calm partner in sight blocks");
+        });
+        assert!(ran, "vanilla data is missing");
+        // A panicking partner is none: the ram is due again.
+        partner.ai.panicking = true;
+        let panicking = [partner.seen(None, &crate::items::Items::empty())];
+        let ran = with_test_world(&panicking, |w, _| {
+            let mut goat = goat.clone();
+            assert!(ram_due(&mut goat, w), "a panicking partner does not block");
+        });
+        assert!(ran, "vanilla data is missing");
+        partner.ai.panicking = false;
+        // Behind a wall the partner is not in the visible list either.
+        let calm = [partner.seen(None, &crate::items::Items::empty())];
+        let ran = with_built_test_world(
+            &calm,
+            |world, registry| {
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                );
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for y in [64, 65] {
+                    world.set(1, y, 0, stone).unwrap();
+                }
+            },
+            |w, _| {
+                let mut goat = goat.clone();
+                assert!(ram_due(&mut goat, w), "an unseen partner does not block");
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+
     /// `RamTarget.tick` posts the hit (`noAggroMobAttack`) and then its push,
     /// which names the damage the victim's `applyItemBlocking` runs again on.
     #[test]
@@ -891,6 +988,92 @@ mod ram_tests {
             // clamp(3.0 * 1.65, 0.2, 3.0) * 2.5, and the hit's damage for the
             // victim's second `applyItemBlocking`.
             assert_eq!(push, (7.5, 0.0, 1.0, Some(2.0)));
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `RamTarget.tick` takes the first of `getNearbyEntities` in list
+    /// order: a mob inside the goat's box is rammed ahead of a player also
+    /// inside it, not passed over for the player.
+    #[test]
+    #[ignore = "daily"]
+    fn a_ram_hits_the_first_living_thing_in_the_box_not_the_player_first() {
+        let kind = fake_goat();
+        let mut pig_kind = fake_goat();
+        std::sync::Arc::make_mut(&mut pig_kind).species = super::super::Species::Pig;
+        let victim = Mob::new(9, pig_kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        let others = [victim.seen(None, &crate::items::Items::empty())];
+        let ran = with_test_world(&others, |w, _| {
+            let mut scene = w.clone();
+            scene.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
+            let goat = Mob::new(7, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+            assert_eq!(
+                rammed(&goat, &scene),
+                Some(Target::Living(Who::Mob(9))),
+                "the mob ahead of the player in the box takes the ram"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `GoatAi.RAM_TARGET_CONDITIONS`' selector refuses a target outside
+    /// the world border (its box not within bounds): the charge passes
+    /// over such a mob for the player inside, hits nothing when it is the
+    /// only thing in the box, and the prepare phase picks neither it nor
+    /// an armor stand outside.
+    #[test]
+    #[ignore = "daily"]
+    fn a_ram_target_outside_the_world_border_is_passed_over() {
+        use horizon_core::geometry::Aabb;
+        let border =
+            horizon_core::geometry::border::BorderGeometry::new([0.5, 0.5], 1.0, 29_999_984)
+                .unwrap();
+        let kind = fake_goat();
+        let mut pig_kind = fake_goat();
+        std::sync::Arc::make_mut(&mut pig_kind).species = super::super::Species::Pig;
+        // Touching the goat at (0.5, 64, 0.5) but reaching past x = 1, the
+        // border's east wall.
+        let victim = Mob::new(9, pig_kind, Vec3::new(0.95, 64.0, 0.5), 0.0);
+        let others = [victim.seen(None, &crate::items::Items::empty())];
+        let ran = with_test_world(&others, |w, _| {
+            let goat = Mob::new(7, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let mut scene = w.clone();
+            scene.border = Some(&border);
+            scene.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
+            assert_eq!(
+                rammed(&goat, &scene),
+                Some(Target::Living(Who::Player)),
+                "the mob outside the border is passed over"
+            );
+            scene.player = None;
+            assert_eq!(rammed(&goat, &scene), None, "nothing inside takes the ram");
+            // An armor stand outside the border is no prepare target either,
+            // even with mobGriefing on.
+            let bounds = Aabb::new(Vec3::new(0.25, 64.0, 6.25), Vec3::new(0.75, 65.975, 6.75));
+            let stand = [(
+                12,
+                TargetInfo {
+                    position: Vec3::new(0.5, 64.0, 6.5),
+                    eye_y: 64.0 + 1.7775,
+                    bounds,
+                    hitbox: bounds,
+                    alive: true,
+                    can_be_seen_as_enemy: true,
+                    is_player: false,
+                    creative: false,
+                    passenger: false,
+                },
+            )];
+            let mut scene = w.clone();
+            scene.border = Some(&border);
+            scene.armor_stands = &stand;
+            scene.mob_griefing = true;
+            let mut goat = goat.clone();
+            assert_eq!(
+                nearest_target(&mut goat, &scene),
+                None,
+                "the stand outside the border is not picked"
+            );
         });
         assert!(ran, "vanilla data is missing");
     }

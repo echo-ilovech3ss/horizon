@@ -10,7 +10,10 @@ use super::{Mob, Species, Who};
 /// Whatever it targets right now does not count.
 pub fn angry_at_player(m: &Mob, universal_anger: bool) -> bool {
     m.extra.angry_at == Some(Who::Player)
-        || (universal_anger && m.extra.anger > 0 && m.extra.angry_at.is_none())
+        || (universal_anger
+            && m.extra.anger > 0
+            && m.extra.angry_at.is_none()
+            && m.extra.angry_at_ref.is_none())
 }
 
 /// `NeutralMob.readPersistentAngerSaveData`: the anger runs until its end
@@ -89,6 +92,7 @@ pub fn stop(m: &mut Mob) {
     m.extra.anger = 0;
     m.extra.anger_end = -1;
     m.extra.angry_at = None;
+    m.extra.angry_at_ref = None;
 }
 /// One tick of a mob: a `NeutralMob`'s countdown resumes from its end time
 /// before, and the end time is settled after.

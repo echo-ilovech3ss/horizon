@@ -122,9 +122,13 @@ pub(super) fn network_recipes(
         if cfg!(test) {
             write();
         } else {
+            let pending = horizon_core::background_writes::begin();
             let _ = std::thread::Builder::new()
                 .name("Recipe snapshot".into())
-                .spawn(write);
+                .spawn(move || {
+                    let _pending = pending;
+                    write()
+                });
         }
     }
     Ok(built)

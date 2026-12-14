@@ -294,6 +294,49 @@ impl Game<'_> {
         } else {
             Vec::new()
         };
+        // Guardian.aiStep's client branch: a guardian with an active attack
+        // target turns its head toward the target's eyes from this client's
+        // positions, by network entity id and eye point.
+        let guardian_aims: Vec<(i32, [f64; 3])> = if self.mobs.iter().any(|m| {
+            matches!(
+                m.species(),
+                horizon_client::mobs::Species::Guardian
+                    | horizon_client::mobs::Species::ElderGuardian
+            )
+        }) {
+            use horizon_client::mobs::Who;
+            let own = self
+                .remote
+                .as_ref()
+                .zip(self.eye_position())
+                .map(|(r, eye)| (r.entity_id, eye));
+            let mut aims = Vec::new();
+            for g in &self.mobs {
+                if !matches!(
+                    g.species(),
+                    horizon_client::mobs::Species::Guardian
+                        | horizon_client::mobs::Species::ElderGuardian
+                ) || !g.extra.flag
+                {
+                    continue;
+                }
+                let look = match g.ai.target {
+                    Some(Who::Player) => own.map(|(_, eye)| eye),
+                    Some(Who::Mob(id)) => self
+                        .mobs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| [t.position.x, t.eye_y(), t.position.z]),
+                    None => None,
+                };
+                if let Some(look) = look {
+                    aims.push((g.id as i32, look));
+                }
+            }
+            aims
+        } else {
+            Vec::new()
+        };
         // ExperienceOrb.followNearbyPlayer: the players an orb may go for,
         // their feet and the point `eyeHeight / 2` above them. Skip building when no orbs exist.
         let followed: Vec<([f64; 3], [f64; 3])> = if self.orbs.is_empty() {
@@ -517,6 +560,21 @@ impl Game<'_> {
                 .and_then(|h| h.interpolate())
             {
                 place_interpolated(m, at);
+            }
+            // Guardian.aiStep's client branch: the head turns toward the
+            // attack target's eyes (and the body yaw follows it) before the
+            // synced head rotation lerps it below.
+            if matches!(
+                m.species(),
+                horizon_client::mobs::Species::Guardian
+                    | horizon_client::mobs::Species::ElderGuardian
+            ) && m.extra.flag
+            {
+                if let Some(&(_, look)) = guardian_aims.iter().find(|(id, _)| *id == m.id as i32) {
+                    horizon_client::mobs::guardian::client_aim(m, look);
+                } else {
+                    m.yaw = m.head_yaw;
+                }
             }
             // `ClientLevel.tickNonPassenger`'s `commonTick` interpolated the
             // entity before `Player.tick`, which `Pre` precedes.

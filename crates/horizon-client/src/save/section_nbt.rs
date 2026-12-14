@@ -11,6 +11,80 @@ pub(super) fn new_budget() -> Arc<SavedPaletteBudget> {
     Arc::new(SavedPaletteBudget::new(DEFAULT_PALETTE_CACHE_BYTES))
 }
 
+fn stats_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HORIZON_SAVE_STATS").is_some())
+}
+
+fn last_print() -> &'static std::sync::atomic::AtomicU64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &LAST
+}
+
+fn stats_start() -> &'static std::sync::OnceLock<std::time::Instant> {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    &START
+}
+
+fn print_stats(budget: &SavedPaletteBudget) {
+    let s = budget.stats();
+    eprintln!(
+        "save-palette-stats hits={} resident={} packs={} admitted={} rejected={} released={} used={} peak={}",
+        s.hits, s.resident, s.packs, s.admitted, s.rejected, s.released, s.used, s.peak
+    );
+}
+
+/// Prints the cache's counters to stderr at most every 5 seconds while a save
+/// runs, when `HORIZON_SAVE_STATS` is set (`tools/server_bench.py --save-every`
+/// reads them): `save-palette-stats hits=… resident=… packs=… admitted=…
+/// rejected=… released=… used=… peak=…`. The window starts at the first call,
+/// so a save that finishes inside it still prints; [`report_final`] prints the
+/// counters again once the save is complete.
+pub(super) fn report(budget: &SavedPaletteBudget) {
+    use std::sync::atomic::Ordering;
+    if !stats_enabled() {
+        return;
+    }
+    // One-based so 0 stays the never-printed sentinel.
+    let now = stats_start()
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        + 1;
+    let last = last_print();
+    loop {
+        let seen = last.load(Ordering::Relaxed);
+        if seen != 0 && now < seen + 5 {
+            return;
+        }
+        match last.compare_exchange(seen, now, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(_) => continue,
+        }
+    }
+    print_stats(budget);
+}
+
+/// Prints the counters unconditionally (when `HORIZON_SAVE_STATS` is set) and
+/// restarts the throttle window, so the last line of a save reports every
+/// section it encoded, even one that ended inside the window. Called when a
+/// save's writes are on disk: by `SaveDir::flush`, and once per drain by
+/// `SaveDir::writes_finished`, for saves awaited only by polling.
+pub(super) fn report_final(budget: &SavedPaletteBudget) {
+    use std::sync::atomic::Ordering;
+    if !stats_enabled() {
+        return;
+    }
+    let now = stats_start()
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        + 1;
+    last_print().store(now, Ordering::Relaxed);
+    print_stats(budget);
+}
+
 fn block_state_nbt(id: u32, registry: &BlockRegistry, tables: Option<&SaveTables>) -> Tag {
     match registry.state(BlockStateId(id)) {
         // BlockState.CODEC: the block name for default states.
@@ -38,6 +112,9 @@ pub(super) fn palettes(
     let biomes = section
         .biomes
         .pack_nbt(budget, |id| string(&biomes.saved_name(id as u16)));
+    if let Some(budget) = budget {
+        report(budget);
+    }
     (blocks, biomes)
 }
 
@@ -146,54 +223,67 @@ pub(super) mod tests {
         chunk
     }
 
+    /// [`sample_chunk`] after an edit that leaves each block palette a value no
+    /// cell uses: its resident storage is no longer the saved form.
+    fn stale_chunk(cx: i32, cz: i32, state_count: u32, biome_count: u32) -> Chunk {
+        let mut chunk = sample_chunk(cx, cz, state_count, biome_count);
+        for section in chunk.sections.iter_mut().take(4) {
+            let blocks = &mut Arc::make_mut(section).blocks;
+            let old = blocks.set(0, state_count);
+            blocks.set(0, old);
+        }
+        chunk
+    }
+
     #[test]
-    fn lazy_cache_fills_on_save_not_load_and_releases_on_drop() {
+    fn lazy_cache_fills_on_repeat_saves_not_load_and_releases_on_drop() {
         let registry = static_registry();
         let biomes = test_biomes(&["plains", "forest", "desert"]);
         let dir = tempfile::tempdir().unwrap();
         let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
 
-        let chunk = Arc::new(sample_chunk(0, 0, 5, 3));
+        let chunk = Arc::new(stale_chunk(0, 0, 5, 3));
         assert_eq!(save.section_palettes.used(), 0);
 
+        // A first save only marks the sections; the repeat earns the copies.
+        save.save(&[Arc::clone(&chunk)], registry, &biomes).unwrap();
+        assert_eq!(save.section_palettes.used(), 0);
         save.save(&[Arc::clone(&chunk)], registry, &biomes).unwrap();
         let charged = save.section_palettes.used();
-        assert!(charged > 0, "first save should populate lazy palette cache");
+        assert!(
+            charged > 0,
+            "a repeat save should populate the palette cache"
+        );
 
-        // Loading into a fresh SaveDir must NOT eagerly seed the cache.
+        // Loading into a fresh SaveDir must NOT eagerly seed the cache, and
+        // what it loads is the saved form: saving it keeps nothing beside it.
         let reloaded_dir = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
-        let mut loaded = Arc::new(
+        let loaded = Arc::new(
             reloaded_dir
                 .load(0, 0, registry, &biomes)
                 .expect("chunk reloads"),
         );
-        assert_eq!(
-            reloaded_dir.section_palettes.used(),
-            0,
-            "load must not eagerly populate palette cache"
-        );
-
-        // First async save fills the new folder's budget.
+        reloaded_dir
+            .save_later(&[Arc::clone(&loaded)], registry, &biomes)
+            .unwrap();
         reloaded_dir
             .save_later(&[Arc::clone(&loaded)], registry, &biomes)
             .unwrap();
         reloaded_dir.flush().unwrap();
-        // `flush` can return while the writer still holds the queued snapshot;
-        // closing the folder joins the writer, so `loaded` is the only owner.
         let reloaded_budget = Arc::clone(&reloaded_dir.section_palettes);
         drop(reloaded_dir);
-        let reloaded_charged = reloaded_budget.used();
-        assert_eq!(reloaded_charged, charged);
+        assert_eq!(reloaded_budget.used(), 0);
+        assert!(reloaded_budget.stats().resident > 0);
+        assert_eq!(reloaded_budget.stats().admitted, 0);
 
         // Mutating one section drops only that section's cached entry.
-        Arc::make_mut(&mut Arc::make_mut(&mut loaded).sections[0])
+        let mut chunk = chunk;
+        Arc::make_mut(&mut Arc::make_mut(&mut chunk).sections[0])
             .blocks
             .set(0, 4);
-        assert!(reloaded_budget.used() < reloaded_charged);
-        assert!(reloaded_budget.used() > 0);
+        assert!(save.section_palettes.used() < charged);
+        assert!(save.section_palettes.used() > 0);
 
-        drop(loaded);
-        assert_eq!(reloaded_budget.used(), 0);
         drop(chunk);
         assert_eq!(save.section_palettes.used(), 0);
     }
@@ -208,16 +298,20 @@ pub(super) mod tests {
         other.share_section_palettes(&overworld);
         let apart = SaveDir::new(dir.path().join("apart"), LevelShape::OVERWORLD);
 
-        let first = Arc::new(sample_chunk(0, 0, 5, 3));
-        overworld
-            .save(&[Arc::clone(&first)], registry, &biomes)
-            .unwrap();
+        let first = Arc::new(stale_chunk(0, 0, 5, 3));
+        for _ in 0..2 {
+            overworld
+                .save(&[Arc::clone(&first)], registry, &biomes)
+                .unwrap();
+        }
         let one = overworld.section_palettes.used();
         assert!(one > 0);
-        let second = Arc::new(sample_chunk(1, 0, 5, 3));
-        other
-            .save(&[Arc::clone(&second)], registry, &biomes)
-            .unwrap();
+        let second = Arc::new(stale_chunk(1, 0, 5, 3));
+        for _ in 0..2 {
+            other
+                .save(&[Arc::clone(&second)], registry, &biomes)
+                .unwrap();
+        }
         // Both folders' saves count against the one budget.
         assert!(overworld.section_palettes.used() > one);
         assert_eq!(
@@ -237,7 +331,14 @@ pub(super) mod tests {
         let biomes = test_biomes(&["plains", "forest", "desert", "taiga"]);
         let budget = Arc::new(SavedPaletteBudget::new(DEFAULT_PALETTE_CACHE_BYTES));
         let mut chunks: Vec<Arc<Chunk>> = (0..8)
-            .map(|i| Arc::new(sample_chunk(i % 4, i / 4, 7, 4)))
+            .map(|i| {
+                // Half have an unused palette entry, half are the saved form.
+                Arc::new(if i % 2 == 0 {
+                    stale_chunk(i % 4, i / 4, 7, 4)
+                } else {
+                    sample_chunk(i % 4, i / 4, 7, 4)
+                })
+            })
             .collect();
 
         let write_region =
@@ -284,11 +385,20 @@ pub(super) mod tests {
             &chunks,
             Some(Arc::clone(&budget)),
         );
-        assert!(budget.used() > 0);
         let second_cached = write_region(
             &dir.path().join("second_cached"),
             &chunks,
             Some(Arc::clone(&budget)),
+        );
+        assert!(budget.used() > 0);
+        let third_cached = write_region(
+            &dir.path().join("third_cached"),
+            &chunks,
+            Some(Arc::clone(&budget)),
+        );
+        assert_eq!(
+            third_cached, uncached_bytes,
+            "cache-hit save region bytes match"
         );
         assert_eq!(
             first_cached, uncached_bytes,
@@ -342,9 +452,24 @@ pub(super) mod tests {
         let biomes_a = test_biomes(&["plains", "forest"]);
         let biomes_b = test_biomes(&["desert", "taiga"]);
         let budget = Arc::new(SavedPaletteBudget::new(DEFAULT_PALETTE_CACHE_BYTES));
-        let chunk = sample_chunk(0, 0, 5, 2);
+        let chunk = stale_chunk(0, 0, 5, 2);
 
-        // First save populates the cache under reg_a / biomes_a.
+        // The repeat save populates the cache under reg_a / biomes_a.
+        for _ in 0..2 {
+            encode_saved(
+                &chunk,
+                &reg_a,
+                &biomes_a,
+                None,
+                LevelShape::OVERWORLD,
+                None,
+                SaveCaches {
+                    palettes: Some(&budget),
+                    provenance: false,
+                    block_entities: None,
+                },
+            );
+        }
         let first = encode_saved(
             &chunk,
             &reg_a,
@@ -395,7 +520,8 @@ pub(super) mod tests {
         // Tight cap: admits at most one block section (~2.1 KiB), rejecting the rest.
         save.section_palettes = Arc::new(SavedPaletteBudget::new(3000));
 
-        let chunks: Vec<Arc<Chunk>> = (0..4).map(|x| Arc::new(sample_chunk(x, 0, 3, 2))).collect();
+        let chunks: Vec<Arc<Chunk>> = (0..4).map(|x| Arc::new(stale_chunk(x, 0, 3, 2))).collect();
+        save.save(&chunks, &registry, &biomes).unwrap();
         save.save(&chunks, &registry, &biomes).unwrap();
         assert!(save.section_palettes.used() > 0);
         assert!(save.section_palettes.used() <= save.section_palettes.limit());

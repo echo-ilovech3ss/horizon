@@ -71,7 +71,7 @@ pub(crate) enum RecordKind {
     Seal {
         place: PlaceKey,
         ids: HashSet<u64>,
-        watched: Option<WatchedCounts>,
+        watched: Option<Arc<WatchedCounts>>,
         vehicles: VehicleCounts,
     },
     Pending {
@@ -765,7 +765,7 @@ impl RecordKind {
                 ..
             } => {
                 set(ids)
-                    + watched.as_ref().map_or(0, counts)
+                    + watched.as_deref().map_or(0, counts)
                     + vehicles.values().map(|c| 64 + counts(c)).sum::<usize>()
             }
             _ => 0,
@@ -1519,7 +1519,7 @@ fn snapshot_file(generation: u64, data: &[u8]) -> io::Result<(u64, Vec<u8>)> {
         .checked_add(1)
         .ok_or_else(|| invalid("snapshot generation exhausted"))?;
     let mut bytes = Vec::with_capacity(data.len() + 13);
-    bytes.push(VERSION);
+    bytes.push(codec::SNAPSHOT_VERSION);
     bytes.extend_from_slice(&next.to_le_bytes());
     bytes.extend_from_slice(data);
     append_crc(&mut bytes);

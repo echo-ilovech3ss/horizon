@@ -125,7 +125,8 @@ pub(crate) type VehicleCounts = BTreeMap<u128, WatchedCounts>;
 pub(crate) struct SealedState {
     pub(crate) ids: HashSet<u64>,
     pub(crate) sealed: bool,
-    pub(crate) watched: Option<WatchedCounts>,
+    /// Shared with every other place whose totals are the same zeros ([`State::share`]).
+    pub(crate) watched: Option<Arc<WatchedCounts>>,
     pub(crate) vehicles: VehicleCounts,
 }
 
@@ -154,6 +155,8 @@ pub(crate) struct State {
     pub(crate) sealed_places: crate::shards::Shards<PlaceKey, SealedState>,
     pub(crate) pending_collisions: HashMap<u64, Vec<PendingCollision>>,
     candidates: HashMap<PlaceKey, HashSet<u64>>,
+    /// The all-zero watched totals in use, one map each: see [`State::share`].
+    zero_counts: Vec<Arc<WatchedCounts>>,
 }
 
 impl State {
@@ -173,7 +176,23 @@ impl State {
             sealed_places: crate::shards::Shards::new(),
             pending_collisions: HashMap::new(),
             candidates: HashMap::new(),
+            zero_counts: Vec::new(),
         }
+    }
+
+    /// `counts`, or the equal map already in use when every total is zero. A seal records a zero
+    /// for each watched item it covered, so nearly every chunk a server saves has the same zeros:
+    /// one map for them all instead of one per chunk. Totals with a stack in them stay their own,
+    /// so the zeros kept are one map per watched list ever configured.
+    pub(crate) fn share(&mut self, counts: Arc<WatchedCounts>) -> Arc<WatchedCounts> {
+        if counts.values().any(|&total| total != 0) {
+            return counts;
+        }
+        if let Some(shared) = self.zero_counts.iter().find(|shared| **shared == counts) {
+            return shared.clone();
+        }
+        self.zero_counts.push(counts.clone());
+        counts
     }
 
     pub(crate) fn for_checkpoint(&self) -> Self {
@@ -314,12 +333,13 @@ impl State {
                 if ids.is_empty() && watched.is_none() {
                     self.sealed_places.remove(place);
                 } else {
+                    let watched = watched.clone().map(|counts| self.share(counts));
                     self.sealed_places.insert(
                         place.clone(),
                         SealedState {
                             ids: ids.clone(),
                             sealed: false,
-                            watched: watched.clone(),
+                            watched,
                             vehicles: vehicles.clone(),
                         },
                     );
@@ -445,6 +465,10 @@ struct Inner {
     hold_limit_reached: bool,
     alert_tick: u64,
     reported: HashSet<(u8, u64, Arc<str>, String)>,
+    /// `(id, item, home, post_crash)` of unknown previously observed IDs already reported at
+    /// that home in this process (capped at `MAX_HELD`; restarts re-alert once by design):
+    /// re-censusing the same stack is the same finding, not a new resurrection at every sweep.
+    unknown_reported: HashSet<(u64, Arc<str>, LocationKey, bool)>,
     // Only outstanding reservations can introduce an ID below the observed high-water mark.
     reserved: BTreeMap<u64, u64>,
     stopped: bool,
@@ -625,6 +649,7 @@ impl Ledger {
                 mod_copies: config.mod_copies,
                 alert_tick: 0,
                 reported: HashSet::new(),
+                unknown_reported: HashSet::new(),
                 reserved: BTreeMap::new(),
                 stopped: false,
             }),
@@ -1262,15 +1287,21 @@ impl Inner {
             Ok(true) => {}
             Ok(false) => {
                 if !resurrected {
-                    self.hold_live(tick, records, id, by_crash);
-                    self.alert_with_recovery(
-                        tick,
-                        AlertKind::Resurrection,
-                        id,
-                        stack.item.clone(),
-                        (actor, by_crash),
-                        format!("{loc:?} contains an unknown previously observed ID"),
-                    );
+                    let key = (id, stack.item.clone(), loc, by_crash);
+                    if !self.unknown_reported.contains(&key) {
+                        if self.unknown_reported.len() < MAX_HELD {
+                            self.unknown_reported.insert(key);
+                        }
+                        self.hold_live(tick, records, id, by_crash);
+                        self.alert_with_recovery(
+                            tick,
+                            AlertKind::Resurrection,
+                            id,
+                            stack.item.clone(),
+                            (actor, by_crash),
+                            format!("{loc:?} contains an unknown previously observed ID"),
+                        );
+                    }
                 }
                 if !rollback {
                     return;
@@ -1439,9 +1470,11 @@ impl Inner {
                 matches!(entry.home, LocationKey::Entity(..))
                     && matches!(entry.place, PlaceKey::EntityChunk(..) | PlaceKey::Entity(_))
                     && entry.missed()
-                    && entry
-                        .missing_since_tick
-                        .is_some_and(|since| now.saturating_sub(since) >= LOST_AFTER)
+                    // Ticks count from 0 in each process: a miss ahead of the clock is an
+                    // earlier run's, missing at least since this one began.
+                    && entry.missing_since_tick.is_some_and(|since| {
+                        now.checked_sub(since).unwrap_or(now) >= LOST_AFTER
+                    })
             })
             .map(|(&id, _)| id)
             .collect();
@@ -2219,7 +2252,7 @@ impl Ledger {
                 c.held,
                 matches!(place, PlaceKey::Player(_) | PlaceKey::EntityChunk(..)),
             );
-            (Some(counts), vehicles)
+            (Some(Arc::new(counts)), vehicles)
         };
         if matches!(c.pass, Pass::Load)
             && let Some(counts) = &watched

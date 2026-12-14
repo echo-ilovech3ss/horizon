@@ -7,6 +7,12 @@ use super::{
 };
 use horizon_core::geometry::Vec3;
 
+enum FoundPath {
+    None,
+    ReuseCurrent,
+    New(Path),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NavKind {
     #[default]
@@ -330,24 +336,24 @@ impl Mob {
         }
         q
     }
-    pub(super) fn create_path_raw(
+    fn create_path_raw_found(
         &mut self,
         w: &MobWorld,
         targets: &[[i32; 3]],
         reach: i32,
         max_len: f32,
-    ) -> Option<Path> {
+    ) -> FoundPath {
         if targets.is_empty()
             || self.navigation_position().y < f64::from(w.world.bottom_y())
             || !self.can_update_path()
         {
-            return None;
+            return FoundPath::None;
         }
         if let (Some(path), Some(tp)) = (&self.ai.nav.path, self.ai.nav.target_pos)
             && !path.is_done()
             && targets.contains(&tp)
         {
-            return Some(path.clone());
+            return FoundPath::ReuseCurrent;
         }
         let pm = self.path_mob(w.attributes, w.difficulty.id);
         let max_visited =
@@ -362,14 +368,29 @@ impl Mob {
             self.ai.nav.reach_range = reach;
             self.ai.nav.reset_stuck_timeout();
         }
-        path
+        match path {
+            Some(p) => FoundPath::New(p),
+            None => FoundPath::None,
+        }
     }
-    /// PathNavigation.createPath(BlockPos, reach) with the ground surface search.
-    pub fn create_path_to(&mut self, w: &MobWorld, mut p: [i32; 3], reach: i32) -> Option<Path> {
+    pub(super) fn create_path_raw(
+        &mut self,
+        w: &MobWorld,
+        targets: &[[i32; 3]],
+        reach: i32,
+        max_len: f32,
+    ) -> Option<Path> {
+        match self.create_path_raw_found(w, targets, reach, max_len) {
+            FoundPath::None => None,
+            FoundPath::ReuseCurrent => self.ai.nav.path.clone(),
+            FoundPath::New(p) => Some(p),
+        }
+    }
+    fn create_path_to_found(&mut self, w: &MobWorld, mut p: [i32; 3], reach: i32) -> FoundPath {
         match self.ai.nav.kind {
             NavKind::Ground | NavKind::WallClimber => {
                 if !w.world.loaded(p[0], p[2]) {
-                    return None;
+                    return FoundPath::None;
                 }
                 if self.ai.nav.kind == NavKind::WallClimber {
                     self.ai.nav.climb_to = Some(p);
@@ -381,7 +402,15 @@ impl Mob {
             _ => {}
         }
         let max = self.max_path_length();
-        self.create_path_raw(w, &[p], reach, max)
+        self.create_path_raw_found(w, &[p], reach, max)
+    }
+    /// PathNavigation.createPath(BlockPos, reach) with the ground surface search.
+    pub fn create_path_to(&mut self, w: &MobWorld, p: [i32; 3], reach: i32) -> Option<Path> {
+        match self.create_path_to_found(w, p, reach) {
+            FoundPath::None => None,
+            FoundPath::ReuseCurrent => self.ai.nav.path.clone(),
+            FoundPath::New(p) => Some(p),
+        }
     }
     /// PathNavigation.createPath(Set<BlockPos>, reach): the nearest of
     /// several targets, without the ground surface search.
@@ -408,15 +437,18 @@ impl Mob {
         ];
         self.create_path_to(w, p, reach)
     }
-    /// `PathNavigation.moveTo(Path, speed)`: `trimPath` runs before the
-    /// node count is checked, so a path the trim empties is refused.
-    pub fn nav_move_to_path(&mut self, w: &MobWorld, path: Option<Path>, speed: f64) -> bool {
-        let Some(path) = path else {
-            self.ai.nav.path = None;
-            return false;
-        };
-        if !path.same_as(self.ai.nav.path.as_ref()) {
-            self.ai.nav.path = Some(path);
+    fn nav_apply_found_path(&mut self, w: &MobWorld, found: FoundPath, speed: f64) -> bool {
+        match found {
+            FoundPath::None => {
+                self.ai.nav.path = None;
+                return false;
+            }
+            FoundPath::ReuseCurrent => {}
+            FoundPath::New(path) => {
+                if !path.same_as(self.ai.nav.path.as_ref()) {
+                    self.ai.nav.path = Some(path);
+                }
+            }
         }
         if self.ai.nav.is_done() {
             return false;
@@ -431,6 +463,18 @@ impl Mob {
         // for the first stuck sample and is refreshed 100 ticks later.
         self.ai.nav.last_stuck_pos = self.navigation_position();
         true
+    }
+    /// `PathNavigation.moveTo(Path, speed)`: `trimPath` runs before the
+    /// node count is checked, so a path the trim empties is refused.
+    pub fn nav_move_to_path(&mut self, w: &MobWorld, path: Option<Path>, speed: f64) -> bool {
+        self.nav_apply_found_path(
+            w,
+            match path {
+                Some(p) => FoundPath::New(p),
+                None => FoundPath::None,
+            },
+            speed,
+        )
     }
     /// `PathNavigation.moveTo(Path, speed)` for a path a mod computed
     /// (`MobRef::move_to_path`): each position is floored to its block and
@@ -493,8 +537,8 @@ impl Mob {
             at[1].floor() as i32,
             at[2].floor() as i32,
         ];
-        let path = self.create_path_to(w, p, 1);
-        self.nav_move_to_path(w, path, speed)
+        let found = self.create_path_to_found(w, p, 1);
+        self.nav_apply_found_path(w, found, speed)
     }
     pub fn nav_move_to_entity(
         &mut self,
@@ -503,18 +547,19 @@ impl Mob {
         reach: i32,
         speed: f64,
     ) -> bool {
-        let path = self.create_path_to_entity(w, at, reach);
-        if self.ai.nav.kind == NavKind::WallClimber && path.is_none() {
+        let p = [
+            at[0].floor() as i32,
+            at[1].floor() as i32,
+            at[2].floor() as i32,
+        ];
+        let found = self.create_path_to_found(w, p, reach);
+        if self.ai.nav.kind == NavKind::WallClimber && matches!(found, FoundPath::None) {
             // WallClimberNavigation.moveTo(Entity): climb straight towards it.
-            self.ai.nav.climb_to = Some([
-                at[0].floor() as i32,
-                at[1].floor() as i32,
-                at[2].floor() as i32,
-            ]);
+            self.ai.nav.climb_to = Some(p);
             self.ai.nav.speed_modifier = speed;
             return true;
         }
-        path.is_some() && self.nav_move_to_path(w, path, speed)
+        !matches!(found, FoundPath::None) && self.nav_apply_found_path(w, found, speed)
     }
     pub fn nav_stop(&mut self) {
         self.ai.nav.path = None;

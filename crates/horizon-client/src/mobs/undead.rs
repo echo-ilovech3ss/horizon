@@ -306,7 +306,11 @@ fn drowned_throw(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
             trident.enchant(e, *l);
         }
     }
-    let mut p = Projectile::new(ProjectileKind::Trident, start, Some(Who::Mob(m.id)));
+    let mut p = Projectile::new(
+        ProjectileKind::Trident { critical: false },
+        start,
+        Some(Who::Mob(m.id)),
+    );
     if let Some(a) = p.arrow.as_mut() {
         a.set_item(&trident);
     }
@@ -507,6 +511,7 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
         if m.extra.anger == 0 && m.ai.target.is_none() {
             m.set_ai_target(cx.w, None);
             m.extra.angry_at = None;
+            m.extra.angry_at_ref = None;
             m.extra.anger_end = -1;
             m.extra.flag2 = false;
         }
@@ -518,6 +523,7 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
     if let Some(target) = m.ai.target {
         m.extra.flag2 = true;
         m.extra.angry_at = Some(target);
+        m.extra.angry_at_ref = None;
         m.extra.anger = 400 + m.random.next_int_bound(381).unwrap_or(0);
     } else {
         m.extra.flag2 = false;
@@ -1088,7 +1094,9 @@ impl Goal for MoveThroughVillage {
         if self.visited.len() > 15 {
             self.visited.remove(0);
         }
-        if self.only_at_night && cx.w.daylight {
+        // `MoveThroughVillageGoal.canUse`: `onlyAtNight && level.isBrightOutside()`
+        // refuses — never bright outside in a fixed-time dimension (the End).
+        if self.only_at_night && cx.w.daylight && !cx.w.dimension_type.has_fixed_time {
             return false;
         }
         let w = cx.w;
@@ -1579,6 +1587,83 @@ mod go_to_water_tests {
             });
             assert!(ran, "vanilla data is missing");
         }
+    }
+}
+
+#[cfg(test)]
+mod move_through_village_tests {
+    use super::*;
+    use crate::mobs::Seen;
+    use crate::mobs::sensor_scan_tests::kind;
+    use crate::mobs::world::with_built_test_world;
+    use horizon_core::random::RandomSource;
+    use std::sync::Arc;
+
+    /// A village bell at (5, 1, 5), and its villager meeting there.
+    fn village(world: &mut crate::world::World, registry: &horizon_world::registry::BlockRegistry) {
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+            }
+        }
+        let bell = registry.default_state("minecraft:bell").unwrap();
+        world.set(5, 1, 5, bell).unwrap();
+    }
+
+    fn villager_of_the_bell() -> Seen {
+        let mut kind = (*kind()).clone();
+        kind.species = Species::Villager;
+        let mut seen = Mob::new(2, Arc::new(kind), Vec3::new(5.5, 1.0, 5.5), 0.0)
+            .seen(None, &crate::items::Items::empty());
+        seen.meeting = Some([5, 1, 5]);
+        seen
+    }
+
+    /// `MoveThroughVillageGoal.canUse` refuses at night-only while
+    /// `Level.isBrightOutside`: by overworld day it refuses at once and
+    /// draws nothing, but in a fixed-time dimension it is never bright
+    /// outside, so the goal goes on to its village search — drawing its
+    /// random positions — even under a bright sky.
+    #[test]
+    #[ignore = "daily"]
+    fn a_night_only_village_walk_is_not_refused_by_an_end_day() {
+        let mut outcomes = Vec::new();
+        if !with_built_test_world(&[villager_of_the_bell()], village, |w, types| {
+            for end in [false, true] {
+                let mut world = w.clone();
+                if end {
+                    world.dimension_type =
+                        horizon_world::dimension_type::DimensionFacts::vanilla("minecraft:the_end")
+                            .unwrap();
+                }
+                let kind = Arc::new(types.types["minecraft:zombie"].clone());
+                let mut zombie = Mob::new(1, kind, Vec3::new(0.5, 1.0, 0.5), 0.0);
+                let mut expected = zombie.random.clone();
+                let mut goal = MoveThroughVillage::new(1.0, true, 4, |m| m.extra.can_break_doors);
+                let mut level = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut level.level(),
+                    events: &mut events,
+                };
+                let used = goal.can_use(&mut zombie, &mut cx);
+                outcomes.push((used, zombie.random.next_long() != expected.next_long()));
+            }
+        }) {
+            return;
+        }
+        assert_eq!(
+            outcomes[0],
+            (false, false),
+            "overworld day refuses before any draw"
+        );
+        assert!(
+            outcomes[1].1,
+            "the End goes on to the village search and draws: {outcomes:?}"
+        );
     }
 }
 

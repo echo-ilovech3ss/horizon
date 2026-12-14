@@ -7,18 +7,61 @@ use super::Game;
 use super::native_entity_refs::block_face_direction;
 use super::native_server::PlayerRead;
 use horizon_client::items::ItemStack;
-use mod_api::{BlockFace, GameMode, PlayerRef};
+use horizon_core::position::BlockPos;
+use mod_api::{BlockFace, GameMode, GameProfile, PlayerRef, ProfileProperty};
 
 impl Game<'_> {
+    /// `IntegratedServer.getSingleplayerProfile`: the profile the integrated
+    /// server launched with (name, UUID, and account properties once fetched).
+    /// Available before the owner joins and after they leave; `None` on a
+    /// dedicated server or a client.
+    pub(super) fn native_singleplayer_profile(&self) -> Option<GameProfile> {
+        let config = &self.lan.as_ref()?.hub.lan.shared.config;
+        let (name, uuid) = config.singleplayer_profile.as_ref()?;
+        let properties = config
+            .owner_profile
+            .as_deref()
+            .map(|owner| {
+                owner
+                    .properties()
+                    .iter()
+                    .map(|p| {
+                        ProfileProperty::new(p.name.clone(), p.value.clone(), p.signature.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(GameProfile::new(*uuid, name.clone(), properties))
+    }
+    /// `MinecraftServer.isSingleplayerOwner`: whether `player` is the integrated
+    /// server's owner (their connected name matches the launch profile's name,
+    /// ignoring case). `false` on a dedicated server, on a client, or for a
+    /// stale or unavailable handle.
+    pub(super) fn player_is_singleplayer_owner(&self, player: PlayerRef) -> bool {
+        let Some((owner, _)) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.lan.shared.config.singleplayer_profile.as_ref())
+        else {
+            return false;
+        };
+        let Some(guest) = self.online_player_record(player) else {
+            return false;
+        };
+        guest.name.eq_ignore_ascii_case(owner)
+    }
     /// The player's permission level, 0 to 4 (`Player.permissions()`,
     /// `PlayerList.getProfilePermissions`): an op's level, the
     /// single-player owner's 4 with commands allowed. A displaced connected
     /// player keeps their permission level even while their body is unavailable.
     /// None for a stale or unavailable player.
     pub(super) fn player_permission_level(&self, player: PlayerRef) -> Option<u8> {
-        let read = self
+        let Some(read) = self
             .player_handle_read(player)
-            .or_else(|| self.online_player_record(player).map(PlayerRead::Guest))?;
+            .or_else(|| self.online_player_record(player).map(PlayerRead::Guest))
+        else {
+            return Some(self.far_of(player)?.permission);
+        };
         Some(match read {
             PlayerRead::Guest(g) => g.permission,
             PlayerRead::Acting { .. } if self.lan_acting.is_some() => self.ui.registries.permission,
@@ -75,6 +118,19 @@ impl Game<'_> {
         let may_build = self.player_may_build(player)?;
         Some(self.may_use_item_at(may_build, pos, block_face_direction(face), stack))
     }
+    /// Apply the same level interaction check used for player-owned
+    /// projectiles, after resolving the player in the current level.
+    pub(super) fn player_may_interact(&self, player: PlayerRef, pos: [i32; 3]) -> Option<bool> {
+        let pos = BlockPos::new(pos[0], pos[1], pos[2]);
+        match self.player_handle_read(player)? {
+            PlayerRead::Acting { .. } => Some(self.may_interact_at(pos)),
+            PlayerRead::Guest(guest) if guest.dimension == self.dim.id() => {
+                Some(self.shooter_may_interact_at(Some(guest.conn), pos))
+            }
+            PlayerRead::Guest(_) => None,
+        }
+    }
+
     /// `ServerPlayer.canHarmPlayer(other)`: the `pvp` rule and the two
     /// players' teams, as an attack, an arrow or a trident asks them
     /// (`player_may_harm`). None when either handle is stale or unavailable.
@@ -84,6 +140,29 @@ impl Game<'_> {
         let attacker = self.native_target_team(self.native_entity_target(player.entity())?)?;
         let victim = self.native_target_team(self.native_entity_target(other.entity())?)?;
         Some(self.player_may_harm(victim, attacker))
+    }
+
+    /// `BlockState.getCloneItemStack(level, pos, include_data)` for `player`:
+    /// the block's own clone item unless a block part's `clone_item_stack`
+    /// answers in its place, run with `player` as the acting player. Does not
+    /// copy block-entity data, check reach or game mode, or give anything to
+    /// the player.
+    pub(super) fn player_clone_item_stack(
+        &mut self,
+        player: PlayerRef,
+        level: mod_api::LevelRef,
+        pos: [i32; 3],
+        include_data: bool,
+    ) -> Option<ItemStack> {
+        if !self.level_in_place(level) || !self.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return None;
+        }
+        let mut stack = None;
+        self.native_as_player_handle(player, |game| {
+            stack = game.acting_clone_stack(pos, include_data);
+        })
+        .then_some(stack)
+        .flatten()
     }
 }
 
@@ -163,6 +242,47 @@ mod tests {
             set_mode(game, 13, 3);
             assert_eq!(up(adventurer, game, &plain), Some(false));
             assert_eq!(up(adventurer, game, &on_stone), Some(true));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn interaction_query_applies_spawn_protection_and_the_border() {
+        use super::super::execution_role::ExecutionRole;
+        with_guests(|game| {
+            game.options.execution_role = ExecutionRole::DedicatedServer;
+            game.level.world_spawn = Some([0, 64, 0]);
+            game.border.set_center([0.0, 0.0]);
+            game.border.set_size(64.0);
+
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.ops.insert(12, 4);
+            hub.spawn_protection = 8;
+
+            let op = game.player(12).unwrap();
+            let guest = game.player(13).unwrap();
+            for (pos, op_expected, guest_expected) in [
+                ([8, 64, 8], true, false),
+                ([9, 64, 8], true, true),
+                ([40, 64, 0], false, false),
+            ] {
+                assert_eq!(op.may_interact(&*game, pos), Some(op_expected));
+                assert_eq!(guest.may_interact(&*game, pos), Some(guest_expected));
+                assert_eq!(
+                    game.as_guest(13, |game| guest.may_interact(&*game, pos)),
+                    Some(Some(guest_expected))
+                );
+            }
+
+            let unknown = mod_api::__private::game::player_ref(guest.entity(), 99);
+            assert_eq!(unknown.may_interact(&*game, [0, 64, 0]), None);
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |guest| guest.dimension = "minecraft:the_nether".into())
+                .unwrap();
+            assert_eq!(guest.may_interact(&*game, [0, 64, 0]), None);
         });
     }
 

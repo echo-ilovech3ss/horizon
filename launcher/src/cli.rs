@@ -1074,7 +1074,12 @@ fn on_off(value: &str) -> Result<bool, String> {
 }
 
 fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> Result<(), String> {
-    let folder = |value: &str| (value != "default").then(|| PathBuf::from(value));
+    // One trim for every branch, as the GUI's setters and the value parsers
+    // do: a whitespace-only proxy clears the setting (not `Some("")`), a
+    // padded `default` still resets, and padded numbers/`on` parse.
+    let value = value.trim();
+    let folder =
+        |value: &str| (!value.is_empty() && value != "default").then(|| PathBuf::from(value));
     match key {
         "minecraft-dir" => s.minecraft_dir = folder(value),
         "server-dir" => s.server_dir = folder(value),
@@ -2356,10 +2361,14 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
         .map(|i| horizon_launcher::game_shader_api::for_home(&i.home));
     let entry_json = |e: &installed::Entry| serde_json::to_value(e).unwrap_or_default();
     let line = |label: &str, f: f32| progress(label.to_string())(f);
-    let from_registry = installed::Installed::load(&home)
-        .entries
-        .iter()
-        .any(|e| e.source == SourceId::Horizon);
+    // Search is read-only and looks at the default home: a malformed
+    // registry there must not stop it. The strict preflight (and the
+    // revocation it feeds) belongs to the commands that act on installs.
+    let from_registry = !matches!(action, ModsCmd::Search { .. })
+        && installed::Installed::load(&home)?
+            .entries
+            .iter()
+            .any(|e| e.source == SourceId::Horizon);
     if from_registry {
         if let Ok(index) = horizon::index() {
             for said in horizon::turn_off_revoked(&index, &home) {
@@ -2370,7 +2379,7 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
     let on = matches!(action, ModsCmd::Enable { .. });
     match action {
         ModsCmd::List { .. } => {
-            let list = installed::Installed::load(&home).entries;
+            let list = installed::Installed::load(&home)?.entries;
             if as_json {
                 json(list.iter().map(entry_json).collect());
             } else if list.is_empty() && github_mods::origins(&home).is_empty() {
@@ -2631,7 +2640,7 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
             }
         }
         ModsCmd::Update { project, check, .. } => {
-            let list = installed::Installed::load(&home).entries;
+            let list = installed::Installed::load(&home)?.entries;
             let chosen: Vec<_> = list
                 .iter()
                 .filter(|e| {
@@ -2741,7 +2750,7 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
             println!("Removed {} ({}).", e.title, e.file);
         }
         ModsCmd::Enable { project, .. } | ModsCmd::Disable { project, .. } if java.is_some() => {
-            let e = installed::Installed::load(&home)
+            let e = installed::Installed::load(&home)?
                 .lookup(&project)
                 .cloned()
                 .ok_or_else(|| format!("{project} wasn't installed by the browser."))?;
@@ -2749,7 +2758,7 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
             println!("{} is {}.", e.title, if on { "on" } else { "off" });
         }
         ModsCmd::Enable { project, .. } | ModsCmd::Disable { project, .. } => {
-            let e = installed::Installed::load(&home)
+            let e = installed::Installed::load(&home)?
                 .lookup(&project)
                 .cloned()
                 .ok_or_else(|| format!("{project} wasn't installed by the browser."))?;
@@ -3255,16 +3264,15 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
                         pack.slug
                     );
                 }
-                // A game build is its own command: it installs a version
-                // rather than touching an instance, and takes a `--version` to
-                // say which release's game files it plays with.
+                // A game build is its own command: nothing signed it, so only
+                // `import-build --trust-unsigned` installs one. This command is
+                // also the agents' `instance_import` tool, which must never
+                // trust a program for the player.
                 Dropped::Build => {
-                    let tag = horizon_launcher::build_import::import(&file, None)?;
-                    if as_json {
-                        json(serde_json::json!({ "version": tag }));
-                    } else {
-                        println!("Imported the build as {tag}, and selected it.");
-                    }
+                    return Err(trf(
+                        "{file} is an unsigned game build: if you trust it, import it with horizon-launcher import-build --trust-unsigned.",
+                        &[("file", &file.display().to_string())],
+                    ));
                 }
                 Dropped::Pack(_) => {
                     let i = match instance {
@@ -3758,6 +3766,43 @@ mod tests {
         }
     }
 
+    /// The `docs/hosting.md` headless sequence (section 2) must keep parsing: a renamed
+    /// subcommand or flag there breaks a host following the guide, so it fails here first.
+    #[test]
+    fn documented_headless_hosting_commands_parse() {
+        let commands: &[&[&str]] = &[
+            &["horizon-launcher", "install", "latest"],
+            &["horizon-launcher", "account", "sign-in"],
+            &["horizon-launcher", "prepare", "--download"],
+            &["horizon-launcher", "servers", "set-up"],
+            &[
+                "horizon-launcher",
+                "servers",
+                "create",
+                "--name",
+                "My server",
+                "--player",
+                "Alex",
+                "--accept-eula",
+            ],
+            &[
+                "horizon-launcher",
+                "servers",
+                "run",
+                "My server",
+                "--",
+                "start",
+            ],
+        ];
+        for args in commands {
+            Cli::try_parse_from(args.iter().copied()).unwrap_or_else(|e| {
+                panic!(
+                    "documented command {args:?} no longer parses (docs/hosting.md section 2): {e}"
+                )
+            });
+        }
+    }
+
     #[test]
     fn attached_preserves_real_process_codes_and_unix_signals() {
         let mut codes = vec![0, 37];
@@ -3889,6 +3934,41 @@ mod tests {
         );
         set_setting(&mut settings, "language", "system").unwrap();
         assert_eq!(settings.language, None);
+    }
+
+    #[test]
+    fn settings_trim_the_value_before_storing_it() {
+        // A whitespace-only proxy clears the setting, as the GUI stores it.
+        let mut settings = backend::Settings {
+            proxy: Some("http://127.0.0.1:8080".into()),
+            ..backend::Settings::default()
+        };
+        set_setting(&mut settings, "proxy", "   ").unwrap();
+        assert_eq!(settings.proxy, None);
+        set_setting(&mut settings, "proxy", "  http://127.0.0.1:8080  ").unwrap();
+        assert_eq!(settings.proxy.as_deref(), Some("http://127.0.0.1:8080"));
+        // Folder settings trim; whitespace clears; padded default resets.
+        set_setting(&mut settings, "minecraft-dir", "  /somewhere  ").unwrap();
+        assert_eq!(
+            settings.minecraft_dir.as_deref(),
+            Some(std::path::Path::new("/somewhere"))
+        );
+        set_setting(&mut settings, "minecraft-dir", "   ").unwrap();
+        assert_eq!(settings.minecraft_dir, None);
+        set_setting(&mut settings, "server-dir", "/servers").unwrap();
+        assert_eq!(
+            settings.server_dir.as_deref(),
+            Some(std::path::Path::new("/servers"))
+        );
+        set_setting(&mut settings, "server-dir", "  default  ").unwrap();
+        assert_eq!(settings.server_dir, None);
+        // Padded numbers and on/off parse like their trimmed forms.
+        set_setting(&mut settings, "keep-versions", " 10 ").unwrap();
+        assert_eq!(settings.keep_versions, Some(10));
+        set_setting(&mut settings, "cache-limit-gib", " 25 ").unwrap();
+        assert_eq!(settings.cache_limit_gib, Some(25));
+        set_setting(&mut settings, "install-new-versions", " on ").unwrap();
+        assert_eq!(settings.install_new_versions, Some(true));
     }
 
     #[test]

@@ -4,7 +4,10 @@ use super::guest::{Guest, SavedBody};
 use super::provenance::maybe_disk_codec;
 use crate::{
     items::ItemStack,
-    save::{Level, put, read_dat, uuid_from_tag, uuid_tag, write_dat},
+    save::{
+        Level, put, read_dat, read_player_dat, upgrade_player_tag, uuid_from_tag, uuid_tag,
+        write_dat,
+    },
 };
 use horizon_protocol::crypto::uuid_string;
 use std::{
@@ -63,11 +66,13 @@ const RETAINED_INPUTS: &str = "horizon:retained_inputs";
 /// (`guest.saved`), so a save keeps it rather than the older one loaded with
 /// the file (the LAN owner's tracker lives in `Game`, `save_warden_tracker`).
 /// Other saved keys are left as they are; no tracker (not loaded yet) changes
-/// nothing.
+/// nothing. The guest's own tracker (`Guest::warden`, which `store` writes)
+/// is set to the same, so the two agree.
 pub fn with_warden(guest: &mut Guest, tracker: Option<Tag>) -> &mut Guest {
     let Some(tracker) = tracker else {
         return guest;
     };
+    guest.warden = crate::sculk::WardenSpawnTracker::from_nbt(&tracker);
     let saved = guest
         .saved
         .get_or_insert_with(|| Tag::Compound(Default::default()));
@@ -96,7 +101,15 @@ pub fn load_disk(
     provenance: bool,
 ) -> bool {
     let file = path(world, guest.uuid);
-    let Some(tag) = read_dat(&file).or_else(|| read_dat(&file.with_extension("dat_old"))) else {
+    // `PlayerDataStorage.load`: a `.dat` that does not read is copied aside
+    // (`<uuid>_corrupted_<time>.dat`) before the `.dat_old` is tried, so the
+    // guest's next save does not bury the only copy of it. The owner's load
+    // from level.dat defers the same copy to its own save (`save_owner`).
+    let main = read_player_dat(&file);
+    if main.is_none() {
+        crate::save::back_up_unreadable_player(&file);
+    }
+    let Some(tag) = main.or_else(|| read_player_dat(&file.with_extension("dat_old"))) else {
         return false;
     };
     let mut level = Level {
@@ -215,6 +228,10 @@ pub fn migrate_owner(world: &Path, level: &mut Level, old: u128, new: u128) -> b
         return false;
     }
     if let Some(mut tag) = source {
+        // `PlayerDataStorage.load` (#20903): an older file is upgraded as it is
+        // read, here on the file that won, before it is written under the
+        // account's name and loaded into `level`.
+        upgrade_player_tag(&mut tag);
         // The player file is named after its `UUID` (`PlayerDataStorage.save`).
         put(&mut tag, "UUID", uuid_tag(new_ints));
         if let Err(e) = write_dat(&new_file, tag.clone()) {
@@ -276,6 +293,11 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
     // flag 7, so a player saved mid-glide (#11193) lands gliding; its next
     // `updateFallFlying` ends the glide if it can't go on.
     guest.fall_flying = level.fall_flying;
+    // LivingEntity.readAdditionalSaveData: a saved `sleeping_pos` puts the
+    // player back asleep in its bed; the sleep tick wakes it if the bed
+    // is gone, as on its first tick after any load.
+    guest.bed = level.sleeping_pos;
+    guest.sleeping = level.sleeping_pos.is_some();
     guest.health = level.health;
     guest.saved_absorption = Some(level.absorption);
     guest.food = level.food;
@@ -308,6 +330,12 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
         .map(|s| [s[0] + 0.5, s[1], s[2] + 0.5]);
     guest.respawn_elsewhere = level.respawn_elsewhere.clone();
     guest.saved = level.player_extra.clone();
+    // ServerPlayer.readAdditionalSaveData: the saved tracker, else a new one.
+    guest.warden = guest
+        .saved
+        .as_ref()
+        .and_then(|tag| tag.get(WARDEN_TRACKER_KEY))
+        .map_or_else(Default::default, crate::sculk::WardenSpawnTracker::from_nbt);
     guest.carried = level
         .player_extra
         .as_ref()
@@ -364,6 +392,11 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
             .is_some_and(|v| v != 0),
         invulnerable_time: short("invulnerable_time", 0),
         impulse: crate::save::saved_impulse(extra),
+        // ServerPlayer.readAdditionalSaveData:
+        // `getBooleanOr("spawn_extra_particles_on_fall", false)` (byte value).
+        spawn_extra_particles_on_fall: level.player_fall_particles.unwrap_or_else(|| {
+            extra.is_some_and(|t| crate::entity_nbt::flag(t, "spawn_extra_particles_on_fall"))
+        }),
     });
     guest.saved_vehicle = level.root_vehicle;
     guest.recipe_book = level.recipe_book.clone();
@@ -750,6 +783,8 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
     level.on_ground = guest.on_ground;
     // LivingEntity.addAdditionalSaveData: FallFlying is isFallFlying().
     level.fall_flying = guest.fall_flying;
+    // LivingEntity.addAdditionalSaveData: `sleeping_pos` while the bed stands.
+    level.sleeping_pos = guest.bed;
     level.seen_credits = guest.seen_credits;
     level.post_effects.clone_from(&guest.post_effects);
     level.last_death = guest.last_death.clone();
@@ -757,6 +792,8 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
     let extra = level
         .player_extra
         .get_or_insert_with(|| Tag::Compound(Default::default()));
+    // ServerPlayer.addAdditionalSaveData: the player's own tracker, always.
+    put(extra, WARDEN_TRACKER_KEY, guest.warden.to_nbt());
     if let Tag::Compound(map) = extra {
         if guest.retained_cursor
             && let Some(stack) = &guest.carried
@@ -810,6 +847,7 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
         .or(guest.loaded_body);
     // LivingEntity.addAdditionalSaveData's impulse context, the live body's or the file's.
     level.player_impulse = body.map(|b| b.impulse);
+    level.player_fall_particles = body.map(|b| b.spawn_extra_particles_on_fall);
     if let Some(body) = body {
         level.fall_distance = body.fall_distance;
         level.motion = body.velocity;

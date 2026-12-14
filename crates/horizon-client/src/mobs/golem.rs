@@ -51,6 +51,7 @@ impl Goal for ResetUniversalAnger {
         m.ai.forget_hurt_by(m.age as i32);
         m.set_ai_target(cx.w, None);
         m.extra.angry_at = None;
+        m.extra.angry_at_ref = None;
         // `TimeUtil.rangeOfSeconds(20, 39)`.
         m.extra.anger = 400 + m.random.next_int_bound(381).unwrap_or(0);
     }

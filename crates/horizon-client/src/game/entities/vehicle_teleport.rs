@@ -120,8 +120,10 @@ impl Game<'_> {
     }
 
     /// The live tick snapshot may have moved beyond the cart's owning slot.
-    /// The spot, and the pose the rider takes there (standing, when the
-    /// search beside the cart finds room; unchanged on top of it).
+    /// The spot, and the pose the rider takes there: standing when the
+    /// search beside the cart finds room, standing on top of it too when it
+    /// fits under the ceiling there (`findCeilingFrom`, as the player
+    /// search checks), unchanged when it does not.
     pub(super) fn cart_dismount_point_from(
         &self,
         cart: &super::minecarts::Minecart,
@@ -170,14 +172,20 @@ impl Game<'_> {
                 }
             }
         }
-        Some((
-            Vec3::new(
-                cart.position.x,
-                cart.position.y + super::minecarts::HEIGHT,
-                cart.position.z,
-            ),
-            None,
-        ))
+        // On top of the cart, in the standing pose when it fits under the
+        // ceiling there (`DismountHelper.findCeilingFrom`).
+        let top = cart.position.y + super::minecarts::HEIGHT;
+        let ty = top.floor() as i32;
+        let blocks = (top - f64::from(ty) + stand_height).ceil() as i32;
+        let ceiling = (0..blocks)
+            .find_map(|y| {
+                let shape = self.block_collision_shape([bx, ty + y, bz]);
+                (!shape.is_empty())
+                    .then(|| f64::from(ty + y) + shape.min(horizon_core::geometry::Axis::Y))
+            })
+            .unwrap_or(f64::INFINITY);
+        let pose = (top + stand_height <= ceiling).then_some(crate::pose::Pose::Standing);
+        Some((Vec3::new(cart.position.x, top, cart.position.z), pose))
     }
 
     /// `Entity.teleportCrossDimension` retains its ordered passenger list before
@@ -541,9 +549,11 @@ impl Game<'_> {
                     .push(super::server_travel::LevelTeleport {
                         conn,
                         dim: destination,
+                        from: None,
                         at,
                         rotation: Some(rotation),
                         vehicle: restored_objects.by_source.get(&mount).copied(),
+                        hurt: None,
                     });
             }
             game.native_joins_flush(false, 0);
@@ -681,6 +691,8 @@ impl Game<'_> {
             // Each rider's `teleportSetPosition` is a position update of its own.
             if let Some((from, to)) = carried {
                 self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
+                // `Entity.teleport` walks no distance for a carried rider either.
+                self.sculk_mob_teleported(id, to);
             }
             self.move_riders(id, old, new, rotation);
         }

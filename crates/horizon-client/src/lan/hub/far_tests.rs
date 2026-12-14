@@ -138,6 +138,66 @@ fn far_scan_passes_more_than_a_ticks_worth_of_waiting_columns() {
 }
 
 #[test]
+fn completed_far_reads_send_before_the_large_ring_wraps() {
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut queue = Vec::new();
+    requeue_ring(&mut queue, &Default::default(), (0, 0), 8, 24);
+    let first = queue[0];
+    let mut chunk = Chunk::empty(first.0, first.1);
+    chunk.lit = true;
+    let encoder = ChunkEncoder::new(
+        [(Arc::<str>::from("minecraft:air"), false)],
+        &horizon_protocol::registry::Builtin::default(),
+        &[],
+        &[],
+    );
+    let body = encoder.body_alone(&chunk);
+    let (mut hub, rx) = far_hub(move |x, z| ((x, z) == first).then(|| body.clone()));
+    hub.guests.update(0, |g| g.far_queue = queue);
+    send_chunks(&mut hub, &mut world);
+    assert!(received(&rx).is_empty());
+
+    // Let the disk read finish between ticks, without advancing the player's scan.
+    hub.far.as_mut().unwrap().finish_reads();
+    send_chunks(&mut hub, &mut world);
+    let packets = received(&rx);
+    assert_eq!(packets.len(), 1);
+    assert_eq!((packets[0].x, packets[0].z), first);
+}
+
+#[test]
+fn saved_columns_beyond_the_read_limit_fill_the_gap_before_the_scan_wraps() {
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut queue = Vec::new();
+    requeue_ring(&mut queue, &Default::default(), (0, 0), 8, 24);
+    let gap = queue[..64].to_vec();
+    let encoder = ChunkEncoder::new(
+        [(Arc::<str>::from("minecraft:air"), false)],
+        &horizon_protocol::registry::Builtin::default(),
+        &[],
+        &[],
+    );
+    let (mut hub, rx) = far_hub(move |x, z| {
+        let mut chunk = Chunk::empty(x, z);
+        chunk.lit = true;
+        Some(encoder.body_alone(&chunk))
+    });
+    hub.guests.update(0, |g| {
+        g.far_queue = queue;
+        g.chunks_per_tick = 16.0;
+    });
+    let mut delivered = Vec::new();
+    for _ in 0..8 {
+        hub.guests.update(0, |g| g.unacknowledged = 0);
+        send_chunks(&mut hub, &mut world);
+        delivered.extend(received(&rx).into_iter().map(|p| (p.x, p.z)));
+        hub.far.as_mut().unwrap().finish_reads();
+    }
+    let missing: Vec<_> = gap.iter().filter(|pos| !delivered.contains(pos)).collect();
+    assert!(missing.is_empty(), "skipped saved columns: {missing:?}");
+}
+
+#[test]
 fn missing_far_column_retries_after_a_change_without_player_movement() {
     let available = Arc::new(AtomicBool::new(false));
     let ready = available.clone();

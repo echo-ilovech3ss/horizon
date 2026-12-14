@@ -326,10 +326,41 @@ pub(super) struct MemoryReport {
     /// A build with the `alloc-census` feature: the live heap by the
     /// startup step, span or pool job that allocated it, else its thread.
     heap_by_tag_mb: Option<Vec<(String, f64)>>,
+    /// The shared job pool's workers (`horizon_threads::jobs`): each holds a stack, an allocator heap and
+    /// its sources' buffers while it runs.
+    job_pool: JobPool,
     /// The columns, generation, entities, players, chunk send caches, queues, renderer CPU data and far tiles together.
     named_mb: f64,
     /// Resident memory minus `named_mb`: what no census reaches (it can be negative where the parts overlap).
     unattributed_mb: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct JobPool {
+    max: usize,
+    target: usize,
+    live: usize,
+    peak_live: usize,
+    sleeping: usize,
+    started: u64,
+    ended: u64,
+    busy_s: f64,
+}
+
+impl JobPool {
+    fn now() -> Self {
+        let s = horizon_threads::jobs::pool().stats();
+        Self {
+            max: s.max,
+            target: s.target,
+            live: s.live,
+            peak_live: s.peak_live,
+            sleeping: s.sleeping,
+            started: s.started,
+            ended: s.ended,
+            busy_s: (s.busy.as_secs_f64() * 1000.0).round() / 1000.0,
+        }
+    }
 }
 
 /// `resident - named` in megabytes, None without a resident size.
@@ -680,6 +711,7 @@ impl Game<'_> {
             renderer: renderer.map(|r| r.0),
             heap_by_tag_mb: horizon_threads::HEAP_CENSUS
                 .then(|| heap_tag_rows(horizon_threads::heap_census::census())),
+            job_pool: JobPool::now(),
             named_mb: mb(named),
             unattributed_mb: unattributed(resident, named),
         };
@@ -754,7 +786,7 @@ mod tests {
         use crate::game::test_pos_guest_tests::{GUEST, game};
         use horizon_client::mobs::Mob;
         let mut resources = None;
-        let mut game = game(&mut resources);
+        let (mut game, _rx) = game(&mut resources);
         game.options.dedicated = Some(Vec::new());
         for (id, kind) in [(1, "cow"), (2, "cow"), (3, "pig")] {
             let kind = game

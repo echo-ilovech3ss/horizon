@@ -3,7 +3,7 @@
 //! key, and docs/api/shaders-reference-0.2.md is up to date. Rewrite the reference with
 //! `HORIZON_WRITE_DOCS=1 cargo test -p horizon-shader-api --test it reference::`.
 use horizon_shader_api::{
-    Frame, Pack, StageKind, compose,
+    Frame, OptionalFrameFields, Pack, StageKind, compose,
     package::sha256_hex,
     reference,
     stages::{Tracing, light_source_entries, lit_entries, shaded_entries},
@@ -219,14 +219,16 @@ fn frame_layout(
     full_lightmap: bool,
     jitter: bool,
     world: bool,
+    optional: OptionalFrameFields,
 ) -> (Vec<(String, usize)>, usize) {
-    let module = validate(&Frame::declared_wgsl(
+    let module = validate(&Frame::declared_pack_wgsl(
         ray_tracing,
         kept,
         moon_phase,
         full_lightmap,
         jitter,
         world,
+        optional,
     ));
     let (_, ty) = module
         .types
@@ -254,12 +256,24 @@ fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
     let size = std::mem::size_of::<Frame>();
     // Every field a pack may declare sits where the uploaded struct has it, whichever of the
     // keys bringing fields it sets: a field it doesn't declare is a gap, or the end.
-    for keys in 0..64u8 {
-        let [ray_tracing, kept, moon_phase, full_lightmap, jitter, world] =
-            [0, 1, 2, 3, 4, 5].map(|b| keys & (1 << b) != 0);
+    for keys in 0..512u16 {
+        let [
+            ray_tracing,
+            kept,
+            moon_phase,
+            full_lightmap,
+            jitter,
+            world,
+            end_flash,
+            lightning,
+            boss_battle,
+        ] = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|b| keys & (1 << b) != 0);
         let mut want = rust.clone();
         let left = |range: std::ops::Range<usize>, on: bool| (!on).then_some(range);
         for range in [
+            left(Frame::BOSS_BATTLE_FIELDS, boss_battle),
+            left(Frame::LIGHTNING_FIELDS, lightning),
+            left(Frame::END_FLASH_FIELDS, end_flash),
             left(Frame::WORLD_FIELDS, world),
             left(Frame::JITTER_FIELDS, jitter),
             left(Frame::FULL_LIGHTMAP_FIELDS, full_lightmap),
@@ -274,16 +288,38 @@ fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
         }
         let keys = format!(
             "ray tracing {ray_tracing}, kept {kept}, moon phase {moon_phase}, \
-             full lightmap {full_lightmap}, jitter {jitter}, world {world}"
+             full lightmap {full_lightmap}, jitter {jitter}, world {world}, End flash {end_flash}, \
+             lightning {lightning}, boss battle {boss_battle}"
         );
-        let (wgsl, span) =
-            frame_layout(ray_tracing, kept, moon_phase, full_lightmap, jitter, world);
+        let (wgsl, span) = frame_layout(
+            ray_tracing,
+            kept,
+            moon_phase,
+            full_lightmap,
+            jitter,
+            world,
+            OptionalFrameFields {
+                end_flash,
+                lightning,
+                boss_battle,
+            },
+        );
         assert_eq!(wgsl, want, "{keys}");
-        let end = match (full_lightmap, jitter, world) {
-            (_, _, true) => size,
-            (_, true, false) => size - 48,
-            (true, false, false) => size - 64,
-            (false, false, false) => size - 80,
+        let end = match (
+            full_lightmap,
+            jitter,
+            world,
+            end_flash,
+            lightning,
+            boss_battle,
+        ) {
+            (_, _, _, _, _, true) => size,
+            (_, _, _, _, true, false) => size - 16,
+            (_, _, _, true, false, false) => size - 32,
+            (_, _, true, false, false, false) => size - 48,
+            (_, true, false, false, false, false) => size - 96,
+            (true, false, false, false, false, false) => size - 112,
+            (false, false, false, false, false, false) => size - 128,
         };
         assert_eq!(span, end, "{keys}");
     }

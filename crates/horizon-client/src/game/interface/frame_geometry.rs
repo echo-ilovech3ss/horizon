@@ -8,7 +8,7 @@ impl Game<'_> {
     /// The cracks to draw and their stage sprites: our own mining and the other players'
     /// (`renderBlockDestroyAnimation`: within 32 blocks of the camera, the furthest progress on
     /// each block).
-    pub(super) fn cracks(&self, camera: glam::DVec3) -> Vec<([i32; 3], CrackSprite)> {
+    pub(in crate::game) fn cracks(&self, camera: glam::DVec3) -> Vec<([i32; 3], CrackSprite)> {
         if self.mining.is_none() && self.destroying.is_empty() {
             return Vec::new();
         }
@@ -27,11 +27,11 @@ impl Game<'_> {
         {
             add(m.pos, u32::from(stage));
         }
-        let now = self.world.game_time;
-        for (pos, stage, at) in self.destroying.values() {
-            if now.saturating_sub(*at) <= 400 {
-                add(*pos, u32::from(*stage));
-            }
+        // Every crack in the map is drawn: `ClientLevel.removeBlockBreakingProgress`'s
+        // every-20-ticks sweep is the only expiry, so a crack past 400 ticks
+        // stays drawn until the sweep drops it. No age filter here.
+        for (pos, stage, _at) in self.destroying.values() {
+            add(*pos, u32::from(*stage));
         }
         stages
             .into_iter()
@@ -591,6 +591,95 @@ impl Game<'_> {
         // Vanilla draws every rain column before the snow ones.
         rain.extend(snow_vertices);
         rain
+    }
+
+    /// Burning/blazing mob flame overlays: submitted regardless of render pre-hook cancellation
+    /// (`EntityRenderDispatcher` submits flames outside `RenderLivingEvent.Pre`).
+    pub(in crate::game) fn mob_flame_geometry(
+        &self,
+        camera: glam::DVec3,
+        alpha: f64,
+        fire_yaw: f32,
+        fire_view: Option<&horizon_client::gfx::JoinedFrusta>,
+        out: &mut Vec<Vertex>,
+    ) {
+        for m in &self.mobs {
+            // Blaze.isOnFire: a charged blaze burns.
+            let blazing = m.species() == horizon_client::mobs::Species::Blaze && m.extra.flag;
+            if (m.is_on_fire() || blazing) && !m.removed {
+                let at = m.previous.lerp(m.position, alpha);
+                if !fire_view.is_none_or(|view| {
+                    horizon_client::fire_render::in_view(
+                        view,
+                        camera,
+                        [at.x, at.y, at.z],
+                        m.width(),
+                        m.height(),
+                    )
+                }) {
+                    continue;
+                }
+                self.mark_entity(out.len(), &m.kind.id);
+                horizon_client::fire_render::flames(
+                    [at.x, at.y, at.z],
+                    m.width(),
+                    m.height(),
+                    camera,
+                    fire_yaw,
+                    &self.gui.atlas.sprites,
+                    self.world.light(
+                        at.x.floor() as i32,
+                        at.y.floor() as i32,
+                        at.z.floor() as i32,
+                    ),
+                    out,
+                );
+            }
+        }
+    }
+
+    /// Local player's third-person flame overlay: submitted regardless of render pre-hook
+    /// cancellation, while still excluding spectators.
+    pub(in crate::game) fn own_player_flame_geometry(
+        &self,
+        camera: glam::DVec3,
+        fire_yaw: f32,
+        fire_view: Option<&horizon_client::gfx::JoinedFrusta>,
+        out: &mut Vec<Vertex>,
+    ) {
+        if self.own_body_in_view()
+            && let Some(p) = &self.player
+            && p.fire_ticks > 0
+            && !p.spectator
+        {
+            let feet = self
+                .previous_position
+                .lerp(p.position, self.clock.camera_fraction());
+            if fire_view.is_none_or(|view| {
+                horizon_client::fire_render::in_view(
+                    view,
+                    camera,
+                    [feet.x, feet.y, feet.z],
+                    p.dimensions.width,
+                    p.dimensions.height,
+                )
+            }) {
+                horizon_client::fire_render::flames(
+                    [feet.x, feet.y, feet.z],
+                    p.dimensions.width,
+                    p.dimensions.height,
+                    camera,
+                    fire_yaw,
+                    &self.gui.atlas.sprites,
+                    self.world.light(
+                        feet.x.floor() as i32,
+                        feet.y.floor() as i32,
+                        feet.z.floor() as i32,
+                    ),
+                    out,
+                );
+            }
+        }
     }
 }
 

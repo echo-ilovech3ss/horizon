@@ -466,7 +466,7 @@ fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure(
             assert!(game.run_command("reload"));
             assert_eq!(*live.lock().unwrap(), 8);
             let old_function = game.fns.store.functions["reload_test:keep"].clone();
-            let old_selection = std::fs::read(world.join("datapacks.json")).unwrap();
+            let old_selection = game.level.data_packs.clone();
             let old_enabled = game.fns.enabled().to_vec();
             let old_vanilla_disabled = game.cmds.vanilla_disabled;
             write(&data, "4");
@@ -489,10 +489,7 @@ fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure(
                 "{error}"
             );
             assert!(!game.run_command("datapack disable \"file/test\""));
-            assert_eq!(
-                std::fs::read(world.join("datapacks.json")).unwrap(),
-                old_selection
-            );
+            assert_eq!(game.level.data_packs, old_selection);
             assert_eq!(
                 game.fns.enabled(),
                 old_enabled,
@@ -1079,3 +1076,6 @@ mod villager_secondary_reload_tests;
 
 #[path = "datapack_publication_tests.rs"]
 mod datapack_publication_tests;
+
+#[path = "pack_damage_type_tests.rs"]
+mod pack_damage_type_tests;

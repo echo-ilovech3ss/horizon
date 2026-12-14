@@ -41,7 +41,9 @@ class RunTestBinariesTests(unittest.TestCase):
         ])
         binaries = runner.test_binaries(messages)
         self.assertEqual([b["executable"] for b in binaries], ["/t/a"])
-        self.assertEqual(binaries[0]["cwd"], "/repo/crates/horizon-world")
+        expected_cwd = str(Path("/repo/crates/horizon-world"))
+        self.assertEqual(binaries[0]["cwd"], expected_cwd)
+        self.assertEqual(binaries[0]["env"]["CARGO_MANIFEST_DIR"], expected_cwd)
         self.assertEqual(binaries[0]["env"]["CARGO_PKG_NAME"], "horizon-world")
         self.assertEqual(binaries[0]["env"]["CARGO_CRATE_NAME"], "horizon_world")
 

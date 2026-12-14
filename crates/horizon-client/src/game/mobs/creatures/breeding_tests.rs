@@ -133,6 +133,12 @@ fn tick_breeding(
     );
     let next_random = parent.random.next_int();
     let child = game.mobs.iter().find(|m| m.extra.age < 0).unwrap().clone();
+    // Animal.spawnChildFromBreeding snaps the baby to yaw/pitch 0.0.
+    assert_eq!(
+        (child.yaw, child.body_yaw, child.head_yaw, child.head_pitch),
+        (0.0, 0.0, 0.0, 0.0),
+        "the baby faces south"
+    );
     Bred {
         child,
         next_random,

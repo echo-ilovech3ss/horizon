@@ -81,6 +81,8 @@ impl Game<'_> {
         }
         if running {
             self.world.game_time += 1;
+            // `ClientLevel.tickTime` then `removeBlockBreakingProgress`, same tick.
+            self.expire_client_cracks();
             self.remote_clock_tick();
         }
         // Weather levels drift toward their targets between server updates.

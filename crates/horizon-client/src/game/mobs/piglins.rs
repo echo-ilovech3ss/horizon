@@ -513,6 +513,37 @@ mod tests {
         assert_eq!(m.swing_duration(), 6, "SwingAnimation.DEFAULT's ticks");
     }
 
+    /// `BehaviorUtils.throwItem` sets the thrower (`ItemEntity.setThrower`),
+    /// which saves as the item's `Thrower` NBT: a piglin's barter throw
+    /// carries the piglin's UUID.
+    #[test]
+    #[ignore = "daily"]
+    fn a_piglin_throw_sets_the_thrower() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        assert!(game.run_command("summon piglin 8.5 80 8.5 {NoAI:1b,PersistenceRequired:1b}"));
+        let i = game
+            .mobs
+            .iter()
+            .position(|m| m.species() == Species::Piglin)
+            .expect("the summoned piglin");
+        let piglin = game.mobs[i].id;
+        assert!(game.dropped.is_empty());
+        game.piglin_throw_items(i, vec![ItemStack::new("minecraft:gold_ingot", 1)]);
+        let uuid = game.mob_uuid(piglin);
+        let thrown = game.dropped.last().expect("the thrown barter");
+        assert_eq!(&*thrown.stack.item, "minecraft:gold_ingot");
+        assert_eq!(thrown.thrower, Some(uuid), "the piglin is the thrower");
+        let tag = crate::entity_nbt::item_entity_to_nbt(thrown, [0; 4], None);
+        assert_eq!(
+            tag.get("Thrower"),
+            Some(&horizon_core::nbt::Tag::IntArray(uuid.to_vec())),
+            "and it saves as Thrower"
+        );
+    }
+
     /// `HurtByTargetGoal.alertOthers` hands each alerted mob the attacker itself
     /// (`alertOther(other, this.mob.getLastHurtByMob())`, then `other.setTarget`). With two
     /// players on, a zombified piglin alerted by one that player 12 hit takes player 12,
@@ -590,8 +621,12 @@ mod tests {
                 .get("minecraft:hoglin")
                 .unwrap()
                 .clone();
-            game.mobs
-                .push(Mob::new(9001, piglin_kind.clone(), Vec3::new(0.0, 64.0, 0.0), 0.0));
+            game.mobs.push(Mob::new(
+                9001,
+                piglin_kind.clone(),
+                Vec3::new(0.0, 64.0, 0.0),
+                0.0,
+            ));
             game.mobs
                 .push(Mob::new(9002, hoglin_kind, Vec3::new(3.0, 64.0, 0.0), 0.0));
             game.mobs
@@ -609,7 +644,8 @@ mod tests {
                 .iter_mut()
                 .find(|m| m.id == 9001)
                 .unwrap()
-                .extra.ints[0] = 42;
+                .extra
+                .ints[0] = 42;
             alert(game);
             let recipient = game.mobs.iter().find(|m| m.id == 9001).unwrap();
             assert_eq!(recipient.ai.target, Some(Who::Mob(9002)));
@@ -623,7 +659,8 @@ mod tests {
                 .iter_mut()
                 .find(|m| m.id == 9001)
                 .unwrap()
-                .extra.ints[0] = 42;
+                .extra
+                .ints[0] = 42;
             alert(game);
             assert_eq!(
                 game.mobs.iter().find(|m| m.id == 9001).unwrap().extra.ints[0],
@@ -636,7 +673,8 @@ mod tests {
                 .iter_mut()
                 .find(|m| m.id == 9003)
                 .unwrap()
-                .extra.ints[0] = 42;
+                .extra
+                .ints[0] = 42;
             game.mobs
                 .iter_mut()
                 .find(|m| m.id == 9002)

@@ -504,7 +504,8 @@ struct Pass {
     /// (`RenderTypes.waterMask`: depth only, so no water shows inside a hull).
     water_mask: Option<Slot<wgpu::RenderPipeline>>,
     /// The beam program without depth writes, for the beams' translucent glow
-    /// (`RenderTypes.beaconBeam(true)`); the opaque core keeps the program's own pipeline.
+    /// (`RenderTypes.beaconBeam(true)`); the opaque core keeps the program's own pipeline. The
+    /// block program's also blends, for banner patterns (`ExtraPipeline::TranslucentPart`).
     no_depth_write: Option<Slot<wgpu::RenderPipeline>>,
     layout: wgpu::BindGroupLayout,
     ubo: wgpu::Buffer,
@@ -822,6 +823,8 @@ pub struct PackPost {
     images: Vec<pack_images::PackImage>,
     /// Set 5 of programs with a geometry stage.
     indices: Option<wgpu::BindGroupLayout>,
+    /// Cached set-5 index bindings for geometry-stage terrain draws.
+    geometry_indices: GeometryIndicesCache,
     shadow_culling: horizon_shaders::ShadowCulling,
     gpu: Gpu,
     /// Zeros to clear images by copying, where the device has no `clear_texture`.
@@ -1289,6 +1292,40 @@ impl TerrainList {
     }
 }
 
+/// The cached group 5 binding for a geometry-stage terrain pass.
+#[derive(Default)]
+pub(super) struct GeometryIndicesCache {
+    group: Option<((wgpu::Buffer, wgpu::BindGroupLayout), wgpu::BindGroup)>,
+}
+
+impl GeometryIndicesCache {
+    pub(super) fn get_or_create<'a>(
+        &'a mut self,
+        device: &wgpu::Device,
+        buffer: &wgpu::Buffer,
+        layout: &wgpu::BindGroupLayout,
+    ) -> &'a wgpu::BindGroup {
+        let matches = self
+            .group
+            .as_ref()
+            .is_some_and(|((old_buffer, old_layout), _)| {
+                old_buffer == buffer && old_layout == layout
+            });
+        if !matches {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Shader pack geometry indices"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            self.group = Some(((buffer.clone(), layout.clone()), group));
+        }
+        &self.group.as_ref().unwrap().1
+    }
+}
+
 /// Draws the game's terrain of one list into a pass; calls its third argument with each arena
 /// page before drawing from it.
 /// Draws a list's terrain: indexed, or for a program with a geometry stage, without indices and
@@ -1298,6 +1335,7 @@ pub(super) type TerrainDraw<'a> = dyn FnMut(
         TerrainList,
         &dyn Fn(&mut wgpu::RenderPass<'_>, u32),
         Option<(u32, &wgpu::BindGroupLayout)>,
+        &mut GeometryIndicesCache,
     ) + 'a;
 
 /// An arena page's key, native vertices and optional per-quad source records.
@@ -1387,6 +1425,9 @@ struct Resources<'a> {
     storable: u16,
     /// Shadow buffers whose actual format supports storage binding on this device.
     shadow_storable: u16,
+    /// Buffer formats this adapter can't blend though every device may (`Rgba8Snorm` on
+    /// llvmpipe): their outputs draw unblended rather than fail the program.
+    unblendable: Vec<wgpu::TextureFormat>,
     /// The buffers of a three-channel format (`rgb`): they have no alpha to write, and read 1.
     rgb: u16,
     /// The bits per channel a buffer of a small packed format keeps ([`packed::bits`]).
@@ -1444,6 +1485,9 @@ enum ExtraPipeline {
     WaterMask,
     /// `Pass::no_depth_write`.
     NoDepthWrite,
+    /// `Pass::no_depth_write`, blending as `RenderPipelines.BANNER_PATTERN` does where the
+    /// program has no `blend.*` of its own (`PostProgram::vanilla_translucent_parts`).
+    TranslucentPart,
 }
 
 /// A pipeline, made once: `Pipeline`'s, filled by its `Job`.
@@ -2048,7 +2092,22 @@ fn build_pass(
             let blendable = format
                 .guaranteed_format_features(features)
                 .flags
-                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE);
+                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+                && !pack.unblendable.contains(&format);
+            let wants = own.map_or(p.blend, |(_, b)| *b).is_some()
+                || (extra == ExtraPipeline::TranslucentPart && p.vanilla_translucent_parts);
+            if wants && pack.unblendable.contains(&format) {
+                let name = if p.group.shadow() {
+                    "shadowcolor"
+                } else {
+                    "colortex"
+                };
+                let note =
+                    format!("{name}{buffer} ({format:?}) can't blend on this GPU; drawn unblended");
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
             if let (Some(t), Some(b)) = (&mut state, own.map_or(p.blend, |(_, b)| *b))
                 && blendable
             {
@@ -2211,11 +2270,34 @@ fn build_pass(
                 },
             )
         });
-        // The beam glow's pipeline: the same program, without depth writes.
-        let no_depth_write = (extra == ExtraPipeline::NoDepthWrite).then(|| {
+        // The beam glow's pipeline: the same program, without depth writes. Banner patterns'
+        // too (`RenderPipelines.BANNER_PATTERN`), blending translucently where the program has
+        // no `blend.*` of its own, a buffer's own `blend.<program>.<buffer>` kept; with one, Iris
+        // overrides only the blend.
+        let translucent = extra == ExtraPipeline::TranslucentPart && p.vanilla_translucent_parts;
+        let no_depth_write = matches!(
+            extra,
+            ExtraPipeline::NoDepthWrite | ExtraPipeline::TranslucentPart
+        )
+        .then(|| {
+            let blend = blend_state(horizon_shaders::TRANSLUCENT_BLEND);
+            let targets = (job.targets.iter().enumerate())
+                .map(|(l, t)| {
+                    let (own, blendable) = own_blends.get(l).copied().unwrap_or((None, false));
+                    t.clone().map(|t| wgpu::ColorTargetState {
+                        blend: if translucent {
+                            own.or(blendable.then_some(blend))
+                        } else {
+                            t.blend
+                        },
+                        ..t
+                    })
+                })
+                .collect();
             pack.render_pipeline(
                 device,
                 RenderJob {
+                    targets,
                     depth_stencil: job.depth_stencil.clone().map(|d| wgpu::DepthStencilState {
                         depth_write_enabled: Some(false),
                         ..d
@@ -2334,20 +2416,11 @@ fn build_compute(
     custom: &[(String, String)],
     pack: &Resources<'_>,
 ) -> Option<Pass> {
-    if let Some(request) = c.indirect {
-        if !pack.gpu.indirect {
-            notes.push(format!(
-                "{name}: skipped: this GPU cannot dispatch indirect compute"
-            ));
-            return None;
-        }
-        if !pack.buffers.has(request.buffer) {
-            notes.push(format!(
-                "{name}: skipped: indirect buffer {} has no `bufferObject.{}`",
-                request.buffer, request.buffer
-            ));
-            return None;
-        }
+    if let Some(reason) =
+        indirect::compute_skip_reason(device, &c, pack.gpu.indirect, |id| pack.buffers.has(id))
+    {
+        notes.push(format!("{name}: skipped: {reason}"));
+        return None;
     }
     let index = |name: &str, ty: &str| {
         pack_uniforms::index(name).or_else(|| custom_index(custom, name, ty))
@@ -2714,6 +2787,14 @@ impl PackPost {
                     .filter(|&i| gpu.storable(adapter, formats[i], features))
                     .fold(0, |mask, i| mask | 1 << i)
             }),
+            unblendable: (formats.iter().chain(shadow_formats.iter().flatten()))
+                .copied()
+                .filter(|&f| {
+                    gpu.adapter_formats
+                        && !(adapter.get_texture_format_features(f).flags)
+                            .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+                })
+                .collect(),
             rgb,
             packed,
             released: std::cell::Cell::new(("", 0)),
@@ -2980,9 +3061,11 @@ impl PackPost {
         let mut kind = 0;
         let entity_passes = programs.map(|p| {
             // The entity program draws the boats, and their water patches (`Draw::water_mask`);
-            // the beam program the beams' cores, and their glow (`Draw::beam_glow`).
+            // the beam program the beams' cores, and their glow (`Draw::no_depth_write`); the
+            // block program block entities, and banner patterns after them.
             extra_next.set(match kind {
                 super::pack_entities::ENTITY => ExtraPipeline::WaterMask,
+                super::pack_entities::BLOCK => ExtraPipeline::TranslucentPart,
                 super::pack_entities::BEAM => ExtraPipeline::NoDepthWrite,
                 _ => ExtraPipeline::None,
             });
@@ -3583,6 +3666,7 @@ impl PackPost {
             },
             buffers,
             indices,
+            geometry_indices: GeometryIndicesCache::default(),
             shadow_culling: post.shadow_culling,
             gpu,
             zeros: None,
@@ -4225,7 +4309,7 @@ impl PackPost {
                 .as_ref()
                 .filter(|_| pass.geometry > 0)
                 .map(|indices| (pass.geometry, indices));
-            draw(&mut rp, list, &page, geometry);
+            draw(&mut rp, list, &page, geometry, &mut self.geometry_indices);
         }
         if !pass.group.shadow() {
             self.mips_valid &= !pass.written;
@@ -4267,12 +4351,13 @@ impl PackPost {
             let mut draws = geometry
                 .draws
                 .iter()
-                .filter(|d| d.pack && d.program == program && !d.water_mask && !d.beam_glow)
+                .filter(|d| d.pack && d.program == program && !d.water_mask && !d.no_depth_write)
                 .peekable();
             // The beams' glow after their cores, without depth writes: what lies behind it
-            // still draws later, and the core keeps its depth (`RenderTypes.beaconBeam`).
+            // still draws later, and the core keeps its depth (`RenderTypes.beaconBeam`). Banner
+            // patterns likewise after the flags (`RenderTypes.bannerPattern`).
             let glows: Vec<_> = (geometry.draws.iter())
-                .filter(|d| d.pack && d.program == program && d.beam_glow)
+                .filter(|d| d.pack && d.program == program && d.no_depth_write)
                 .collect();
             let masks: Vec<_> = (geometry.draws.iter())
                 .filter(|d| d.pack && d.program == program && d.water_mask)
@@ -4677,6 +4762,17 @@ impl PackPost {
     /// The pack's `sunPathRotation` in degrees: how far it turns the sky's bodies' path.
     pub fn sun_path_rotation(&self) -> f32 {
         self.uniforms.shadow.sun_path_rotation
+    }
+
+    /// `depthtex0` as the last frame left it: GL's rows and depth (`pack_primitives`).
+    pub fn depth_texture(&self) -> Option<&wgpu::Texture> {
+        self.targets.as_ref().map(|t| &t.depth_texture)
+    }
+
+    /// Whether `depthtex0` holds the scene's depth. A pack that draws no geometry and reads
+    /// no depth never writes it.
+    pub fn writes_depth(&self) -> bool {
+        self.blit_depth
     }
 
     /// Whether the pack draws the first-person hand itself.
@@ -6012,6 +6108,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             packed: [None; BUFFERS],
             released: std::cell::Cell::new(("", 0)),
@@ -6105,6 +6202,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             released: std::cell::Cell::new(("", 0)),
             stand_ins: &stand_ins,
@@ -6185,6 +6283,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             packed: [None; BUFFERS],
             released: std::cell::Cell::new(("", 0)),
@@ -6330,6 +6429,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             packed: [None; BUFFERS],
             released: std::cell::Cell::new(("", 0)),
@@ -6639,7 +6739,7 @@ mod tests {
             })
         };
         // The beam program's own pipeline writes depth (the core); its `no_depth_write` one
-        // (the glow, `Draw::beam_glow`) does not.
+        // (the glow, `Draw::no_depth_write`) does not.
         let beam_far = make_pipeline("vs_beam_far", true);
         let water_near = make_pipeline("vs_water_near", true);
         let core_near = make_pipeline("vs_core_near", true);

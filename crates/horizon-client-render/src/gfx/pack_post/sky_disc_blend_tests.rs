@@ -65,7 +65,7 @@ fn picture(gpu: &Gpu, blend: &str) -> Vec<[u8; 4]> {
     let mut frame = fixture_frame(&hud);
     frame.title = false;
     frame.skybox = true;
-    gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {})
+    gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {})
 }
 
 /// The top four rows see the sky disc (sky_depth_tests); final repeats them in rows 8 to 11.

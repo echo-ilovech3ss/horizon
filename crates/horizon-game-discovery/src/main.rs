@@ -138,6 +138,10 @@ fn manifest_include(
             _ => return Ok(None),
         }
     }
+    // Windows canonical paths use a verbatim prefix, which requires backslash separators.
+    if cfg!(windows) {
+        path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    }
     Ok(Some(path))
 }
 

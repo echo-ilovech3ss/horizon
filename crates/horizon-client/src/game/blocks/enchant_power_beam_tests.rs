@@ -78,7 +78,7 @@ pub(in crate::game) fn enchant_particles(game: &Game<'_>) -> usize {
         ultrawarm: false,
     };
     for _ in 0..4096 {
-        animate_tick(game.res.animate(), &mut engine, &ctx, TABLE);
+        animate_tick(game.res.animate(), &mut engine, &ctx, TABLE, None);
     }
     engine
         .created_requests

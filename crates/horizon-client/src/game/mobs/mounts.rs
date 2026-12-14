@@ -249,7 +249,7 @@ impl Game<'_> {
     fn interact_steerable(&mut self, index: usize, item: &str) -> bool {
         let held = self.held().cloned();
         let m = &mut self.mobs[index];
-        if m.is_baby() || !m.alive() || Some(m.id) == self.riding {
+        if m.is_baby() || !m.alive() {
             return false;
         }
         let at = m.center();
@@ -275,21 +275,18 @@ impl Game<'_> {
             return true;
         }
         // Pig.mobInteract: held food goes to Animal.mobInteract, not a ride.
-        let food = m.kind.food.iter().any(|f| f.as_str() == item);
-        if !m.extra.saddled() || food || self.keys.held(Action::Sneak) {
+        let (id, species, eye_in_lava) = (m.id, m.species(), m.fluids.eye_in_lava);
+        if !m.extra.saddled()
+            || m.kind.food.iter().any(|f| f.as_str() == item)
+            || self.keys.held(Action::Sneak)
+            || Some(id) == self.riding
+            || self.mount_passenger_count(id) >= Self::mount_capacity(species)
+        {
             return false;
         }
         // `Strider.canAddPassenger`: a strider whose eyes are in lava has no
         // seat, though the click still counts as used.
-        if m.species() == Species::Strider && m.fluids.eye_in_lava {
-            return true;
-        }
-        let id = m.id;
-        let species = m.species();
-        if self.mount_passenger_count(id) >= Self::mount_capacity(species) {
-            return false;
-        }
-        if !self.native_may_board(id) {
+        if (species == Species::Strider && eye_in_lava) || !self.native_may_board(id) {
             return true;
         }
         self.start_riding(id);
@@ -555,18 +552,23 @@ impl Game<'_> {
         let Some((index, loved)) = self.animal_love_decision(index, eligible) else {
             return true;
         };
+        let cause = self.acting_player_uuid();
         let m = &mut self.mobs[index];
         let loved = loved && m.extra.tame;
         let mut used = eligible;
         if loved {
             m.extra.in_love = 600;
             m.extra.love_player = true;
+            // Animal.setInLove: the feeder, saved as LoveCause.
+            m.extra.love_cause = Some(cause);
         }
         if m.health < m.attrs.max_health && heal > 0.0 {
             m.heal(&self.loop_context, heal);
             used = true;
         }
-        if m.is_baby() && age_up > 0 && !m.extra.age_locked {
+        if age_up > 0 && horizon_client::mobs::ai::can_age_up(m) {
+            // `canAgeUp` (false for skeleton and zombie horses) gates the
+            // age write, as Camel.handleEating's own check does.
             // AbstractHorse.handleEating (Camel's too): the HAPPY_VILLAGER's
             // `getRandomX(1.0)`, `getRandomY() + 0.5` and `getRandomZ(1.0)`
             // each draw a double from the mount's own random before it ages
@@ -1027,6 +1029,17 @@ impl Game<'_> {
                     if let Some(conn) = rider {
                         self.as_guest(conn, |g| g.dismount_mount());
                     }
+                }
+                // `ejectPassengers`: a mob passenger gets off too, including
+                // one retained off level (its mount link survives in
+                // `persist.off_level` and `dismount_mob` resolves it there).
+                let riders: Vec<u32> = self
+                    .mob_objects()
+                    .filter(|m| m.extra.mount == Some(mob) && !m.removed)
+                    .map(|m| m.id)
+                    .collect();
+                for rider in riders {
+                    self.dismount_mob(rider);
                 }
                 // RunAroundLikeCrazyGoal.tick: entity event 6, smoke.
                 self.mob_event_particles(mob, 6);
@@ -2179,6 +2192,38 @@ mod tests {
         assert_eq!(game.mobs[0].extra.age, -23800, "camel cactus ages 10 s");
     }
 
+    /// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false`, so
+    /// `handleEating`'s age write never ages a baby undead horse: a hurt
+    /// baby skeleton horse fed wheat and a hurt baby zombie horse fed a red
+    /// mushroom still heal, but stay babies at their starting age. A baby
+    /// horse fed the same way grows.
+    #[test]
+    #[ignore = "daily"]
+    fn feeding_a_baby_undead_horse_never_ages_it_up() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        for (kind, item, heal) in [
+            ("minecraft:skeleton_horse", "minecraft:wheat", 2.0),
+            ("minecraft:zombie_horse", "minecraft:red_mushroom", 3.0),
+        ] {
+            mount(&mut game, kind, 1, [1.5, 64.0, -2.5], 7);
+            game.mobs[0].extra.age = -24000;
+            game.mobs[0].health = game.mobs[0].attrs.max_health - 5.0;
+            let hurt = game.mobs[0].health;
+            assert!(game.feed_mount(0, item), "{kind} eats {item}");
+            assert_eq!(game.mobs[0].health, hurt + heal, "{kind} still heals");
+            assert_eq!(game.mobs[0].extra.age, -24000, "{kind} does not age");
+            assert!(game.mobs[0].is_baby(), "{kind} stays a baby");
+        }
+
+        mount(&mut game, "minecraft:horse", 2, [0.5, 64.0, 0.5], 11);
+        game.mobs[0].extra.age = -24000;
+        assert!(game.feed_mount(0, "minecraft:wheat"), "wheat is horse food");
+        assert_eq!(game.mobs[0].extra.age, -23600, "a baby horse ages by 20 s");
+    }
+
     /// Clicks `item` on mob 0 and collects its sounds and game events.
     fn equip(game: &mut Game<'_>, item: &str) -> (bool, Shown) {
         game.inventory[game.selected] = Some(ItemStack::new(item, 2));
@@ -2277,6 +2322,99 @@ mod tests {
             game.mobs[0].random.clone().next_float(),
             horizon_core::random::LegacyRandom::new(13).next_float(),
             "the mount's own random drew nothing"
+        );
+    }
+
+    /// `AbstractChestedHorse.mobInteract`: a baby llama while either hand
+    /// holds a golden dandelion skips `fedFood` (and anger/chest) and goes
+    /// to `Animal.mobInteract`: wheat in the acting hand is used up and the
+    /// baby ages by a tenth of the time left (120 s at -24000, forced),
+    /// with no temper, heal or sound -- the same wheat without the
+    /// dandelion goes through `handleEating` (+10 s). An age-locked baby
+    /// cannot age up, so the guarded wheat passes; a guarded chest is
+    /// never equipped; and a golden dandelion in the main hand during the
+    /// 40-tick age-lock cooldown does not make an untamed baby mad.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guarded_baby_llama_ages_through_animal_and_is_not_made_mad() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        mount(&mut game, "minecraft:llama", 1, [0.5, 64.0, 0.5], 9);
+        game.mobs[0].extra.age = -24000;
+        game.offhand = Some(ItemStack::new("minecraft:golden_dandelion", 1));
+        let (used, shown) = equip(&mut game, "minecraft:wheat");
+        assert!(
+            used,
+            "offhand dandelion: Animal still feeds the guarded baby: {shown:?}"
+        );
+        assert_eq!(
+            game.mobs[0].extra.age, -21600,
+            "a tenth of the 1200 s left: ageUp(120, forced)"
+        );
+        assert_eq!(game.mobs[0].extra.forced_age, 2400, "the forced delta");
+        assert_eq!(game.mobs[0].extra.forced_age_timer, 40);
+        assert_eq!(equine::temper(&game.mobs[0]), 0, "no fedFood temper");
+        assert!(!game.mobs[0].extra.chested, "no chest");
+        assert_eq!(game.riding, None, "nobody is seated");
+        assert!(shown.sounds.is_empty(), "no eating sound: {shown:?}");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(1),
+            "one wheat is used up"
+        );
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.forced_age = 0;
+        game.mobs[0].extra.forced_age_timer = 0;
+        game.offhand = None;
+        let (used, _) = equip(&mut game, "minecraft:wheat");
+        assert!(used, "without the dandelion the baby eats the wheat");
+        assert_eq!(game.mobs[0].extra.age, -23800, "wheat ages a llama by 10 s");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(1),
+            "one wheat is consumed"
+        );
+
+        // An age-locked baby cannot age up: the guarded wheat passes.
+        mount(&mut game, "minecraft:llama", 2, [2.5, 64.0, 2.5], 13);
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.age_locked = true;
+        game.offhand = Some(ItemStack::new("minecraft:golden_dandelion", 1));
+        let (used, shown) = equip(&mut game, "minecraft:wheat");
+        assert!(!used, "a locked baby ages not at all: {shown:?}");
+        assert_eq!(game.mobs[0].extra.age, -24000);
+        assert_eq!(game.mobs[0].extra.forced_age, 0);
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(2),
+            "the wheat is kept"
+        );
+
+        // A guarded baby clicked with a chest is never chested.
+        mount(&mut game, "minecraft:llama", 3, [4.5, 64.0, 4.5], 17);
+        game.mobs[0].extra.age = -24000;
+        let (used, _) = equip(&mut game, "minecraft:chest");
+        assert!(!used, "the chest branch is skipped too");
+        assert!(!game.mobs[0].extra.chested, "no chest is equipped");
+
+        mount(&mut game, "minecraft:llama", 4, [6.5, 64.0, 6.5], 13);
+        game.offhand = None;
+        game.mobs[0].extra.tame = false;
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.age_lock_particle_timer = 40;
+        let (used, shown) = equip(&mut game, "minecraft:golden_dandelion");
+        assert!(
+            !used,
+            "a cooldown dandelion takes the super path, not the mad branch: {shown:?}"
+        );
+        assert!(shown.sounds.is_empty(), "no angry sound: {shown:?}");
+        assert_eq!(game.riding, None, "nobody is seated");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(2),
+            "the dandelion is kept"
         );
     }
 

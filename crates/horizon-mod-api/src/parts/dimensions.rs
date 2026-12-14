@@ -37,6 +37,33 @@ impl PartRegistrar {
 }
 
 impl DimensionsRegistrar for PartRegistrar {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_preset_spawn_center(&mut self, name: &str, provider: Arc<dyn crate::PresetSpawnCenter>) {
+        let id = match self.owned_declaration_id(name) {
+            Ok(id) => id,
+            Err(reason) => {
+                self.refused.push(reason);
+                return;
+            }
+        };
+        if !valid_level_id(&id) || id.starts_with("minecraft:") {
+            self.refused.push(format!(
+                "{} registered a spawn center for invalid or vanilla world preset {id:?}",
+                self.mod_id
+            ));
+        } else if self
+            .preset_spawn_centers
+            .iter()
+            .any(|(preset, _)| **preset == *id)
+        {
+            self.refused.push(format!(
+                "{} registered a spawn center for world preset {id} twice",
+                self.mod_id
+            ));
+        } else {
+            self.preset_spawn_centers.push((id.into(), provider));
+        }
+    }
     fn add_dimension(&mut self, name: &str, settings: crate::DimensionSettings) {
         let id = match self.owned_declaration_id(name) {
             Ok(id) => id,
@@ -170,7 +197,12 @@ impl DimensionsRegistrar for PartRegistrar {
                  digits and _ . - with / between segments, none empty, `.` or `..`",
                 self.mod_id
             ))
-        } else if self.biome_sources.iter().any(|s| *s.id == *id) {
+        } else if self.biome_sources.iter().any(|s| *s.id == *id)
+            || self
+                .biome_mapper_types
+                .iter()
+                .any(|mapper| *mapper.id == *id)
+        {
             Some(format!(
                 "{} registered biome source {id} twice",
                 self.mod_id
@@ -192,6 +224,37 @@ impl DimensionsRegistrar for PartRegistrar {
             biomes,
             source,
         });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_biome_mapper_type(&mut self, name: &str, mapper_type: Arc<dyn crate::BiomeMapperType>) {
+        let id = match self.owned_declaration_id(name) {
+            Ok(id) => id,
+            Err(reason) => {
+                self.refused.push(reason);
+                return;
+            }
+        };
+        if !valid_level_id(&id) {
+            self.refused.push(format!(
+                "{} registered biome mapper type {id:?}, whose name is not a valid resource id",
+                self.mod_id
+            ));
+        } else if self.biome_sources.iter().any(|source| *source.id == *id)
+            || self
+                .biome_mapper_types
+                .iter()
+                .any(|mapper| *mapper.id == *id)
+        {
+            self.refused.push(format!(
+                "{} registered biome mapper type {id} with an already registered biome source id",
+                self.mod_id
+            ));
+        } else {
+            self.biome_mapper_types.push(BiomeMapperTypeInfo {
+                id: id.into(),
+                mapper_type,
+            });
+        }
     }
     fn add_density_function_type(
         &mut self,
@@ -270,6 +333,14 @@ impl FeaturesRegistrar for PartRegistrar {
         } else if let Err(error) = schema {
             Some(format!(
                 "{} registered feature type {id} with an invalid config schema: {error:?}",
+                self.mod_id
+            ))
+        } else if config.iter().any(|field| field.name == "type") {
+            // The feature JSON's `"type"` key names the feature type itself, and the game drops
+            // it before reading the config, so a field by that name could never be set.
+            Some(format!(
+                "{} registered feature type {id} with a config field named \"type\", which \
+                 feature JSON uses for the type's own id",
                 self.mod_id
             ))
         } else {

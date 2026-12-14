@@ -299,16 +299,53 @@ impl QuietBox {
     }
 }
 
+thread_local! {
+    static INSIDE_HITS_POOL: std::cell::RefCell<Vec<Vec<(i32, BlockPos, BlockStateId)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PooledHits(Vec<(i32, BlockPos, BlockStateId)>);
+
+impl PooledHits {
+    fn take() -> Self {
+        let mut hits = INSIDE_HITS_POOL.with(|pool| {
+            pool.try_borrow_mut()
+                .ok()
+                .and_then(|mut p| p.pop())
+                .unwrap_or_default()
+        });
+        hits.clear();
+        Self(hits)
+    }
+}
+
+impl Drop for PooledHits {
+    fn drop(&mut self) {
+        let mut hits = std::mem::take(&mut self.0);
+        hits.clear();
+        if hits.capacity() > 0 && hits.capacity() <= 1024 {
+            INSIDE_HITS_POOL.with(|pool| {
+                if let Ok(mut p) = pool.try_borrow_mut()
+                    && p.len() < 4
+                {
+                    p.push(hits);
+                }
+            });
+        }
+    }
+}
+
 /// The cells of the box `deflated` swept from `from` to `to` (the collecting half of `Entity.checkInsideBlocks`).
-fn collect_inside_blocks<W: InsideWalk>(
+fn collect_inside_blocks_into<W: InsideWalk>(
     walk: &W,
     from: horizon_core::geometry::Vec3,
     to: horizon_core::geometry::Vec3,
     deflated: horizon_core::geometry::Aabb,
     max_iterations: i32,
-) -> Collected {
+    hits: &mut Vec<(i32, BlockPos, BlockStateId)>,
+) -> i32 {
+    hits.clear();
     let mut iterations = 0;
-    let mut hits: Vec<(i32, BlockPos, BlockStateId)> = Vec::new();
     let _ = horizon_core::geometry::sweep_intersected_blocks(
         from,
         to,
@@ -326,6 +363,19 @@ fn collect_inside_blocks<W: InsideWalk>(
             true
         },
     );
+    iterations
+}
+
+fn collect_inside_blocks<W: InsideWalk>(
+    walk: &W,
+    from: horizon_core::geometry::Vec3,
+    to: horizon_core::geometry::Vec3,
+    deflated: horizon_core::geometry::Aabb,
+    max_iterations: i32,
+) -> Collected {
+    let mut hits = Vec::new();
+    let iterations =
+        collect_inside_blocks_into(walk, from, to, deflated, max_iterations, &mut hits);
     Collected { iterations, hits }
 }
 
@@ -371,8 +421,11 @@ pub fn sweep_inside_blocks_shared<W: InsideWalk>(
     // precise.
     let far = 0.999_990_000_000_252_6_f64;
     let moved_far = from.distance_squared(to) > far * far;
-    let found = match share {
-        Share::Off => collect_inside_blocks(&*walk, from, to, deflated, max_iterations),
+    let mut pooled = PooledHits::take();
+    let iterations = match share {
+        Share::Off => {
+            collect_inside_blocks_into(&*walk, from, to, deflated, max_iterations, &mut pooled.0)
+        }
         Share::Record(kept) => {
             let found = collect_inside_blocks(&*walk, from, to, deflated, max_iterations);
             if let Some(stamp) = walk.world_stamp() {
@@ -386,7 +439,8 @@ pub fn sweep_inside_blocks_shared<W: InsideWalk>(
                     found: found.clone(),
                 });
             }
-            found
+            pooled.0 = found.hits;
+            found.iterations
         }
         Share::Replay { kept, next } => {
             let at = *next;
@@ -428,14 +482,21 @@ pub fn sweep_inside_blocks_shared<W: InsideWalk>(
                         collect_inside_blocks(&*walk, from, to, deflated, max_iterations),
                         "the shared inside walk disagrees with a new one"
                     );
-                    found
+                    pooled.0 = found.hits;
+                    found.iterations
                 }
-                None => collect_inside_blocks(&*walk, from, to, deflated, max_iterations),
+                None => collect_inside_blocks_into(
+                    &*walk,
+                    from,
+                    to,
+                    deflated,
+                    max_iterations,
+                    &mut pooled.0,
+                ),
             }
         }
     };
-    let iterations = found.iterations;
-    for (step, p, state) in found.hits {
+    for &(step, p, state) in &pooled.0 {
         let shape = walk.inside_shape(state, p);
         let inside_block = match shape {
             InsideShape::Full => true,
@@ -508,7 +569,7 @@ pub fn sweep_movement_segments<E>(
     let mut budget = 16;
     match movement.original {
         Some(original) if delta.length_squared() > 0.0 => {
-            for axis in Axis::step_order(original) {
+            for axis in original.step_order() {
                 let step = delta.component(axis);
                 if step != 0.0 {
                     let to = from.relative(

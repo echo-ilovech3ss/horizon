@@ -10,7 +10,7 @@ use super::{
 };
 use horizon_core::geometry::trig::Mth;
 use horizon_core::geometry::{Aabb, Vec3};
-use horizon_core::random::RandomSource;
+use horizon_core::random::{LegacyRandom, RandomSource};
 use horizon_world::native_load_context::LoopContext;
 use std::collections::HashMap;
 
@@ -478,10 +478,18 @@ impl Goal for RandomSitting {
         }
     }
 }
+/// `Mob.clampHeadRotationToBody` with `Camel.getMaxHeadYRot` (30 degrees):
+/// the head turns no further around than that from the body.
+fn clamp_head(m: &mut Mob) {
+    m.head_yaw = super::control::rotate_if_necessary(m.head_yaw, m.body_yaw, 30.0);
+}
 /// `Camel.tick`: the dash clock, water stands it up; keyframe states. The
 /// move that stops a sitting camel lives in `Mob::travel` (`Camel.travel`).
 pub fn ai_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    if m.extra.flag2 && m.extra.anim_ticks < 50 && (m.on_ground || m.fluids.in_water) {
+    if m.extra.flag2
+        && m.extra.anim_ticks < 50
+        && (m.on_ground || m.fluids.in_water || m.fluids.in_lava || m.extra.mount.is_some())
+    {
         m.extra.flag2 = false;
     }
     if m.extra.anim_ticks > 0 {
@@ -490,10 +498,13 @@ pub fn ai_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
             sound(m, voice(m, 2), events);
         }
     }
+    if refuse_to_move(m) {
+        clamp_head(m);
+    }
     if sitting(m) && m.fluids.in_water {
         stand_up_instantly(m, events);
     }
-    animation_states(m, pose_time(m), sitting(m));
+    animation_states(m, pose_time(m), sitting(m), false);
 }
 /// `Camel.tick` on a client that is not the server: the dash cooldown, which
 /// the dash flag starts, and the keyframe states from the synced pose tick.
@@ -504,7 +515,10 @@ pub fn client_tick(m: &mut Mob, game_time: i64) {
     let (pose_time, sitting) = client_pose(m, game_time);
     m.extra.camel_sitting = sitting;
     m.extra.egg_time = (i64::from(m.age) - pose_time) as i32;
-    animation_states(m, pose_time, sitting);
+    animation_states(m, pose_time, sitting, true);
+    if refuse_to_move(m) {
+        clamp_head(m);
+    }
 }
 /// `Camel.onSyncedDataUpdated(DASH)`: a dash starts the cooldown unless it
 /// runs. Not on the first tick.
@@ -515,10 +529,19 @@ pub fn set_dashing(m: &mut Mob, dashing: bool) {
     m.extra.flag2 = dashing;
 }
 /// `Camel.setupAnimationStates` for a pose time and whether it sits.
-fn animation_states(m: &mut Mob, pose_time: i64, sitting: bool) {
+/// `client` is vanilla's `level().isClientSide()` gate on the idle timeout
+/// draw: only a client copy draws it from its entity random, so the server
+/// copy resets the timer from a throwaway random instead of advancing the
+/// entity random stream every 80 to 120 ticks.
+fn animation_states(m: &mut Mob, pose_time: i64, sitting: bool, client: bool) {
     let age = m.age as f32;
     if m.extra.ints[0] <= 0 {
-        m.extra.ints[0] = m.random.next_int_bound(40).unwrap_or(0) + 80;
+        m.extra.ints[0] = if client {
+            m.random.next_int_bound(40).unwrap_or(0) + 80
+        } else {
+            let mut r = LegacyRandom::new(i64::from(m.id) ^ i64::from(m.age));
+            r.next_int_bound(40).unwrap_or(0) + 80
+        };
         m.anim.states[3].start(age);
     } else {
         m.extra.ints[0] -= 1;
@@ -778,6 +801,81 @@ mod tests {
         assert!(m.outbox.is_empty(), "a spawn is not an entity action");
         stand_up_instantly(&mut m, &mut Vec::new());
         assert!(!refuse_to_move(&m));
+    }
+
+    /// `Camel.tick`: the dash ends once the cooldown drops under 50 while
+    /// the camel is on the ground, in liquid (water or lava), or a passenger
+    /// of another vehicle; airborne and dry it runs on.
+    #[test]
+    fn the_dash_ends_in_liquid_or_as_a_passenger() {
+        let mut m = camel();
+        let dash = |m: &mut Mob| {
+            m.extra.flag2 = true;
+            m.extra.anim_ticks = 49;
+            ai_step(m, &mut Vec::new());
+            m.extra.flag2
+        };
+        assert!(dash(&mut m), "airborne and dry, the dash runs on");
+        m.fluids.in_lava = true;
+        assert!(!dash(&mut m), "in lava the dash ends");
+        m.fluids.in_lava = false;
+        m.fluids.in_water = true;
+        assert!(!dash(&mut m), "in water the dash ends");
+        m.fluids.in_water = false;
+        m.extra.mount = Some(9);
+        assert!(!dash(&mut m), "as a passenger the dash ends");
+        m.extra.mount = None;
+        m.extra.flag2 = true;
+        m.extra.anim_ticks = 50;
+        m.fluids.in_lava = true;
+        ai_step(&mut m, &mut Vec::new());
+        assert!(m.extra.flag2, "at 50 the dash has not run down yet");
+    }
+
+    /// `Camel.tick` with `refuseToMove`: the head is clamped to the body's
+    /// ±30 degrees (`Camel.getMaxHeadYRot`) while sitting, and a standing
+    /// camel's head is left alone.
+    #[test]
+    fn a_sitting_camels_head_stays_within_thirty_degrees_of_its_body() {
+        let mut m = camel();
+        m.extra.camel_sitting = true;
+        m.body_yaw = 0.0;
+        m.head_yaw = 80.0;
+        ai_step(&mut m, &mut Vec::new());
+        assert_eq!(m.head_yaw, 30.0);
+        m.head_yaw = -80.0;
+        ai_step(&mut m, &mut Vec::new());
+        assert_eq!(m.head_yaw, -30.0);
+        m.extra.camel_sitting = false;
+        m.extra.egg_time = (i64::from(m.age) - 100) as i32;
+        m.head_yaw = 80.0;
+        ai_step(&mut m, &mut Vec::new());
+        assert_eq!(m.head_yaw, 80.0, "standing, the head is free");
+    }
+
+    /// `Camel.tick` runs `setupAnimationStates` only on a client
+    /// (`level().isClientSide()`): the server copy resets the idle timer
+    /// without drawing its entity random, the client copy draws as vanilla.
+    #[test]
+    fn only_a_client_camel_draws_for_its_idle_animation() {
+        let mut m = camel();
+        m.extra.ints[0] = 0;
+        let mut expected = m.random.clone();
+        ai_step(&mut m, &mut Vec::new());
+        assert_eq!(m.random.next_int(), expected.next_int(), "server: no draw");
+        assert!((80..120).contains(&m.extra.ints[0]), "{}", m.extra.ints[0]);
+        assert!(m.anim.states[3].started.is_some(), "the idle pose starts");
+
+        m.extra.ints[0] = 0;
+        let mut expected = m.random.clone();
+        client_tick(&mut m, 1000);
+        expected.next_int_bound(40).unwrap();
+        assert_eq!(
+            m.random.next_int(),
+            expected.next_int(),
+            "client: one nextInt(40) draw"
+        );
+        assert!((80..120).contains(&m.extra.ints[0]), "{}", m.extra.ints[0]);
     }
 
     #[test]

@@ -146,6 +146,7 @@ fn config_validation_and_disabled_loader_do_not_touch_disk() {
     for (section, message) in [
         ("mode = \"enforce\"", "use \"alert\""),
         ("instance = 4096", "0 to 4095"),
+        ("alert_level = 5", "0 to 4"),
         ("unknown = true", "unknown field"),
         ("flush_ms = 0", "above zero"),
         ("log = \"../outside.log\"", "inside the server folder"),
@@ -155,6 +156,13 @@ fn config_validation_and_disabled_loader_do_not_touch_disk() {
             &scratch.world(),
         );
         assert!(matches!(loaded, Loaded::Error(err) if err.contains(message)));
+    }
+    for level in [0, 4] {
+        let parsed = parse_section(&format!(
+            "[antidupe]\nenabled = true\nalert_level = {level}"
+        ))
+        .unwrap();
+        assert_eq!(parsed.alert_level, level);
     }
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
 }
@@ -206,6 +214,38 @@ fn resurrected_terminal_and_compacted_ids_alert() {
     let alert = assert_alert(&*ledger, id, AlertKind::Resurrection);
     assert!(alert.detail.contains("unknown"));
     assert!(!alert.post_crash);
+}
+
+/// A stack pre-generated before the ledger knew it is re-censused at every sweep: in alert
+/// mode the same unknown ID at the same home alerts once, not at every tick. At another
+/// home it is a new finding and alerts again.
+#[test]
+fn an_unknown_id_at_the_same_home_alerts_once_in_alert_mode() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let item = [totem(id, slot(1, 0))];
+    view(&*ledger, 1, Pass::Load, 1, &item);
+    assert_eq!(
+        ledger.transaction(&transaction(2, &item, &[])),
+        Verdict::Allow
+    );
+    ledger.flush(Flush::Shutdown);
+    drop(ledger);
+
+    // The checkpoint compacted the ended ID: it is now only previously observed.
+    let ledger = scratch.ledger();
+    view(&*ledger, 3, Pass::Load, 1, &item);
+    let alert = assert_alert(&*ledger, id, AlertKind::Resurrection);
+    assert!(alert.detail.contains("unknown"), "{alert:?}");
+    assert!(!alert.post_crash);
+    for (tick, pass) in [(4, Pass::Load), (5, Pass::Save), (6, Pass::Load)] {
+        view(&*ledger, tick, pass, 1, &item);
+        assert!(drain(&*ledger).is_empty(), "tick {tick} re-alerted");
+    }
+    view(&*ledger, 7, Pass::Load, 2, &[totem(id, slot(2, 0))]);
+    let alert = assert_alert(&*ledger, id, AlertKind::Resurrection);
+    assert!(alert.detail.contains("unknown"), "{alert:?}");
 }
 
 #[test]
@@ -1206,7 +1246,7 @@ fn watched_only_seal_replays_after_a_phase_one_wal_batch() {
     let updated = RecordKind::Seal {
         place: place.clone(),
         ids: HashSet::new(),
-        watched: Some(watched),
+        watched: Some(std::sync::Arc::new(watched)),
         vehicles: Default::default(),
     };
     writer.append(1, vec![legacy]).unwrap();
@@ -3878,6 +3918,67 @@ fn two_live_copies_of_a_stack_the_crash_gave_back_are_the_crash() {
         );
         after.flush(Flush::Shutdown);
     }
+}
+
+/// Ticks start again from 0 in each process. Gear an earlier run saw go missing late in its run
+/// is retired an hour into the next run, not only once the next run's clock passes the earlier's.
+#[test]
+fn gear_missing_before_a_restart_is_retired_an_hour_into_the_next_run() {
+    let scratch = Scratch::new();
+    let status = |ledger: &dyn Sink| {
+        ledger
+            .query(0, &horizon_core::provenance::Query::Status)
+            .lines[0]
+            .clone()
+    };
+    let census = |ledger: &dyn Sink, tick, held: &[Held]| {
+        ledger.census(&Census {
+            tick,
+            pass: Pass::Save,
+            place: Place::EntityChunk {
+                dim: 0,
+                cx: 0,
+                cz: 0,
+            },
+            held,
+        });
+    };
+    {
+        let ledger = scratch.ledger();
+        let gone = ledger.reserve(1).start;
+        census(
+            &*ledger,
+            500_000,
+            &[totem(gone, Location::Entity { uuid: 9, slot: 0 })],
+        );
+        census(&*ledger, 500_010, &[]);
+        assert!(
+            status(&*ledger).contains("missing=1"),
+            "{}",
+            status(&*ledger)
+        );
+        ledger.flush(Flush::Shutdown);
+    }
+    let ledger = scratch.ledger();
+    census(&*ledger, crate::ledger::LOST_AFTER - 1, &[]);
+    ledger.flush(Flush::Save);
+    assert!(
+        status(&*ledger).contains("missing=1"),
+        "{}",
+        status(&*ledger)
+    );
+    census(&*ledger, crate::ledger::LOST_AFTER, &[]);
+    ledger.flush(Flush::Save);
+    assert!(
+        status(&*ledger).contains("missing=0"),
+        "{}",
+        status(&*ledger)
+    );
+    assert!(
+        status(&*ledger).contains("terminal=1"),
+        "{}",
+        status(&*ledger)
+    );
 }
 
 /// A mob's gear seen in its entity chunk's save, then gone from that chunk's next save (the mob

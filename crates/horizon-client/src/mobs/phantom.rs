@@ -45,14 +45,25 @@ pub fn set_size(m: &mut Mob, size: i32) {
         set_base(m, Attr::AttackDamage, f64::from(6 + size));
     }
 }
-fn can_attack(w: &MobWorld) -> bool {
-    w.selected_player()
-        .is_some_and(|p| p.alive && !p.creative && !p.spectator)
+/// `TargetingConditions.DEFAULT.test(level, phantom, player)` without the
+/// line-of-sight test: combat targeting asks `Mob.canAttack` — Peaceful
+/// refuses a player, and `Player.canBeSeenAsEnemy` is `!invulnerable &&
+/// alive && !spectator` — and refuses an ally (`isAlliedTo`). There is no
+/// creative-mode check: a creative player is refused only while its
+/// invulnerable ability is on.
+fn can_attack(m: &Mob, w: &MobWorld) -> bool {
+    w.selected_player().is_some_and(|p| {
+        p.alive
+            && !p.spectator
+            && !p.invulnerable
+            && w.difficulty.base != 0
+            && !crate::scoreboard::teams_allied(w.teams.of(Who::Mob(m.id)), w.teams.of(Who::Player))
+    })
 }
 /// `Phantom.canAttack(level, player, TargetingConditions.DEFAULT)`: as above,
 /// and in sight (`Sensing.hasLineOfSight`), so a roof or a wall hides the player.
 fn can_attack_seen(m: &mut Mob, w: &MobWorld) -> bool {
-    can_attack(w) && m.sees(w, Who::Player)
+    can_attack(m, w) && m.sees(w, Who::Player)
 }
 /// `PhantomAttackPlayerTargetGoal`: every three seconds, the player
 /// within 16 blocks across and 64 up or down.
@@ -134,12 +145,16 @@ impl Goal for AttackStrategy {
                 Self::anchor_above_target(m, cx);
                 self.next_sweep = reduced((8 + m.random.next_int_bound(4).unwrap_or(0)) * 20);
                 let pitch = 0.95 + m.random.next_float() * 0.1;
-                cx.events.push(MobEvent::Sound(
-                    "entity.phantom.swoop",
-                    m.center(),
-                    10.0,
-                    pitch,
-                ));
+                // `Phantom.this.playSound(PHANTOM_SWOOP, 10, pitch)`: the pitch
+                // draw happens, then nothing from a silent phantom.
+                if !m.silent {
+                    cx.events.push(MobEvent::Sound(
+                        "entity.phantom.swoop",
+                        m.center(),
+                        10.0,
+                        pitch,
+                    ));
+                }
             }
         }
     }
@@ -240,7 +255,13 @@ impl Goal for SweepAttack {
         m.ai.target.is_some() && m.extra.flag
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !can_attack(cx.w) || m.ai.target.is_none() || !m.extra.flag {
+        // `PhantomSweepAttackGoal.canContinueToUse`: the target alive and,
+        // for a player, neither spectator nor creative — the gamemode, not
+        // the invulnerable ability the targeting test above asks.
+        let player_ok =
+            cx.w.selected_player()
+                .is_some_and(|p| p.alive && !p.spectator && !p.creative);
+        if !player_ok || m.ai.target.is_none() || !m.extra.flag {
             return false;
         }
         if m.age > self.cat_search {
@@ -558,6 +579,140 @@ mod tests {
                         );
                     },
                 ),
+                "vanilla data is missing"
+            );
+        }
+    }
+
+    /// `TargetingConditions.DEFAULT.test` for the player: combat targeting
+    /// asks `Player.canBeSeenAsEnemy` (`!invulnerable`, alive, not a
+    /// spectator) and refuses an ally — never the creative gamemode itself.
+    /// A creative player whose invulnerable ability is off is attackable; an
+    /// allied one never is. The sweep goal keeps its own gamemode check.
+    #[test]
+    #[ignore = "daily"]
+    fn a_phantom_attacks_a_creative_player_only_while_not_invulnerable_or_allied() {
+        use crate::mobs::{Teams, world::with_test_world};
+        use crate::save::uuid_text;
+        use crate::scoreboard::Scoreboard;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let mut board = Scoreboard::default();
+        board.add_team("t");
+        board.add_to_team("Steve", "t");
+        board.add_to_team(&uuid_text([1, 2, 3, 4]), "t");
+        let team = board.players_team("Steve").expect("on team t");
+
+        // (creative, invulnerable, spectator, alive, allied, peaceful, attackable)
+        let cases: [(bool, bool, bool, bool, bool, bool, bool); 9] = [
+            (false, false, false, true, false, false, true),
+            (false, false, false, true, true, false, false),
+            (true, true, false, true, false, false, false),
+            (true, false, false, true, false, false, true),
+            (true, false, false, true, true, false, false),
+            (false, true, false, true, false, false, false),
+            (false, false, true, true, false, false, false),
+            (false, false, false, false, false, false, false),
+            (false, false, false, true, false, true, false),
+        ];
+        for (creative, invulnerable, spectator, alive, allied, peaceful, attackable) in cases {
+            assert!(
+                with_test_world(&[], |w, types| {
+                    let kind = Arc::new(types.types["minecraft:phantom"].clone());
+                    let m = Mob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
+                    let mut w = w.clone();
+                    let mut p = test_player(Vec3::new(0.5, 64.0, 0.5));
+                    p.creative = creative;
+                    p.invulnerable = invulnerable;
+                    p.spectator = spectator;
+                    p.alive = alive;
+                    w.player = Some(p);
+                    if peaceful {
+                        w.difficulty.base = 0;
+                    }
+                    if allied {
+                        w.teams = Arc::new(Teams {
+                            player: Some(team),
+                            mobs: HashMap::from([(1, team)]),
+                        });
+                    }
+                    assert_eq!(
+                        can_attack(&m, &w),
+                        attackable,
+                        "creative={creative} invulnerable={invulnerable} \
+                         spectator={spectator} alive={alive} allied={allied} \
+                         peaceful={peaceful}"
+                    );
+                }),
+                "vanilla data is missing"
+            );
+        }
+
+        // The generic tick path (`asValidTarget`) must not undo the creative
+        // acquisition on the next tick: a phantom keeps a creative,
+        // non-invulnerable player as its target (but still drops a spectator),
+        // while another mob still drops the creative player.
+        for (species, creative, spectator, kept) in [
+            ("minecraft:phantom", true, false, true),
+            ("minecraft:phantom", true, true, false),
+            ("minecraft:zombie", true, false, false),
+        ] {
+            assert!(
+                with_test_world(&[], |w, types| {
+                    let kind = Arc::new(types.types[species].clone());
+                    let mut m = Mob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
+                    m.ai.target = Some(Who::Player);
+                    let mut w = w.clone();
+                    let mut p = test_player(Vec3::new(0.5, 64.0, 0.5));
+                    p.creative = creative;
+                    p.spectator = spectator;
+                    w.player = Some(p);
+                    crate::mobs::ai::drop_invalid_player_target(&mut m, &w);
+                    assert_eq!(
+                        m.ai.target,
+                        kept.then_some(Who::Player),
+                        "{species} creative={creative} spectator={spectator}"
+                    );
+                }),
+                "vanilla data is missing"
+            );
+        }
+
+        // `PhantomSweepAttackGoal.canContinueToUse` asks the gamemode, not
+        // the ability: a creative player stops the sweep even with
+        // invulnerable off, and an invulnerable survival player does not.
+        for (creative, invulnerable, continues) in [(true, false, false), (false, true, true)] {
+            assert!(
+                with_test_world(&[], |w, types| {
+                    let kind = Arc::new(types.types["minecraft:phantom"].clone());
+                    let mut m = Mob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
+                    register(&mut m);
+                    m.ai.target = Some(Who::Player);
+                    m.extra.flag = true;
+                    let mut w = w.clone();
+                    let mut p = test_player(Vec3::new(0.5, 64.0, 0.5));
+                    p.creative = creative;
+                    p.invulnerable = invulnerable;
+                    w.player = Some(p);
+                    let mut sweep = SweepAttack {
+                        scared: false,
+                        cat_search: 0,
+                    };
+                    let mut events = Vec::new();
+                    let mut test_level = crate::health::TestLevel::new(0);
+                    let level = &mut test_level.level();
+                    let mut cx = Cx {
+                        w: &w,
+                        level,
+                        events: &mut events,
+                    };
+                    assert_eq!(
+                        sweep.can_continue(&mut m, &mut cx),
+                        continues,
+                        "creative={creative} invulnerable={invulnerable}"
+                    );
+                }),
                 "vanilla data is missing"
             );
         }

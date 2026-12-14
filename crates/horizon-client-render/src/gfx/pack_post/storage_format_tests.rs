@@ -90,7 +90,7 @@ fn an_rgba16_image_over_an_rgba16f_texture_is_stored_into() {
     );
     let mut frame = fixture_frame(&hud);
     frame.title = false;
-    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {});
+    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {});
     // (0.25, 0.5, 0.75) in eight bits.
     let p = pixels[0];
     assert!(

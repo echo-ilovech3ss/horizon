@@ -178,6 +178,7 @@ impl Game<'_> {
             let Some((index, loved)) = self.animal_love_decision(index, true) else {
                 return true;
             };
+            let cause = self.acting_player_uuid();
             let m = &mut self.mobs[index];
             let loved = loved && m.extra.tame;
             let sound = nautilus::eat_sound(m);
@@ -185,6 +186,8 @@ impl Game<'_> {
             if loved {
                 m.extra.in_love = 600;
                 m.extra.love_player = true;
+                // Animal.setInLove: the feeder, saved as LoveCause.
+                m.extra.love_cause = Some(cause);
                 self.love_cause.insert(id, self.lan_acting);
                 let kind = self.mobs[index].kind.id.clone();
                 self.native_entity_enter_love_mode(id, &kind, self.lan_acting_uuid);

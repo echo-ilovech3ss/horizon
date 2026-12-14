@@ -67,4 +67,48 @@ impl Game<'_> {
             ai.last_hurt_by_ref = None;
         }
     }
+    /// `NeutralMob.readPersistentAngerSaveData`: `setTarget(getLivingEntity(angry_at))`.
+    /// A saved `angry_at` UUID naming an entity now in the level (a mob, or
+    /// the player) becomes the anger target and, while the mob has no target
+    /// yet, its target, as the read sets it. One naming nothing here stays a
+    /// bare UUID beside the `Who::Mob(0)` sentinel, still saved as it was
+    /// read; a bee keeps its reference in its own state.
+    pub(in crate::game) fn resolve_angry_at_refs(&mut self) {
+        let resolved: Vec<(usize, Who, [i32; 4])> = self
+            .mobs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let uuid = match m.species() {
+                    horizon_client::mobs::Species::Bee => {
+                        horizon_client::mobs::bee::angry_at_ref(m)?
+                    }
+                    _ => m.extra.angry_at_ref?,
+                };
+                Some((i, self.who_by_uuid(uuid)?, uuid))
+            })
+            .collect();
+        for (i, who, uuid) in resolved {
+            let (id, had_no_target) = {
+                let m = &mut self.mobs[i];
+                if m.species() == horizon_client::mobs::Species::Bee {
+                    horizon_client::mobs::bee::set_angry_at_resolved(m, who);
+                } else {
+                    m.extra.angry_at = Some(who);
+                    m.extra.angry_at_ref = None;
+                }
+                (m.id, m.ai.target.is_none())
+            };
+            if had_no_target && !self.native_restore_loaded_target(id, Some(uuid)) {
+                // The actor cannot be represented by a native handle (no
+                // epoch yet), so no target-change hook can run for it: the
+                // plain assignment the load-time restore would have made.
+                if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
+                    && m.ai.target.is_none()
+                {
+                    m.set_target(Some(who));
+                }
+            }
+        }
+    }
 }

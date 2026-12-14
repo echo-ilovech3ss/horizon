@@ -566,7 +566,9 @@ dependencies = [
 name = "horizon-core"
 version = "0.1.0"
 dependencies = [
+ "horizon-simd",
  "libm",
+ "rustix",
  "serde",
  "serde_json",
  "unicode_names2",
@@ -760,6 +762,10 @@ dependencies = [
  "toml",
  "zip",
 ]
+
+[[package]]
+name = "horizon-simd"
+version = "0.1.0"
 
 [[package]]
 name = "horizon-system"

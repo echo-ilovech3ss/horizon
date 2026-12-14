@@ -325,3 +325,63 @@ fn a_loaded_hurt_by_mob_naming_the_mob_itself_resolves_and_ends_after_100_ticks(
     assert_eq!(game.mobs[me].ai.last_hurt_by, None, "101 ticks");
     assert_eq!(fields(&mut game, me), (None, None), "101 ticks");
 }
+
+/// `NeutralMob.readPersistentAngerSaveData`: a reloaded mob angry at another
+/// mob resumes chasing it — the saved `angry_at` UUID becomes the anger
+/// target and the target — for the generic slice (an iron golem) and for a
+/// bee's own anger alike.
+#[test]
+#[ignore = "daily"]
+fn a_reloaded_neutral_mob_resumes_its_anger_at_a_mob() {
+    use horizon_client::mobs::Who;
+    const GOLEM: &str = "00006094-0000-0000-0000-000000000005";
+    const BEE: &str = "00006094-0000-0000-0000-000000000006";
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let a_index = index(&mut game, A);
+    let a = game.mobs[a_index].id;
+    let b_index = index(&mut game, B);
+    let b = game.mobs[b_index].id;
+    assert!(game.run_command(
+        "summon iron_golem 6.5 100 4.5 {NoAI:0b,PersistenceRequired:1b,UUID:[I;24724,0,0,5],anger_end_time:999999L,angry_at:[I;24724,0,0,2]}"
+    ));
+    assert!(game.run_command(
+        "summon bee 10.5 100 4.5 {PersistenceRequired:1b,UUID:[I;24724,0,0,6],anger_end_time:999999L,angry_at:[I;24724,0,0,3]}"
+    ));
+    let golem = index(&mut game, GOLEM);
+    let bee = index(&mut game, BEE);
+    assert_eq!(
+        game.mobs[golem].extra.angry_at_ref,
+        Some([24724, 0, 0, 2]),
+        "the golem's saved target, unresolved"
+    );
+    assert_eq!(
+        horizon_client::mobs::bee::angry_at_ref(&game.mobs[bee]),
+        Some([24724, 0, 0, 3]),
+        "the bee's saved target, unresolved"
+    );
+    step(&mut game, 1);
+    let golem = index(&mut game, GOLEM);
+    assert_eq!(
+        game.mobs[golem].extra.angry_at,
+        Some(Who::Mob(a)),
+        "the golem is angry at A again"
+    );
+    assert_eq!(game.mobs[golem].extra.angry_at_ref, None, "resolved");
+    assert_eq!(
+        game.mobs[golem].ai.target,
+        Some(Who::Mob(a)),
+        "and chasing it: setTarget at the read"
+    );
+    let bee = index(&mut game, BEE);
+    assert_eq!(
+        horizon_client::mobs::bee::get(&game.mobs[bee]).and_then(|b| b.angry_at),
+        Some(Who::Mob(b)),
+        "the bee is angry at B again"
+    );
+    assert_eq!(
+        horizon_client::mobs::bee::angry_at_ref(&game.mobs[bee]),
+        None,
+        "resolved"
+    );
+}

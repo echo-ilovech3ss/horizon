@@ -10,10 +10,15 @@ impl Game<'_> {
     /// `Screen.keyPressed` hears the raw one, and only a raw key settles what
     /// the container's hotbar keys are now (`checkHotbarKeyPressed`).
     pub(super) fn key_pressed(&mut self, key: KeyCode, raw: KeyCode) -> Result<()> {
+        self.dispatch_key_press(key, raw).map(|_| ())
+    }
+
+    /// Reports whether the container used the press, ending physical-key dispatch.
+    pub(super) fn dispatch_key_press(&mut self, key: KeyCode, raw: KeyCode) -> Result<bool> {
         self.direct_craft_stop();
         if self.screen == Screen::Playing && self.replay.playing() {
             self.studio_key(key);
-            return Ok(());
+            return Ok(false);
         }
         // `CreativeModeInventoryScreen.keyPressed` clears `ignoreTextInput` on
         // every key, before it decides anything.
@@ -28,19 +33,19 @@ impl Game<'_> {
             if matches!(key, KeyCode::Escape | KeyCode::ShiftLeft) {
                 self.wake_up(false, true);
             }
-            return Ok(());
+            return Ok(false);
         }
         if self.sort_key_press(key)
             || horizon_client::keybinds::key_name(key)
                 .is_some_and(|name| self.hud_editor_key_press(name))
         {
-            return Ok(());
+            return Ok(false);
         }
         if key == KeyCode::Escape && self.mod_browser_back() {
-            return Ok(());
+            return Ok(false);
         }
         if self.remote.is_some() && self.remote_key(key)? {
-            return Ok(());
+            return Ok(false);
         }
         match key {
             KeyCode::Escape => match self.screen {
@@ -49,7 +54,7 @@ impl Game<'_> {
                 Screen::Playing => {
                     if self.replay.playing() && self.captured {
                         self.capture(false);
-                        return Ok(());
+                        return Ok(false);
                     }
                     self.pause_focus = None;
                     self.set_screen(Screen::Paused);
@@ -67,7 +72,7 @@ impl Game<'_> {
                     // RecipeBookComponent.keyPressed: a narrow window's open
                     // book takes Escape to close itself, not the screen.
                     if self.screen == Screen::Inventory && self.recipe_book_escape() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     self.close_container();
                     self.pause_focus = None;
@@ -113,7 +118,10 @@ impl Game<'_> {
                     .settings
                     .keys
                     .container_hotbar_key(raw)
-                    .is_some_and(|key| self.inventory_hotkey(key)) => {}
+                    .is_some_and(|key| self.inventory_hotkey(key)) =>
+            {
+                return Ok(true);
+            }
             KeyCode::Digit1
             | KeyCode::Digit2
             | KeyCode::Digit3
@@ -127,7 +135,10 @@ impl Game<'_> {
             | KeyCode::KeyQ
                 if (self.screen == Screen::Inventory
                     || (self.screen == Screen::Creative && !self.creative_screen.tab().search))
-                    && self.inventory_hotkey(key) => {}
+                    && self.inventory_hotkey(key) =>
+            {
+                return Ok(true);
+            }
             // The search tab's number keys (scripted presses; the window's
             // keys reach search_tab_hotbar_key before the search box).
             _ if self.screen == Screen::Creative
@@ -312,7 +323,7 @@ impl Game<'_> {
             _ if self.screen == Screen::Stats => self.stats_key(raw),
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
     /// `MouseHandler.onButton`'s global key: a pressed button bound to
     /// `key.fullscreen` or `key.screenshot` (`Minecraft.handleGlobalKeyPress`,

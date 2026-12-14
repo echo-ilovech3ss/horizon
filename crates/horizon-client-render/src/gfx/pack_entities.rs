@@ -236,9 +236,11 @@ pub(super) struct Draw {
     /// A boat's water patch (`WATER_MASK_OVERLAY`): depth only, with the program's pipeline that
     /// writes no colour.
     pub water_mask: bool,
-    /// A beam's translucent glow (`RenderTypes.beaconBeam(true)`): drawn after the cores, with
-    /// the beam program's pipeline that writes no depth.
-    pub beam_glow: bool,
+    /// A translucent part drawn after the program's other runs, with its pipeline that writes no
+    /// depth: a beam's glow (`RenderTypes.beaconBeam(true)`) after the cores, or banner patterns
+    /// (`RenderTypes.bannerPattern`) after the flags, which that pipeline of `gbuffers_block` also
+    /// blends.
+    pub no_depth_write: bool,
 }
 
 /// Which entity runs a pack's shadow pass draws (2.4, 3.2).
@@ -475,6 +477,7 @@ impl PackEntities {
         let (mut other, mut portal_faces) = (Vec::new(), Vec::new());
         let (mut beam_faces, mut beam_glow) = (Vec::new(), Vec::new());
         let mut water_patches = Vec::new();
+        let mut patterns = Vec::new();
         let mut without_fluids = Vec::new();
         for (span, range, material) in material_runs(entities, spans, drawn) {
             let run_start = range.start as u32;
@@ -512,13 +515,19 @@ impl PackEntities {
                 // A boat's water patch: depth only (`Part::WaterMask`).
                 || whole
                     .chunks(4)
-                    .any(|q| q[0].layer & 0xffff == super::entity_batch::WATER_MASK_OVERLAY);
-            let parts: [(&[Vertex], Part); 5] = if split {
+                    .any(|q| q[0].layer & 0xffff == super::entity_batch::WATER_MASK_OVERLAY)
+                // Banner patterns blend after the flags (`Part::Pattern`).
+                || (material == Some(BLOCK)
+                    && whole
+                        .chunks(4)
+                        .any(|q| q[0].layer & super::BANNER_PATTERN != 0));
+            let parts: [(&[Vertex], Part); 6] = if split {
                 other.clear();
                 portal_faces.clear();
                 beam_faces.clear();
                 beam_glow.clear();
                 water_patches.clear();
+                patterns.clear();
                 for quad in whole.chunks(4) {
                     match quad[0].layer & 0xffff {
                         9 | 10 => portal_faces.extend_from_slice(quad),
@@ -530,6 +539,11 @@ impl PackEntities {
                         super::entity_batch::WATER_MASK_OVERLAY => {
                             water_patches.extend_from_slice(quad)
                         }
+                        _ if material == Some(BLOCK)
+                            && quad[0].layer & super::BANNER_PATTERN != 0 =>
+                        {
+                            patterns.extend_from_slice(quad)
+                        }
                         _ => other.extend_from_slice(quad),
                     }
                 }
@@ -539,10 +553,12 @@ impl PackEntities {
                     (&beam_faces, Part::Beam),
                     (&beam_glow, Part::BeamGlow),
                     (&water_patches, Part::WaterMask),
+                    (&patterns, Part::Pattern),
                 ]
             } else {
                 [
                     (whole, Part::Plain),
+                    (&[], Part::Plain),
                     (&[], Part::Plain),
                     (&[], Part::Plain),
                     (&[], Part::Plain),
@@ -558,7 +574,7 @@ impl PackEntities {
                     Part::Beam | Part::BeamGlow => Some(BEAM),
                     // Drawn by the entity program, whose depth-only pipeline it takes.
                     Part::WaterMask => material.filter(|&p| p == ENTITY),
-                    Part::Plain => material.filter(|&p| {
+                    Part::Plain | Part::Pattern => material.filter(|&p| {
                         plain(run)
                             || (p == DESTROY && run.iter().all(|v| matches!(v.layer, 11 | 12)))
                     }),
@@ -701,7 +717,7 @@ impl PackEntities {
             slot: self.draws.len() as u32,
             portal: part == Part::Portal,
             water_mask: part == Part::WaterMask,
-            beam_glow: part == Part::BeamGlow,
+            no_depth_write: matches!(part, Part::BeamGlow | Part::Pattern),
         });
     }
 }
@@ -737,10 +753,12 @@ enum Part {
     Portal,
     /// A beam's opaque core.
     Beam,
-    /// A beam's translucent glow (`Draw::beam_glow`).
+    /// A beam's translucent glow (`Draw::no_depth_write`).
     BeamGlow,
     /// A boat's water patch: depth only (`Draw::water_mask`).
     WaterMask,
+    /// Banner patterns under `gbuffers_block` (`Draw::no_depth_write`).
+    Pattern,
 }
 
 /// Beam faces (`block_entity_render::beam`: layer 6, v counting the sprite's repeats up the
@@ -851,6 +869,7 @@ fn material_program(span: &EntitySpan, layer: u32, drawn: [bool; PROGRAMS]) -> O
             if drawn[BLOCK_TRANSLUCENT]
                 && (span.translucent
                     || layer & super::OIT_ENTITY != 0
+                    || layer & super::BANNER_PATTERN != 0
                     || matches!(
                         layer & 0xffff,
                         super::TRANSLUCENT_ITEM_OVERLAY | super::TRANSLUCENT_GLINT_ITEM_OVERLAY
@@ -1619,9 +1638,83 @@ mod gpu_span_tests {
         );
         assert_eq!(
             (geometry.draws.iter())
-                .map(|d| (d.program, d.quads, d.beam_glow))
+                .map(|d| (d.program, d.quads, d.no_depth_write))
                 .collect::<Vec<_>>(),
             [(BEAM, 1, false), (BEAM, 1, true)]
+        );
+        assert!(rest.is_empty());
+    }
+
+    /// A banner's pattern layers (`RenderTypes.bannerPattern`) draw after the flags, apart from
+    /// them, with the block program's pipeline that blends and writes no depth; an authored
+    /// `gbuffers_block_translucent` takes them instead.
+    #[test]
+    fn banner_patterns_blend_after_the_flag() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        else {
+            return;
+        };
+        let layout = super::super::pack_draw::DrawUniforms::new(&device);
+        let mut geometry = PackEntities::new(&device, &layout.layout);
+        // A flag face, its base colour and one pattern, then a second banner's flag.
+        let pattern = super::super::BANNER_PATTERN;
+        let cpu: Vec<Vertex> = [0, pattern, pattern, 0]
+            .into_iter()
+            .flat_map(|layer| {
+                [0; 4].map(|_| Vertex {
+                    layer,
+                    ..bytemuck::Zeroable::zeroed()
+                })
+            })
+            .collect();
+        let span = |start, id| EntitySpan {
+            start,
+            id,
+            stage: render_stage("BLOCK_ENTITIES"),
+            ..Default::default()
+        };
+        let spans = [span(0, 1), span(12, 2)];
+        let mut rest = Vec::new();
+        let mut draws = |drawn| {
+            geometry.prepare(
+                &device,
+                &queue,
+                &layout.layout,
+                &cpu,
+                &spans,
+                drawn,
+                ([0.; 4], [1; 2]),
+                Casters::default(),
+                &mut rest,
+                None,
+                (&[], &[]),
+            );
+            (geometry.draws.iter())
+                .map(|d| (d.program, d.base, d.quads, d.no_depth_write))
+                .collect::<Vec<_>>()
+        };
+        let mut legacy = [true; PROGRAMS];
+        legacy[BLOCK_TRANSLUCENT] = false;
+        assert_eq!(
+            draws(legacy),
+            [
+                (BLOCK, 0, 1, false),
+                (BLOCK, 4, 2, true),
+                (BLOCK, 12, 1, false)
+            ]
+        );
+        assert_eq!(
+            draws([true; PROGRAMS]),
+            [
+                (BLOCK, 0, 1, false),
+                (BLOCK_TRANSLUCENT, 4, 2, false),
+                (BLOCK, 12, 1, false)
+            ]
         );
         assert!(rest.is_empty());
     }

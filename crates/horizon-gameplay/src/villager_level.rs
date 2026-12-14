@@ -38,6 +38,10 @@ pub trait VillagerLevel: MobLevel {
     /// the event, the crop's growth otherwise. The second is that answer (`Some(successful)`) or
     /// `None` when no mod canceled the event.
     fn bonemeal_grow(&mut self, pos: BlockPos, stack: &mut ItemStack) -> (bool, Option<bool>);
+    /// `UseBonemeal.pickNextTarget` for villager `id`, over the level as it
+    /// stands now (after the growth): the reservoir draws are the grow
+    /// tick's, before any later tick's, as vanilla draws them in `tick`.
+    fn bonemeal_pick(&mut self, id: u32) -> Option<[i32; 3]>;
     /// Queues a level event and plays what it asks for.
     fn level_event(&mut self, event: LevelEvent);
     /// The fill level of the composter at `pos`, if there is one.

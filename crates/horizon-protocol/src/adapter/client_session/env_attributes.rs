@@ -168,6 +168,10 @@ pub(super) fn registry_data(version: ServerVersion, payload: &[u8]) -> Result<Op
     let mut changed = false;
     for e in &mut p.entries {
         if let Some(data) = &mut e.data {
+            // Before `rewrite` takes the 26.3 spawn attribute out: these releases read the spawns at the top.
+            if registry == BIOMES && reads_attributes(version) {
+                changed |= spawners_down(data);
+            }
             changed |= if before_attributes && registry == BIOMES {
                 old_effects(data)
             } else if before_attributes {
@@ -490,6 +494,103 @@ fn old_effects(data: &mut Tag) -> bool {
     changed
 }
 
+/// The `minecraft:gameplay/natural_mob_spawns` attribute of a biome: its plain value, or the argument of its
+/// modifier (`overlay`, how 26.3 writes a biome's spawns, or `override`).
+fn natural_mob_spawns(data: &Tag) -> Option<&Tag> {
+    let Some(Tag::Compound(map)) = data.get("attributes") else {
+        return None;
+    };
+    let value = map.iter().find_map(|(key, value)| {
+        let key = key.to_string_lossy();
+        (key.strip_prefix("minecraft:").unwrap_or(&key) == "gameplay/natural_mob_spawns")
+            .then_some(value)
+    })?;
+    match string(value.get("modifier")) {
+        None => Some(value),
+        Some(_) => value.get("argument"),
+    }
+}
+
+/// A spawner's `count` (26.3's int provider) as the range 26.2 reads: a number or a constant is both ends, a
+/// range (`min_inclusive`, `max_inclusive`) its ends. A count below 1 is raised to 1 (26.2 takes no less), a
+/// maximum below the minimum to the minimum.
+fn count_range(count: &Tag) -> (i32, i32) {
+    let int = |tag: Option<&Tag>| match tag {
+        Some(Tag::Int(v)) => Some(*v),
+        _ => None,
+    };
+    let (min, max) = match count {
+        Tag::Int(v) => (Some(*v), Some(*v)),
+        _ if string(count.get("type"))
+            .is_some_and(|t| t.strip_prefix("minecraft:").unwrap_or(&t) == "constant") =>
+        {
+            let v = int(count.get("value"));
+            (v, v)
+        }
+        _ => (
+            int(count.get("min_inclusive")),
+            int(count.get("max_inclusive")),
+        ),
+    };
+    let min = min.unwrap_or(1).max(1);
+    (min, max.unwrap_or(min).max(min))
+}
+
+/// A spawner as 26.2 reads it: its `count` becomes `minCount` and `maxCount`.
+fn spawner_down(spawner: &Tag) -> Tag {
+    let Tag::Compound(map) = spawner else {
+        return spawner.clone();
+    };
+    let mut map: Compound = map.clone();
+    if let Some(count) = map.remove(&JavaString::from("count")) {
+        let (min, max) = count_range(&count);
+        map.insert(JavaString::from("minCount"), Tag::Int(min));
+        map.insert(JavaString::from("maxCount"), Tag::Int(max));
+    }
+    Tag::Compound(map)
+}
+
+/// The spawners of one category as 26.2 reads them.
+fn spawner_list_down(list: &Tag) -> Tag {
+    match list {
+        Tag::List(spawners) => Tag::List(spawners.iter().map(spawner_down).collect()),
+        other => other.clone(),
+    }
+}
+
+/// A biome's spawn settings at its top, where 26.2, 26.1 and 1.21.11 read `spawners` (by category) and
+/// `spawn_costs`, both required. 26.3 keeps them in the `minecraft:gameplay/natural_mob_spawns` attribute,
+/// which these releases lack, so they are taken from it (before `rewrite` takes the attribute out). A biome
+/// without that attribute has 26.3's default there, `MobSpawnSettings.EMPTY`: both lists are then empty.
+/// Whether anything changed: nothing for a biome with `spawners` already.
+fn spawners_down(data: &mut Tag) -> bool {
+    if data.get("spawners").is_some() {
+        return false;
+    }
+    let natural = natural_mob_spawns(data)
+        .cloned()
+        .unwrap_or_else(|| Tag::Compound(Compound::new()));
+    let spawners = match natural.get("spawns_by_category") {
+        Some(Tag::Compound(categories)) => Tag::Compound(
+            categories
+                .iter()
+                .map(|(category, list)| (category.clone(), spawner_list_down(list)))
+                .collect(),
+        ),
+        _ => Tag::Compound(Compound::new()),
+    };
+    let costs = natural
+        .get("spawn_costs")
+        .cloned()
+        .unwrap_or_else(|| Tag::Compound(Compound::new()));
+    let Tag::Compound(root) = data else {
+        return false;
+    };
+    root.insert(JavaString::from("spawners"), spawners);
+    root.insert(JavaString::from("spawn_costs"), costs);
+    true
+}
+
 /// A boolean attribute of `data` (plain or behind `override`), else its default.
 fn flag(data: &Tag, name: &str, default: bool) -> bool {
     attribute_bool(data, name, default)
@@ -727,6 +828,104 @@ mod tests {
     }
 
     #[test]
+    fn a_26_2_client_gets_a_biomes_spawns_at_its_top_where_it_reads_them() {
+        let spawns = Tag::compound([
+            ("spawn_costs", Tag::Compound(Compound::new())),
+            (
+                "spawns_by_category",
+                Tag::compound([(
+                    "monster",
+                    Tag::List(vec![
+                        Tag::compound([
+                            ("type", s("minecraft:zombie")),
+                            ("weight", Tag::Int(95)),
+                            ("count", Tag::Int(4)),
+                        ]),
+                        Tag::compound([
+                            ("type", s("minecraft:skeleton")),
+                            ("weight", Tag::Int(10)),
+                            (
+                                "count",
+                                Tag::compound([
+                                    ("type", s("minecraft:uniform")),
+                                    ("min_inclusive", Tag::Int(1)),
+                                    ("max_inclusive", Tag::Int(3)),
+                                ]),
+                            ),
+                        ]),
+                    ]),
+                )]),
+            ),
+        ]);
+        let biome = Tag::compound([(
+            "attributes",
+            Tag::compound([(
+                "minecraft:gameplay/natural_mob_spawns",
+                Tag::compound([("argument", spawns), ("modifier", s("overlay"))]),
+            )]),
+        )]);
+        let bytes = payload(
+            "minecraft:worldgen/biome",
+            vec![("aether:autumn", Some(biome))],
+        );
+        let out = read(
+            &registry_data(ServerVersion::V26_2, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let data = out.entries[0].data.as_ref().unwrap();
+        assert_eq!(
+            data.get("spawners"),
+            Some(&Tag::compound([(
+                "monster",
+                Tag::List(vec![
+                    Tag::compound([
+                        ("type", s("minecraft:zombie")),
+                        ("weight", Tag::Int(95)),
+                        ("minCount", Tag::Int(4)),
+                        ("maxCount", Tag::Int(4)),
+                    ]),
+                    Tag::compound([
+                        ("type", s("minecraft:skeleton")),
+                        ("weight", Tag::Int(10)),
+                        ("minCount", Tag::Int(1)),
+                        ("maxCount", Tag::Int(3)),
+                    ]),
+                ]),
+            )]))
+        );
+        assert_eq!(
+            data.get("spawn_costs"),
+            Some(&Tag::Compound(Compound::new()))
+        );
+        assert!(!attributes(&out, 0).contains_key(&key("minecraft:gameplay/natural_mob_spawns")));
+    }
+
+    #[test]
+    fn a_26_2_client_gets_empty_spawns_at_the_top_of_a_biome_that_has_none() {
+        let bytes = payload(
+            "minecraft:worldgen/biome",
+            vec![(
+                "aether:quiet",
+                Some(Tag::compound([("has_precipitation", Tag::Byte(0))])),
+            )],
+        );
+        assert_eq!(registry_data(ServerVersion::Current, &bytes).unwrap(), None);
+        let out = read(
+            &registry_data(ServerVersion::V26_2, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let data = out.entries[0].data.as_ref().unwrap();
+        assert_eq!(data.get("spawners"), Some(&Tag::Compound(Compound::new())));
+        assert_eq!(
+            data.get("spawn_costs"),
+            Some(&Tag::Compound(Compound::new()))
+        );
+        assert_eq!(data.get("has_precipitation"), Some(&Tag::Byte(0)));
+    }
+
+    #[test]
     fn the_pinned_version_gets_the_payload_as_it_is_and_older_releases_keep_their_attributes_out() {
         let bytes = payload(
             "minecraft:worldgen/biome",
@@ -753,20 +952,24 @@ mod tests {
 
     #[test]
     fn a_readable_entry_or_another_registry_is_left_as_it_is() {
-        let plain = Tag::compound([(
-            "attributes",
-            Tag::compound([
-                ("minecraft:visual/sky_color", s("#78a7ff")),
-                // A plain compound value is no modifier entry.
-                (
-                    "minecraft:audio/background_music",
-                    Tag::compound([(
-                        "default",
-                        Tag::compound([("sound", s("minecraft:music.game"))]),
-                    )]),
-                ),
-            ]),
-        )]);
+        let plain = Tag::compound([
+            ("spawners", Tag::Compound(Compound::new())),
+            ("spawn_costs", Tag::Compound(Compound::new())),
+            (
+                "attributes",
+                Tag::compound([
+                    ("minecraft:visual/sky_color", s("#78a7ff")),
+                    // A plain compound value is no modifier entry.
+                    (
+                        "minecraft:audio/background_music",
+                        Tag::compound([(
+                            "default",
+                            Tag::compound([("sound", s("minecraft:music.game"))]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]);
         let bytes = payload(
             "minecraft:worldgen/biome",
             vec![("aether:plain", Some(plain))],

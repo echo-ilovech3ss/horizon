@@ -1,29 +1,48 @@
 use super::*;
 const BLOCKS: Strategy = Strategy::blocks(16);
 
-#[test]
-fn pack_nbt_caches_lazily_and_follows_unchanged_clones() {
+/// A container whose palette keeps a value no cell uses, so its own storage is
+/// not the saved form.
+fn stale_palette() -> PalettedContainer {
     let mut palette = PalettedContainer::new(BLOCKS, 0);
     palette.set(1, 1);
+    palette.set(2, 2);
+    palette.set(2, 0);
+    palette
+}
+
+#[test]
+fn pack_nbt_keeps_a_copy_only_after_a_repeat_save_and_follows_unchanged_clones() {
+    let mut palette = stale_palette();
     let budget = Arc::new(SavedPaletteBudget::new(1 << 20));
     let name = |id| Tag::Int(id as i32);
 
-    // Lazy: nothing cached until the first save.
+    // Lazy: nothing cached by the first save, which only marks the container.
+    assert_eq!(budget.used(), 0);
+    let base_heap = palette.heap_bytes();
+    let first = palette.pack_nbt(Some(&budget), name);
     assert_eq!(budget.used(), 0);
     assert!(palette.saved_nbt.get().is_none());
-    let base_heap = palette.heap_bytes();
 
-    let first = palette.pack_nbt(Some(&budget), name);
+    // The second save of the unchanged container earns the copy.
+    assert_eq!(palette.pack_nbt(Some(&budget), name), first);
     let cached_charge = budget.used();
     assert!(cached_charge > 0);
     assert_eq!(palette.heap_bytes(), base_heap + cached_charge);
-    let old = Arc::downgrade(palette.saved_nbt.get().unwrap());
+    let Some(Saved::Owned(entry)) = palette.saved_nbt.get() else {
+        panic!("a repeat save keeps a copy");
+    };
+    let old = Arc::downgrade(entry);
 
     // An unchanged clone shares the entry without charging the budget again.
     let unchanged = palette.clone();
     assert_eq!(unchanged.pack_nbt(Some(&budget), name), first);
-    assert!(old.ptr_eq(&Arc::downgrade(unchanged.saved_nbt.get().unwrap())));
+    let Some(Saved::Owned(shared)) = unchanged.saved_nbt.get() else {
+        panic!("a clone shares the copy");
+    };
+    assert!(old.ptr_eq(&Arc::downgrade(shared)));
     assert_eq!(budget.used(), cached_charge);
+    assert_eq!(budget.stats().hits, 1);
 
     // A no-op write keeps the cache; a real mutation invalidates it.
     palette.set(1, 1);
@@ -32,15 +51,17 @@ fn pack_nbt_caches_lazily_and_follows_unchanged_clones() {
     assert!(palette.saved_nbt.get().is_none());
     assert_eq!(palette.heap_bytes(), base_heap);
 
+    // The edit also forgets the first save: two more saves to earn a copy.
     let changed = palette.pack_nbt(Some(&budget), name);
     assert_ne!(first, changed);
     assert_eq!(changed, palette.pack_nbt(None, name));
+    assert_eq!(budget.used(), cached_charge);
+    assert_eq!(palette.pack_nbt(Some(&budget), name), changed);
     // Both old (held by `unchanged`) and new entries are charged until `unchanged` drops.
     assert!(budget.used() > cached_charge);
     drop(unchanged);
     assert!(old.upgrade().is_none());
-    let after_drop_unchanged = budget.used();
-    assert!(after_drop_unchanged > 0);
+    assert!(budget.used() > 0);
 
     // Cache hit re-resolves registry names at save time.
     assert_eq!(
@@ -50,16 +71,102 @@ fn pack_nbt_caches_lazily_and_follows_unchanged_clones() {
 
     drop(palette);
     assert_eq!(budget.used(), 0);
+    let stats = budget.stats();
+    assert_eq!(stats.admitted, 2);
+    assert_eq!(stats.released, 2);
+}
+
+#[test]
+fn a_container_that_is_already_the_saved_form_keeps_no_copy() {
+    let budget = Arc::new(SavedPaletteBudget::new(1 << 20));
+    let name = |id| Tag::Int(id as i32);
+    let mut state = 0x2545_F491_4F6C_DD1D;
+    // Distinct counts across bit widths, loaded in first-occurrence order.
+    for distinct in [2u64, 3, 16, 17, 40, 200] {
+        let values: Vec<u32> = (0..4096)
+            .map(|i| {
+                if (i as u64) < distinct {
+                    i as u32
+                } else {
+                    (rng(&mut state) % distinct) as u32
+                }
+            })
+            .collect();
+        let mut container = PalettedContainer::from_values(BLOCKS, &values);
+        let expected = container.pack_nbt(None, name);
+        for _ in 0..3 {
+            assert_eq!(
+                container.pack_nbt(Some(&budget), name),
+                expected,
+                "{distinct}"
+            );
+        }
+        assert!(
+            matches!(container.saved_nbt.get(), Some(Saved::Resident)),
+            "{distinct} values"
+        );
+        assert_eq!(budget.used(), 0);
+        assert_eq!(container.heap_bytes(), container.storage_heap_bytes());
+
+        // An edit leaves the form (a value written over, a new value) until saved again.
+        let old = container.set(0, 3999);
+        assert!(container.saved_nbt.get().is_none());
+        assert_eq!(
+            container.pack_nbt(Some(&budget), name),
+            container.pack_nbt(None, name)
+        );
+        container.set(0, old);
+        assert_eq!(
+            container.pack_nbt(Some(&budget), name),
+            container.pack_nbt(None, name)
+        );
+    }
+    assert_eq!(budget.stats().admitted, 0);
+    assert!(budget.stats().resident > 0);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn saved_form_detection_agrees_with_pack_under_random_edits() {
+    let name = |id| Tag::Int(id as i32);
+    let budget = Arc::new(SavedPaletteBudget::new(1 << 20));
+    let mut state = 0x9E37_79B9_7F4A_7C15;
+    for round in 0..300 {
+        let distinct = 2 + rng(&mut state) % 40;
+        let values: Vec<u32> = (0..4096)
+            .map(|_| (rng(&mut state) % distinct) as u32)
+            .collect();
+        let mut container = PalettedContainer::from_values(BLOCKS, &values);
+        for _ in 0..(rng(&mut state) % 6) {
+            let i = (rng(&mut state) % 4096) as usize;
+            container.set(i, (rng(&mut state) % (distinct + 3)) as u32);
+        }
+        // `pack` is the oracle: the container is the saved form exactly when
+        // packing reproduces its palette and words.
+        let packed = container.pack();
+        let same = matches!(&container.palette, Palette::List(list) if *list == packed.palette)
+            && packed.data.as_deref() == Some(container.words.as_slice())
+            && packed.bits == container.bits;
+        assert_eq!(container.resident_is_saved_form(), same, "round {round}");
+        for _ in 0..3 {
+            assert_eq!(
+                container.pack_nbt(Some(&budget), name),
+                container.pack_nbt(None, name),
+                "round {round}"
+            );
+        }
+    }
 }
 
 #[test]
 fn heap_bytes_counts_a_shared_cached_palette_once_across_clones() {
-    let mut palette = PalettedContainer::new(BLOCKS, 0);
-    palette.set(1, 1);
+    let palette = stale_palette();
     let base_heap = palette.heap_bytes();
     let budget = Arc::new(SavedPaletteBudget::new(1 << 20));
     palette.pack_nbt(Some(&budget), |id| Tag::Int(id as i32));
+    palette.pack_nbt(Some(&budget), |id| Tag::Int(id as i32));
     let charge = budget.used();
+    assert!(charge > 0);
     let clones = [palette.clone(), palette.clone(), palette.clone()];
     let cached: usize = std::iter::once(&palette)
         .chain(&clones)
@@ -86,10 +193,12 @@ fn pack_nbt_uniform_and_collapsed_sections_bypass_cache() {
     let global = global_uniform(3000);
 
     for container in [&single, &collapsed, &global] {
-        assert_eq!(
-            container.pack_nbt(Some(&budget), name),
-            container.pack_nbt(None, name)
-        );
+        for _ in 0..3 {
+            assert_eq!(
+                container.pack_nbt(Some(&budget), name),
+                container.pack_nbt(None, name)
+            );
+        }
         assert!(container.saved_nbt.get().is_none());
         assert_eq!(budget.used(), 0);
     }
@@ -100,20 +209,27 @@ fn pack_nbt_budget_cap_and_retry_after_drop() {
     let name = |id| Tag::Int(id as i32);
     let mut words = vec![0; storage_len(4, BLOCKS.entries())];
     words[0] = 0x10;
-    let load = || PalettedContainer::from_packed(BLOCKS, vec![3, 4], Some(&words)).unwrap();
+    // The third palette entry is unused, so the words are not the saved form.
+    let load = || PalettedContainer::from_packed(BLOCKS, vec![3, 4, 5], Some(&words)).unwrap();
     let first = load();
     let second = load();
     let budget = Arc::new(SavedPaletteBudget::new(3000));
+    let save_twice = |container: &PalettedContainer| {
+        let tag = container.pack_nbt(Some(&budget), name);
+        assert_eq!(container.pack_nbt(Some(&budget), name), tag);
+        tag
+    };
     assert_eq!(budget.used(), 0);
     assert!(first.saved_nbt.get().is_none());
 
-    let expected = first.pack_nbt(Some(&budget), name);
+    let expected = save_twice(&first);
     assert!(first.saved_nbt.get().is_some());
     assert!(budget.used() <= budget.limit());
 
     // Over cap: packs identically without admitting into the cache.
-    assert_eq!(second.pack_nbt(Some(&budget), name), expected);
+    assert_eq!(save_twice(&second), expected);
     assert!(second.saved_nbt.get().is_none());
+    assert_eq!(budget.stats().rejected, 1);
 
     // Dropping the first owner frees its budget so the second can be admitted.
     drop(first);
@@ -125,6 +241,39 @@ fn pack_nbt_budget_cap_and_retry_after_drop() {
 }
 
 #[test]
+fn duplicate_palette_values_are_not_the_saved_form() {
+    let name = |id| Tag::Int(id as i32);
+    let budget = Arc::new(SavedPaletteBudget::new(1 << 20));
+    let mut words = vec![0; storage_len(4, BLOCKS.entries())];
+    // Indices 0,0,0,1,0,...: both entries used, in first-use order.
+    words[0] = 0x10;
+    // Two saved names resolved to the same id: `pack` writes one entry and
+    // no data, so the resident words are not the saved form.
+    let duplicate = PalettedContainer::from_packed(BLOCKS, vec![3, 3], Some(&words))
+        .expect("duplicate palette loads");
+    assert!(!duplicate.resident_is_saved_form());
+    assert_eq!(
+        duplicate.pack_nbt(Some(&budget), name),
+        duplicate.pack_nbt(None, name),
+        "duplicate values fall back to packing"
+    );
+    assert_eq!(budget.stats().resident, 0);
+
+    // The same words with distinct values are the saved form and keep the
+    // resident fast path.
+    let distinct = PalettedContainer::from_packed(BLOCKS, vec![3, 4], Some(&words))
+        .expect("distinct palette loads");
+    assert!(distinct.resident_is_saved_form());
+    assert_eq!(
+        distinct.pack_nbt(Some(&budget), name),
+        distinct.pack_nbt(None, name)
+    );
+    assert!(matches!(distinct.saved_nbt.get(), Some(Saved::Resident)));
+    assert_eq!(budget.stats().resident, 1);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn pack_nbt_matches_pack_across_cases_and_isolates_budgets() {
     let budget_a = Arc::new(SavedPaletteBudget::new(1 << 20));
     let budget_b = Arc::new(SavedPaletteBudget::new(1 << 20));
@@ -132,6 +281,7 @@ fn pack_nbt_matches_pack_across_cases_and_isolates_budgets() {
     for (label, container) in pack_cases() {
         let uncached = container.pack_nbt(None, name);
         let first_a = container.pack_nbt(Some(&budget_a), name);
+        container.pack_nbt(Some(&budget_a), name);
         let hit_a = container.pack_nbt(Some(&budget_a), name);
         let other_b = container.pack_nbt(Some(&budget_b), name);
         assert_eq!(first_a, uncached, "{label}: first cached save");
@@ -455,6 +605,7 @@ fn index_check_matches_an_entry_by_entry_scan() {
             words: words.to_vec(),
             identity: Identity::default(),
             saved_nbt: OnceLock::new(),
+            packed_once: Seen::default(),
         };
         match (container.check_indices(), scan(strategy, bits, len, words)) {
             (Ok(()), Ok(())) => {}
@@ -570,6 +721,7 @@ fn saved_validation_matches_entrywise_reference() {
                 words: data.to_vec(),
                 identity: Identity::default(),
                 saved_nbt: OnceLock::new(),
+                packed_once: Seen::default(),
             },
             _ => PalettedContainer::build(strategy, palette, &ids),
         })
@@ -879,6 +1031,7 @@ fn global_uniform(value: u32) -> PalettedContainer {
         words: vec![pattern; BLOCKS.entries().div_ceil(per)],
         identity: Identity::default(),
         saved_nbt: OnceLock::new(),
+        packed_once: Seen::default(),
     }
 }
 /// Sections saved from a column: one value (a single palette, and a list

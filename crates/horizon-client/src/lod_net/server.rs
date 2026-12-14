@@ -24,7 +24,7 @@
 //! and no request of the new level is judged against the old one.
 use super::{
     Bucket, MAX_DISTANCE, Offer, Request, SIDE,
-    cache::{self, TileCache},
+    cache::TileCache,
     encode_tile, refusal, reply, reply_id,
     throttle::Throttle,
     timing::{self, Worked},
@@ -116,6 +116,8 @@ struct View {
     /// The level's far terrain; none when it has none, or the player's view
     /// of the terrain is protected (`terrain_protected`): everything is refused.
     source: Option<Arc<dyn LodSource>>,
+    /// The level's save, whose changes drop the tiles made from it.
+    save: Option<Arc<crate::save::SaveDir>>,
 }
 
 /// Where a player is, for the sampling threads to order and cull their queued tiles by:
@@ -152,7 +154,12 @@ struct Player {
 /// What an unjudged request becomes.
 enum Admit {
     /// Sampled in `level`: push it.
-    Serve(String, Arc<dyn LodSource>, Request),
+    Serve(
+        String,
+        Arc<dyn LodSource>,
+        Option<Arc<crate::save::SaveDir>>,
+        Request,
+    ),
     /// Waits for a view.
     Hold,
     /// Answered at once with this refusal: out of reach, in a level with no
@@ -220,7 +227,12 @@ impl Player {
         };
         match &view.source {
             Some(source) if request.allowed(distance, view.position) => {
-                let served = Admit::Serve(view.level.clone(), source.clone(), request);
+                let served = Admit::Serve(
+                    view.level.clone(),
+                    source.clone(),
+                    view.save.clone(),
+                    request,
+                );
                 self.in_flight += 1;
                 served
             }
@@ -332,10 +344,11 @@ impl Seat {
             return Handled::Ok;
         }
         let job = match player.admit(service.distance, data, now) {
-            Admit::Serve(level, source, request) => Some(Job {
+            Admit::Serve(level, source, save, request) => Some(Job {
                 seat: self.clone(),
                 level,
                 source,
+                save,
                 request,
             }),
             Admit::Hold => None,
@@ -375,6 +388,7 @@ impl Seat {
         position: [f64; 3],
         level: &str,
         source: Option<Arc<dyn LodSource>>,
+        save: Option<Arc<crate::save::SaveDir>>,
     ) {
         let Some(service) = self.service.upgrade() else {
             return;
@@ -387,12 +401,14 @@ impl Seat {
             Some(view) if view.level == level => {
                 view.position = position;
                 view.source = source;
+                view.save = save;
             }
             view => {
                 *view = Some(View {
                     position,
                     level: level.to_owned(),
                     source,
+                    save,
                 });
             }
         }
@@ -417,10 +433,11 @@ impl Seat {
             // It took its slot when it was held: judging takes it again.
             player.in_flight -= 1;
             match player.judge(service.distance, request) {
-                Admit::Serve(level, source, request) => jobs.push(Job {
+                Admit::Serve(level, source, save, request) => jobs.push(Job {
                     seat: self.clone(),
                     level,
                     source,
+                    save,
                     request,
                 }),
                 Admit::Refuse(reply, _) => {
@@ -523,6 +540,8 @@ pub struct Job {
     /// The level's id: its sampler is kept.
     level: String,
     source: Arc<dyn LodSource>,
+    /// The level's save, whose changes drop the tiles made from it.
+    save: Option<Arc<crate::save::SaveDir>>,
     request: Request,
 }
 
@@ -669,7 +688,7 @@ impl WorkerShared {
             wake: Condvar::new(),
             parked: Condvar::new(),
             allowed: AtomicUsize::new(workers),
-            tiles: Mutex::new(TileCache::new(cache::MAX_BYTES)),
+            tiles: Mutex::new(TileCache::new(super::caches().memory)),
             worked: Mutex::default(),
             report: Mutex::new(timing::Report::starting_at(Instant::now())),
             timing: timing::enabled(),
@@ -696,12 +715,18 @@ impl WorkerShared {
         // the same.
         let mut samplers: HashMap<String, (Arc<dyn LodSource>, Box<dyn LodSampler>)> =
             HashMap::new();
-        while let Some((job, queued, key)) = self.take(n) {
+        while let Some((job, queued, key)) = self.take(n, Instant::now()) {
             let taken = Instant::now();
             let r = job.request;
             // Bound before the `if let`, so the cache lock is released before
             // `finish` delivers (which takes seat locks).
-            let cached = lock(&self.tiles).get_tile(&job.level, &job.source, &r);
+            let cached = {
+                let mut tiles = lock(&self.tiles);
+                if let Some(save) = &job.save {
+                    tiles.follow(&job.level, &job.source, save);
+                }
+                tiles.get_tile(&job.level, &job.source, &r)
+            };
             if let Some(tile) = cached {
                 lock(&self.worked).hits += 1;
                 self.finish(key, &tile, job, queued);
@@ -777,8 +802,9 @@ impl WorkerShared {
     /// tile being sampled takes the job along, to answer it too), None once
     /// the service stops. The tile is marked as sampling: [`Self::finish`] it.
     /// Thread `n` takes none while the brake allows `n` threads or fewer: it waits
-    /// (thread 0 too, but it goes on retrying the connections with a backlog).
-    fn take(&self, n: usize) -> Option<(Job, Instant, TileKey)> {
+    /// (thread 0 too, but it goes on retrying the connections with a backlog). `now` judges how
+    /// long the queued tiles have waited (see [`Self::pick`]).
+    fn take(&self, n: usize, now: Instant) -> Option<(Job, Instant, TileKey)> {
         let mut queue = lock(&self.queue);
         // When the blocked players are next retried: set on first finding
         // them, kept across wakeups (a pushed job must not put it off).
@@ -830,7 +856,7 @@ impl WorkerShared {
             };
             // The player's nearest tile now; tiles nobody needs any more are refused, unsampled.
             let mut dropped = Vec::new();
-            let picked = self.pick(&mut jobs, &mut dropped);
+            let picked = self.pick(&mut jobs, &mut dropped, now);
             if !jobs.is_empty() {
                 queue.players.push_back((conn, jobs));
             }
@@ -864,11 +890,14 @@ impl WorkerShared {
     /// player is now, the oldest of equals, unless the oldest has waited [`MAX_WAIT`]. A tile the player left behind (past the distance
     /// and `SLACK` from where it is, in a level it left, or in terrain that is not served
     /// any more) goes to `dropped`; one of a player who left is forgotten. A player the tick
-    /// has not settled (it is changing level) is not judged: its oldest tile.
+    /// has not settled (it is changing level) is not judged: its oldest tile. `now` is when the
+    /// picking happens (the tests pass the instant they queued at, so a paused test thread cannot
+    /// age a tile past [`MAX_WAIT`] by itself).
     fn pick(
         &self,
         jobs: &mut VecDeque<(Job, Instant)>,
         dropped: &mut Vec<(Job, Instant)>,
+        now: Instant,
     ) -> Option<(Job, Instant)> {
         let at = jobs.front().and_then(|(job, _)| {
             lock(&job.seat.at)
@@ -899,7 +928,7 @@ impl WorkerShared {
         *jobs = kept;
         if jobs
             .front()
-            .is_some_and(|(_, queued)| queued.elapsed() >= MAX_WAIT)
+            .is_some_and(|(_, queued)| now.saturating_duration_since(*queued) >= MAX_WAIT)
         {
             return jobs.pop_front();
         }
@@ -1032,7 +1061,7 @@ mod tests {
     ) -> (Arc<Seat>, Arc<Tap>) {
         let tap = Arc::new(Tap::default());
         let seat = service.front().seat(conn, tap.clone());
-        seat.settle([0.0; 3], level, Some(source.clone()));
+        seat.settle([0.0; 3], level, Some(source.clone()), None);
         (seat, tap)
     }
 
@@ -1088,6 +1117,7 @@ mod tests {
             position: [0.0; 3],
             level: OVERWORLD.into(),
             source: Some(source.clone()),
+            save: None,
         });
         player
     }
@@ -1262,10 +1292,25 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert_eq!(tap.count(), 0);
         // The tick settles it: the one out of reach is refused now, the other served.
-        seat.settle([0.0; 3], OVERWORLD, Some(source));
+        seat.settle([0.0; 3], OVERWORLD, Some(source), None);
         wait_for("both answered", || tap.count() == 2);
         let got = tap.replies();
         assert!(!refused(&got[0]) && refused(&got[1]));
+        assert_eq!(lock(&seat.player).in_flight, 0);
+    }
+
+    #[test]
+    fn a_request_that_waited_for_the_tick_is_refused_when_the_player_settles_on_protected_terrain()
+    {
+        let service = Service::with_workers(64, Vec::new(), 1);
+        let tap = Arc::new(Tap::default());
+        let seat = service.front().seat(1, tap.clone());
+        seat.request(&request(1, -16), Instant::now());
+        assert_eq!(lock(&seat.player).in_flight, 1);
+        // Settled with no source (`terrain_protected`): the request in reach is refused, not sampled.
+        seat.settle([0.0; 3], OVERWORLD, None, None);
+        assert_eq!(tap.count(), 1);
+        assert!(refused(&tap.replies()[0]));
         assert_eq!(lock(&seat.player).in_flight, 0);
     }
 
@@ -1305,9 +1350,11 @@ mod tests {
         }
         // Another level, or the same one under another source, is sampled anew.
         let reopened = counted().1;
-        seats[1].0.settle([0.0; 3], NETHER, Some(source.clone()));
+        seats[1]
+            .0
+            .settle([0.0; 3], NETHER, Some(source.clone()), None);
         seats[1].0.request(&request(8, -16), now);
-        seats[2].0.settle([0.0; 3], OVERWORLD, Some(reopened));
+        seats[2].0.settle([0.0; 3], OVERWORLD, Some(reopened), None);
         seats[2].0.request(&request(8, -16), now);
         wait_for("both replies", || {
             seats[1].1.count() == 2 && seats[2].1.count() == 2
@@ -1416,6 +1463,7 @@ mod tests {
             seat: seat.clone(),
             level: OVERWORLD.into(),
             source: source.clone(),
+            save: None,
             request: Request {
                 id,
                 x,
@@ -1525,18 +1573,19 @@ mod tests {
         }
         let order: Vec<(u32, i32)> = (0..5)
             .map(|_| {
-                let (job, _, _) = shared.take(0).expect("a job");
+                let (job, _, _) = shared.take(0, now).expect("a job");
                 (job.seat.conn, job.request.x)
             })
             .collect();
         assert_eq!(order, [(1, 0), (2, 48), (3, 64), (1, 16), (1, 32)]);
     }
 
-    /// The x of the next `count` tiles thread 0 takes, each finished (refused) as it is taken.
-    fn takes(shared: &WorkerShared, count: usize) -> Vec<i32> {
+    /// The x of the next `count` tiles thread 0 takes (at `now`, the instant they were queued
+    /// at), each finished (refused) as it is taken.
+    fn takes(shared: &WorkerShared, count: usize, now: Instant) -> Vec<i32> {
         (0..count)
             .map(|_| {
-                let (job, queued, key) = shared.take(0).expect("a job");
+                let (job, queued, key) = shared.take(0, now).expect("a job");
                 let x = job.request.x;
                 shared.finish(key, &encode_tile(None, &[]), job, queued);
                 x
@@ -1552,34 +1601,34 @@ mod tests {
         let now = Instant::now();
         let seat = front.seat(1, Arc::new(Tap::default()));
         // Tiles are 16 blocks wide; asked far to near, from the origin.
-        seat.settle([0.0; 3], OVERWORLD, Some(source.clone()));
+        seat.settle([0.0; 3], OVERWORLD, Some(source.clone()), None);
         for x in [640, 160, 320, 0] {
             shared.push(job(&seat, 0, x, &source), now);
         }
-        assert_eq!(takes(&shared, 4), [0, 160, 320, 640]);
+        assert_eq!(takes(&shared, 4, now), [0, 160, 320, 640]);
         // The player moved on after the tiles were asked: the nearest to where it is now first.
         // From x = 700 the tiles at 640, 320, 160 and 0 are 44, 364, 524 and 684 blocks away.
         for x in [0, 160, 320, 640] {
             shared.push(job(&seat, 0, x, &source), now);
         }
-        seat.settle([700.0, 64.0, 0.0], OVERWORLD, Some(source.clone()));
-        assert_eq!(takes(&shared, 4), [640, 320, 160, 0]);
+        seat.settle([700.0, 64.0, 0.0], OVERWORLD, Some(source.clone()), None);
+        assert_eq!(takes(&shared, 4, now), [640, 320, 160, 0]);
         // Tiles as near as each other keep their order: from x = 8 the tiles at -16 and 16
         // are both 8 blocks away.
-        seat.settle([8.0, 64.0, 0.0], OVERWORLD, Some(source.clone()));
+        seat.settle([8.0, 64.0, 0.0], OVERWORLD, Some(source.clone()), None);
         for x in [16, -16] {
             shared.push(job(&seat, 0, x, &source), now);
         }
-        assert_eq!(takes(&shared, 2), [16, -16]);
+        assert_eq!(takes(&shared, 2, now), [16, -16]);
         // Players still take turns, each its own nearest.
         let other = front.seat(2, Arc::new(Tap::default()));
-        other.settle([0.0; 3], OVERWORLD, Some(source.clone()));
-        seat.settle([0.0; 3], OVERWORLD, Some(source.clone()));
+        other.settle([0.0; 3], OVERWORLD, Some(source.clone()), None);
+        seat.settle([0.0; 3], OVERWORLD, Some(source.clone()), None);
         for x in [320, 48] {
             shared.push(job(&seat, 0, x, &source), now);
         }
         shared.push(job(&other, 0, 480, &source), now);
-        assert_eq!(takes(&shared, 3), [48, 480, 320]);
+        assert_eq!(takes(&shared, 3, now), [48, 480, 320]);
     }
 
     #[test]
@@ -1588,7 +1637,7 @@ mod tests {
         let shared = Arc::new(WorkerShared::new(64, 1));
         let front = Front(Arc::downgrade(&shared));
         let seat = front.seat(1, Arc::new(Tap::default()));
-        seat.settle([0.0; 3], OVERWORLD, Some(source.clone()));
+        seat.settle([0.0; 3], OVERWORLD, Some(source.clone()), None);
         let now = Instant::now();
         // The far tile was asked a second ago, the near ones just now: a player on the move
         // keeps asking for nearer ones, which would leave the far tile waiting for ever.
@@ -1596,7 +1645,7 @@ mod tests {
         for x in [320, 0] {
             shared.push(job(&seat, 0, x, &source), now);
         }
-        assert_eq!(takes(&shared, 3), [640, 0, 320]);
+        assert_eq!(takes(&shared, 3, now), [640, 0, 320]);
     }
 
     #[test]
@@ -1616,7 +1665,12 @@ mod tests {
         wait_for("sampling starts", || gate.arrived() == 1);
         other.request(&request(9, 16), Instant::now());
         // The player is now 100,000 blocks away: past 64 chunks and `SLACK`.
-        player.settle([100_000.0, 64.0, 0.0], OVERWORLD, Some(source.clone()));
+        player.settle(
+            [100_000.0, 64.0, 0.0],
+            OVERWORLD,
+            Some(source.clone()),
+            None,
+        );
         gate.open();
         wait_for("all answered", || {
             tap.count() == 3 && other_tap.count() == 1
@@ -1656,7 +1710,12 @@ mod tests {
         }
         wait_for("sampling starts", || gate.arrived() == 1);
         // The player is now 100,000 blocks away, still in this level and source.
-        seat.settle([100_000.0, 64.0, 0.0], OVERWORLD, Some(source.clone()));
+        seat.settle(
+            [100_000.0, 64.0, 0.0],
+            OVERWORLD,
+            Some(source.clone()),
+            None,
+        );
         gate.open();
         // The tiles still queued are refused unsampled: the refusals go out behind the
         // backlog anyway, freeing their slots, while the sampled tile is held.
@@ -1684,16 +1743,16 @@ mod tests {
         let front = Front(Arc::downgrade(&shared));
         let now = Instant::now();
         let gone = front.seat(1, Arc::new(Tap::default()));
-        gone.settle([0.0; 3], OVERWORLD, Some(source.clone()));
+        gone.settle([0.0; 3], OVERWORLD, Some(source.clone()), None);
         shared.push(job(&gone, 0, 640, &source), now);
         let staying = front.seat(2, Arc::new(Tap::default()));
-        staying.settle([0.0; 3], OVERWORLD, Some(source.clone()));
+        staying.settle([0.0; 3], OVERWORLD, Some(source.clone()), None);
         shared.push(job(&staying, 0, 320, &source), now);
         // Changing level (unsettled, so no `Where` to judge by), then gone:
         // its queued tile is dropped, not sampled, and the other player's is taken.
         gone.unsettle();
         gone.close();
-        assert_eq!(takes(&shared, 1), [320]);
+        assert_eq!(takes(&shared, 1, now), [320]);
     }
 
     #[test]
@@ -1707,8 +1766,8 @@ mod tests {
         wait_for("sampling starts", || gate.arrived() == 1);
         left.request(&request(2, 16), Instant::now());
         protected.request(&request(3, 32), Instant::now());
-        left.settle([0.0; 3], NETHER, Some(source.clone()));
-        protected.settle([0.0; 3], OVERWORLD, None);
+        left.settle([0.0; 3], NETHER, Some(source.clone()), None);
+        protected.settle([0.0; 3], OVERWORLD, None, None);
         gate.open();
         wait_for("all answered", || {
             first_tap.count() + left_tap.count() + protected_tap.count() == 3
@@ -1739,7 +1798,12 @@ mod tests {
                 .sum::<usize>()
                 == 1
         });
-        a.settle([100_000.0, 64.0, 0.0], OVERWORLD, Some(source.clone()));
+        a.settle(
+            [100_000.0, 64.0, 0.0],
+            OVERWORLD,
+            Some(source.clone()),
+            None,
+        );
         gate.open();
         wait_for("both answered", || tap_a.count() + tap_b.count() == 2);
         let mut fresh = Counted(Arc::default());
@@ -1792,7 +1856,7 @@ mod tests {
         // Nothing is sent while the player's level is unknown.
         thread::sleep(Duration::from_millis(30));
         assert_eq!(tap.count(), 0);
-        seat.settle([0.0; 3], NETHER, Some(source.clone()));
+        seat.settle([0.0; 3], NETHER, Some(source.clone()), None);
         let reply = &tap.replies()[0];
         assert!(refused(reply));
         assert_eq!(reply_id(reply), Some(4));
@@ -1811,7 +1875,7 @@ mod tests {
         gate.open();
         wait_for("the tile waits", || lock(&seat.player).ready.len() == 1);
         assert_eq!(tap.count(), 0);
-        seat.settle([0.0; 3], OVERWORLD, Some(source));
+        seat.settle([0.0; 3], OVERWORLD, Some(source), None);
         assert!(!refused(&tap.replies()[0]));
     }
 
@@ -1823,7 +1887,7 @@ mod tests {
         seat.request(&request(4, -16), Instant::now());
         wait_for("sampling starts", || gate.arrived() == 1);
         // The tick settles the same level with no source: protected terrain.
-        seat.settle([0.0; 3], OVERWORLD, None);
+        seat.settle([0.0; 3], OVERWORLD, None, None);
         gate.open();
         wait_for("the reply", || tap.count() == 1);
         assert!(refused(&tap.replies()[0]));
@@ -1869,13 +1933,13 @@ mod tests {
         // The seat settles in another level, backlog still there: the held
         // reply is refused, not kept for a possible return to its level.
         seat.unsettle();
-        seat.settle([0.0; 3], NETHER, Some(source.clone()));
+        seat.settle([0.0; 3], NETHER, Some(source.clone()), None);
         wait_for("the refusal", || tap.count() == 1);
         assert!(refused(&tap.replies()[0]));
         assert_eq!(reply_id(&tap.replies()[0]), Some(4));
         // Back in the first level with room: nothing more is sent for it.
         tap.backlog.store(0, Ordering::Relaxed);
-        seat.settle([0.0; 3], OVERWORLD, Some(source));
+        seat.settle([0.0; 3], OVERWORLD, Some(source), None);
         thread::sleep(Duration::from_millis(30));
         assert_eq!(tap.count(), 1);
         assert_eq!(lock(&seat.player).in_flight, 0);
@@ -1908,7 +1972,7 @@ mod tests {
         }
         tap.backlog.store(BACKLOG + 1, Ordering::Relaxed);
         seat.unsettle();
-        seat.settle([0.0; 3], NETHER, Some(source.clone()));
+        seat.settle([0.0; 3], NETHER, Some(source.clone()), None);
         // Both A replies refused at once; B1 held for the backlog, its slot kept.
         let refusals: Vec<_> = tap
             .replies()
@@ -1925,7 +1989,7 @@ mod tests {
         // as a tile on the return to its level.
         tap.backlog.store(0, Ordering::Relaxed);
         seat.unsettle();
-        seat.settle([0.0; 3], OVERWORLD, Some(source));
+        seat.settle([0.0; 3], OVERWORLD, Some(source), None);
         let got: Vec<_> = tap
             .replies()
             .iter()

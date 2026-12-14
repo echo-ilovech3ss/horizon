@@ -11,6 +11,7 @@ COPY crates/horizon-guest-stack crates/horizon-guest-stack
 COPY crates/horizon-hooks crates/horizon-hooks
 COPY crates/horizon-perf-format crates/horizon-perf-format
 COPY crates/horizon-platform crates/horizon-platform
+COPY crates/horizon-simd crates/horizon-simd
 COPY crates/horizon-system crates/horizon-system
 COPY crates/horizon-telemetry crates/horizon-telemetry
 COPY crates/horizon-telemetry-server crates/horizon-telemetry-server

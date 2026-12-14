@@ -135,7 +135,7 @@ fn required_blending_loads_on_capable_adapters_and_preserves_attachment_states()
         let mut post = gpu.build_with_terrain(pack(requirement), geometry);
         assert!(post.terrain.is_some(), "{:?}", post.notes);
         let mut draws = 0;
-        let pixels = gpu.render_with_terrain(&mut post, [4, 4], &mut |pass, list, _, _| {
+        let pixels = gpu.render_with_terrain(&mut post, [4, 4], &mut |pass, list, _, _, _| {
             if matches!(list, TerrainList::Solid) {
                 draws += 1;
                 pass.set_vertex_buffer(0, vertices.slice(..));
