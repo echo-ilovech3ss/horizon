@@ -3,6 +3,8 @@
 //! line continuation), function tags and predicates.
 use crate::resource_source::ResourceSource;
 mod slot_sources;
+#[cfg(test)]
+mod worldgen_tests;
 use crate::zip::Zip;
 use std::{
     collections::BTreeMap,
@@ -156,19 +158,29 @@ pub(crate) fn discover_folder_with(
             }
         };
         let id = format!("file/{name}");
-        let source = if path.is_dir() && folder_metadata_present(&path) {
-            ResourceSource::directory(path)
+        // The metadata is read once here: the gate's parsed value is handed
+        // to `with_overlays`, so a zip's `pack.mcmeta` is not charged to the
+        // archive's shared unpack budget a second time.
+        let (source, meta) = if path.is_dir() {
+            let Some(meta) = folder_metadata(&path) else {
+                continue;
+            };
+            (ResourceSource::directory(path), meta)
         } else if path
             .file_name()
             .is_some_and(|n| n.to_string_lossy().ends_with(".zip"))
-            && let Ok(z) = Zip::open(&path)
-            && z.contains("pack.mcmeta")
         {
-            ResourceSource::opened_archive(z)
+            let Ok(z) = Zip::open(&path) else {
+                continue;
+            };
+            let Some(meta) = zip_metadata(&z, &id) else {
+                continue;
+            };
+            (ResourceSource::opened_archive(z), meta)
         } else {
             continue;
         };
-        if let Some(source) = with_overlays(&id, source) {
+        if let Some(source) = with_overlays(&id, source, Some(&meta)) {
             packs.push(DataPack {
                 id,
                 source,
@@ -183,14 +195,24 @@ pub(crate) fn discover_folder_with(
 /// `overlays` entries that apply to the data pack format laid over its base
 /// (`OverlayedPackResources`), so every reader of the pack sees them. None
 /// when the overlay section does not parse: vanilla then drops the pack.
-fn with_overlays(id: &str, base: ResourceSource) -> Option<ResourceSource> {
-    let meta = base
-        .read("pack.mcmeta")
-        .ok()
-        .and_then(|bytes| crate::packs::parse_meta(&bytes))
-        .unwrap_or_default();
-    let overlays = match crate::packs::overlays_for(&meta, horizon_core::version::DATA_PACK_FORMAT)
-    {
+fn with_overlays(
+    id: &str,
+    base: ResourceSource,
+    parsed: Option<&serde_json::Value>,
+) -> Option<ResourceSource> {
+    let fallback;
+    let meta = match parsed {
+        Some(meta) => meta,
+        None => {
+            fallback = base
+                .read("pack.mcmeta")
+                .ok()
+                .and_then(|bytes| crate::packs::parse_meta(&bytes))
+                .unwrap_or_default();
+            &fallback
+        }
+    };
+    let overlays = match crate::packs::overlays_for(meta, horizon_core::version::DATA_PACK_FORMAT) {
         Ok(overlays) => overlays,
         Err(error) => {
             log::warn!("Failed to read pack {id} metadata: {error}");
@@ -203,14 +225,39 @@ fn with_overlays(id: &str, base: ResourceSource) -> Option<ResourceSource> {
 }
 /// `Pack.readPackMetadata`: even its fallback codec requires a pack section
 /// and description. Keep this folder gate separate from format compatibility
-/// and the existing interpretation of the description component.
-fn folder_metadata_present(path: &Path) -> bool {
-    let Some(meta) = std::fs::read(path.join("pack.mcmeta"))
+/// and the existing interpretation of the description component. The parsed
+/// metadata rides along to `with_overlays`, which does not read it again.
+fn folder_metadata(path: &Path) -> Option<serde_json::Value> {
+    let meta = std::fs::read(path.join("pack.mcmeta"))
         .ok()
-        .and_then(|bytes| crate::packs::parse_meta(&bytes))
-    else {
-        return false;
+        .and_then(|bytes| crate::packs::parse_meta(&bytes))?;
+    metadata_present(&meta).then_some(meta)
+}
+/// The zip branch's [`folder_metadata`]: `Pack.readPackMetadata` reads a zip
+/// pack's metadata the same way, so a `pack.mcmeta` that does not parse (or
+/// has no description) drops the pack instead of loading it with the
+/// metadata defaulted away — with the failure logged, as the overlay gate
+/// below logs its own, so a dropped pack is not a silent one.
+fn zip_metadata(zip: &Zip, id: &str) -> Option<serde_json::Value> {
+    let bytes = match zip.read("pack.mcmeta") {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            log::warn!("Failed to read pack {id} metadata: {error}");
+            return None;
+        }
     };
+    let Some(meta) = crate::packs::parse_meta(&bytes) else {
+        log::warn!("Failed to read pack {id} metadata: pack.mcmeta does not parse");
+        return None;
+    };
+    if metadata_present(&meta) {
+        Some(meta)
+    } else {
+        log::warn!("Failed to read pack {id} metadata: pack.mcmeta has no pack description");
+        None
+    }
+}
+pub(crate) fn metadata_present(meta: &serde_json::Value) -> bool {
     meta.as_object()
         .and_then(|root| root.get("pack"))
         .and_then(serde_json::Value::as_object)
@@ -231,7 +278,7 @@ pub fn feature_packs(resources: &Path) -> Vec<DataPack> {
         let path = e.path();
         if path.join("pack.mcmeta").exists() {
             let id = e.file_name().to_string_lossy().into_owned();
-            let Some(source) = with_overlays(&id, ResourceSource::directory(path)) else {
+            let Some(source) = with_overlays(&id, ResourceSource::directory(path), None) else {
                 continue;
             };
             let mut pack = DataPack {
@@ -412,13 +459,12 @@ pub fn folder_stamp(dir: &Path) -> Vec<(String, Option<std::time::SystemTime>)> 
 }
 /// Create World's packs into the new world before it opens
 /// (`copyTempDataPackDirToNewWorld`): every pack of `dir` goes to
-/// `<world>/datapacks`, and `datapacks.json` enables those `selected`
-/// (lowest priority first) and disables the rest.
-pub fn install(dir: &Path, world: &Path, selected: &[String]) -> Result<(), String> {
+/// `<world>/datapacks`. Which of them are on is the world's level.dat
+/// `DataPacks` (`WorldDataConfiguration.dataPacks`), written with the level.
+pub fn install(dir: &Path, world: &Path) -> Result<(), String> {
     let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     let target = world.join("datapacks");
     std::fs::create_dir_all(&target).map_err(|e| err(&target, e))?;
-    let mut disabled = Vec::new();
     for pack in crate::packs::folder(dir, horizon_core::version::DATA_PACK_FORMAT) {
         let from = match &pack.source {
             crate::packs::Source::Dir(from) | crate::packs::Source::Zip(from) => from,
@@ -430,35 +476,67 @@ pub fn install(dir: &Path, world: &Path, selected: &[String]) -> Result<(), Stri
             }
         };
         copy(from, &target.join(pack.id.trim_start_matches("file/")))?;
-        if !selected.contains(&pack.id) {
-            disabled.push(pack.id);
-        }
     }
-    if !selected.iter().any(|id| id == "vanilla") {
-        disabled.push("vanilla".into());
-    }
-    let json = serde_json::json!({ "enabled": selected, "disabled": disabled });
-    let file = world.join("datapacks.json");
-    std::fs::write(&file, json.to_string()).map_err(|e| err(&file, e))
+    Ok(())
+}
+/// A world's data pack selection, `DataPackConfig`: the enabled pack ids,
+/// lowest priority first, and the disabled ones.
+pub type Selection = (Vec<String>, Vec<String>);
+/// The file older Horizon builds kept a world's selection in, instead of
+/// level.dat's `DataPacks`.
+pub const LEGACY_SELECTION_FILE: &str = "datapacks.json";
+/// The selection an older Horizon build saved in `<world>/datapacks.json`
+/// (`{"enabled": [...], "disabled": [...]}`), `None` without one. It stands
+/// for level.dat's `DataPacks` until the world is saved again, which writes
+/// the selection to level.dat and removes the file.
+pub fn legacy_selection(world: &Path) -> Option<Selection> {
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(world.join(LEGACY_SELECTION_FILE)).ok()?).ok()?;
+    let list = |key: &str| -> Vec<String> {
+        saved[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Some((list("enabled"), list("disabled")))
+}
+/// Whether `MinecraftServer.configurePackRepository` selects the built-in
+/// `vanilla` pack for the `saved` selection, when `enabled` are the other
+/// packs it selects: the selection lists it as enabled, or does not list it
+/// as disabled (a built-in pack is added automatically), or nothing else is
+/// selected ("No datapacks selected, forcing vanilla"). Vanilla's
+/// empty-selection check runs before `enableForcedFeaturePacks`, so a
+/// feature pack the selection did not list does not stop the forcing.
+pub fn vanilla_selected(saved: Option<&Selection>, enabled: &[String], packs: &[DataPack]) -> bool {
+    let listed: &[String] = saved.map_or(&[], |(on, _)| on);
+    let only_forced = enabled.iter().all(|id| {
+        !listed.contains(id)
+            && packs
+                .iter()
+                .find(|p| &p.id == id)
+                .is_some_and(|p| p.is_feature() && !p.features().is_empty())
+    });
+    saved.is_none_or(|(on, off)| {
+        on.iter().any(|id| id == "vanilla") || !off.iter().any(|id| id == "vanilla")
+    }) || only_forced
 }
 /// Re-Create World's packs from a saved world: a new folder holding a copy of
 /// its `datapacks` (`CreateWorldScreen.createTempDataPackDirFromExistingWorld`; `None` when the
-/// world has none), and the selection its `datapacks.json` makes, lowest
+/// world has none), and the selection its `saved` one (level.dat's `DataPacks`) makes, lowest
 /// priority first (`WorldOpenFlows.recreateWorldData` keeps the world's `DataConfiguration`).
 /// The built-in pack is selected unless the world turned it off.
-pub fn for_recreate(world: &Path) -> (Option<PathBuf>, Vec<String>) {
+pub fn for_recreate(world: &Path, saved: Option<&Selection>) -> (Option<PathBuf>, Vec<String>) {
     let packs = discover(world);
     // No flags here: the recreated world keeps the original's
     // `enabled_features`, and the flag-aware load re-adds the feature packs
     // it asks for (`for_recreate`'s selection only seeds the new world's
-    // `datapacks.json`).
-    let mut selected = enabled_ids(world, &packs, &[]);
-    let vanilla_off = std::fs::read(world.join("datapacks.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["disabled"].as_array().cloned())
-        .is_some_and(|a| a.iter().any(|id| id.as_str() == Some("vanilla")));
-    if !vanilla_off {
+    // `DataPacks`).
+    let mut selected = enabled_ids(saved, &packs, &[]);
+    if vanilla_selected(saved, &selected, &packs) {
         selected.insert(0, "vanilla".into());
     }
     if packs.is_empty() {
@@ -714,7 +792,7 @@ fn content_id(file: &str) -> Option<String> {
         "recipe" | "recipe_filter" | "loot_table" | "advancement" | "trade_set"
         | "villager_trade" | "dialog" | "damage_type" | "dimension_type" | "data_maps"
         | "enchantment" | "jukebox_song" | "instrument" | "predicate" | "item_modifier"
-        | "trim_material" | "trim_pattern" => kind,
+        | "painting_variant" | "banner_pattern" | "trim_material" | "trim_pattern" => kind,
         // A tag id is `{ns}:{path-under-tags}` (`tags/worldgen/biome/
         // test:sub/mytag`), the whole path after the namespace, so nested
         // registries keep their directory (`TagLoader`'s id shape).
@@ -730,8 +808,7 @@ fn content_id(file: &str) -> Option<String> {
 /// (`tags/<ns>:<registry>/<path>`).
 pub fn hides_content(filter: &PackFilter, key: &str) -> bool {
     key.split_once('/')
-        .and_then(|(kind, id)| Some((kind, id.split_once(':')?)))
-        .is_some_and(|(kind, (ns, path))| filter.hides(ns, &format!("{kind}/{path}.json")))
+        .is_some_and(|(kind, id)| filter.hides_resource(kind, id, ".json"))
 }
 /// `ns:path` for a file `data/<ns>/<kind>/<path>.<ext>`.
 fn resource_id(file: &str, kind: &str, ext: &str) -> Option<String> {
@@ -860,6 +937,7 @@ impl DataStore {
             let builtin = pack.id == "vanilla";
             for f in pack.list_kinds(&[
                 "advancement",
+                "banner_pattern",
                 "damage_type",
                 "data_maps",
                 "dialog",
@@ -870,6 +948,7 @@ impl DataStore {
                 "item_modifier",
                 "jukebox_song",
                 "loot_table",
+                "painting_variant",
                 "predicate",
                 "recipe",
                 "recipe_filter",
@@ -992,28 +1071,23 @@ impl DataStore {
     /// (`FallbackResourceManager`'s `PackEntry.filterAll`): a filtering
     /// pack and the packs above it start those ids afresh.
     fn hide_lower(&mut self, filter: &PackFilter) {
-        // `ns:path` of the files `data/<ns>/<folder>/<path><ext>`.
-        let hidden = |folder: &str, id: &str, ext: &str| {
-            id.split_once(':')
-                .is_some_and(|(ns, path)| filter.hides(ns, &format!("{folder}/{path}{ext}")))
-        };
         self.files.retain(|key, _| !hides_content(filter, key));
         self.functions
-            .retain(|id, _| !hidden("function", id, ".mcfunction"));
+            .retain(|id, _| !filter.hides_resource("function", id, ".mcfunction"));
         self.errors
-            .retain(|(id, _)| !hidden("function", id, ".mcfunction"));
+            .retain(|(id, _)| !filter.hides_resource("function", id, ".mcfunction"));
         self.function_tags
-            .retain(|id, _| !hidden("tags/function", id, ".json"));
+            .retain(|id, _| !filter.hides_resource("tags/function", id, ".json"));
         self.predicates
-            .retain(|id, _| !hidden("predicate", id, ".json"));
+            .retain(|id, _| !filter.hides_resource("predicate", id, ".json"));
         self.item_modifiers
-            .retain(|id, _| !hidden("item_modifier", id, ".json"));
+            .retain(|id, _| !filter.hides_resource("item_modifier", id, ".json"));
         self.slot_sources
-            .retain(|id, _| !hidden("slot_source", id, ".json"));
+            .retain(|id, _| !filter.hides_resource("slot_source", id, ".json"));
         self.slot_source_errors
-            .retain(|(id, _)| !hidden("slot_source", id, ".json"));
+            .retain(|(id, _)| !filter.hides_resource("slot_source", id, ".json"));
         self.slot_source_tags
-            .retain(|id, _| !hidden("tags/slot_source", id, ".json"));
+            .retain(|id, _| !filter.hides_resource("tags/slot_source", id, ".json"));
     }
     /// `ServerFunctionLibrary.getTag`: only valid function tags expand
     /// (nested tags included, each function once, each tag resolved once).
@@ -1340,9 +1414,13 @@ fn features_enabled(pack: &DataPack, enabled_features: &[String]) -> bool {
         .all(|f| enabled_features.iter().any(|e| e == f))
 }
 
-/// The ids of `packs` (a world's, from `discover`) that are enabled, lowest
-/// priority first: those `<world>/datapacks.json` lists as enabled, in its
-/// order, then every pack it lists neither way, in name order.
+/// `MinecraftServer.configurePackRepository`: the ids of `packs` (a world's,
+/// from `discover`) that are enabled, lowest priority first: those the
+/// world's `saved` selection (level.dat's `DataPacks`, or an older Horizon's
+/// `datapacks.json`) lists as enabled, in its order ("Missing data pack" for
+/// the rest), then every world pack it lists neither way, in name order
+/// ("Found new data pack {}, loading it automatically"). The built-in
+/// `vanilla` pack is not among `packs`: [`vanilla_selected`] says whether it is on.
 ///
 /// `enabled_features` are the world's feature flags
 /// (`WorldDataConfiguration.enabledFeatures`): a pack a pack file selected
@@ -1350,38 +1428,21 @@ fn features_enabled(pack: &DataPack, enabled_features: &[String]) -> bool {
 /// (`MinecraftServer.configurePackRepository`), and a feature pack whose
 /// features the world enables is forced on however the world's selection
 /// feels about it (`MinecraftServer.enableForcedFeaturePacks`).
-pub fn enabled_ids(world: &Path, packs: &[DataPack], enabled_features: &[String]) -> Vec<String> {
-    let file = std::fs::read(world.join("datapacks.json")).ok();
-    let saved: Option<serde_json::Value> =
-        file.as_deref().and_then(|b| serde_json::from_slice(b).ok());
-    let list = |key: &str| -> Vec<String> {
-        saved
-            .as_ref()
-            .and_then(|v| v[key].as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    // A world that has no `datapacks.json` yet (one another server saved) keeps the
-    // selection of its level.dat: a pack listed as disabled there is not a new pack.
-    let (listed, disabled) = if file.is_some() {
-        (list("enabled"), list("disabled"))
-    } else {
-        level_selection(world)
-    };
-    let mut enabled: Vec<String> = listed
-        .into_iter()
-        .filter(|id| packs.iter().any(|p| &p.id == id))
-        .filter(|id| {
-            packs
-                .iter()
-                .find(|p| &p.id == id)
-                .is_none_or(|p| features_enabled(p, enabled_features))
-        })
-        .collect();
+pub fn enabled_ids(
+    saved: Option<&Selection>,
+    packs: &[DataPack],
+    enabled_features: &[String],
+) -> Vec<String> {
+    let (listed, disabled) = saved.map_or((&[][..], &[][..]), |(on, off)| (&on[..], &off[..]));
+    let mut enabled: Vec<String> = Vec::new();
+    for id in listed {
+        let Some(pack) = packs.iter().find(|p| &p.id == id) else {
+            continue;
+        };
+        if features_enabled(pack, enabled_features) && !enabled.contains(id) {
+            enabled.push(id.clone());
+        }
+    }
     for p in packs {
         // A pack nobody mentions comes on (`PackRepository.reload` selects
         // every new pack), but a feature pack stays off until the world
@@ -1456,29 +1517,6 @@ pub fn save_safe_mode_selection(world: &Path, enabled: &[String]) -> std::io::Re
     )
 }
 
-/// The `DataPacks` of level.dat (`WorldDataConfiguration.dataPacks`): its `Enabled` and
-/// `Disabled` ids. Both empty when the world has no level.dat or no such lists.
-fn level_selection(world: &Path) -> (Vec<String>, Vec<String>) {
-    let root = horizon_world::datafix::files::read_dat(&world.join("level.dat"))
-        .ok()
-        .flatten();
-    let packs = root
-        .as_ref()
-        .and_then(|root| root.get("Data"))
-        .and_then(|data| data.get("DataPacks"));
-    let ids = |key: &str| match packs.and_then(|packs| packs.get(key)) {
-        Some(Tag::List(ids)) => ids
-            .iter()
-            .filter_map(|id| match id {
-                Tag::String(id) => id.to_string().ok(),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    (ids("Enabled"), ids("Disabled"))
-}
-
 /// Rebuild a data-pack selection, preserving its order and inserting required packs.
 pub fn selected_ids<'a>(
     packs: impl Iterator<Item = &'a DataPack>,
@@ -1502,38 +1540,58 @@ pub fn selected_ids<'a>(
         .collect()
 }
 
+/// The files of `packs` under `kinds`, lowest priority first, with each pack's
+/// `filter` section hiding matching files from every pack below it (and never
+/// its own), matching [`DataStore::load`].
+fn layered_pack_files<'a>(
+    packs: &[&'a DataPack],
+    kinds: &[&str],
+) -> (Vec<(&'a DataPack, String)>, Vec<PackFilter>) {
+    let mut files: Vec<(&'a DataPack, String)> = Vec::new();
+    let mut filters: Vec<PackFilter> = Vec::new();
+    for &pack in packs {
+        if let Some(filter) = pack.filter() {
+            files.retain(|(_, file)| !filter.hides_file(file));
+            filters.push(filter);
+        }
+        for file in pack.list_kinds(kinds) {
+            files.push((pack, file));
+        }
+    }
+    (files, filters)
+}
+
 /// The level stems of `packs` (`data/<namespace>/dimension/<path>.json`, lowest priority first,
 /// as `enabled_ids` orders them): the id `namespace:path` and the parsed JSON, a later pack's
 /// file for an id replacing an earlier one's. This is `context.datapackDimensions()` of
 /// `WorldOpenFlows.loadWorldStem`.
 pub fn dimension_stems(packs: &[&DataPack]) -> BTreeMap<String, serde_json::Value> {
     let mut out = BTreeMap::new();
-    for pack in packs {
-        for file in pack.list_kinds(&["dimension"]) {
-            let Some(rest) = file.strip_prefix("data/") else {
-                continue;
-            };
-            let Some((namespace, rest)) = rest.split_once('/') else {
-                continue;
-            };
-            let Some(path) = rest
-                .strip_prefix("dimension/")
-                .and_then(|p| p.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            // An id that is no safe folder name (`..`, an empty segment) would open a level
-            // outside the world's `dimensions` folder.
-            let id = format!("{namespace}:{path}");
-            if !horizon_core::level_id::valid_level_id(&id) {
-                continue;
-            }
-            if let Some(json) = pack
-                .read(&file)
-                .and_then(|b| serde_json::from_slice(&b).ok())
-            {
-                out.insert(id, json);
-            }
+    let (files, _) = layered_pack_files(packs, &["dimension"]);
+    for (pack, file) in files {
+        let Some(rest) = file.strip_prefix("data/") else {
+            continue;
+        };
+        let Some((namespace, rest)) = rest.split_once('/') else {
+            continue;
+        };
+        let Some(path) = rest
+            .strip_prefix("dimension/")
+            .and_then(|p| p.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        // An id that is no safe folder name (`..`, an empty segment) would open a level
+        // outside the world's `dimensions` folder.
+        let id = format!("{namespace}:{path}");
+        if !horizon_core::level_id::valid_level_id(&id) {
+            continue;
+        }
+        if let Some(json) = pack
+            .read(&file)
+            .and_then(|b| serde_json::from_slice(&b).ok())
+        {
+            out.insert(id, json);
         }
     }
     out
@@ -1563,25 +1621,28 @@ pub fn worldgen_overrides_over(
     for dimension in mods {
         out.add_mod_dimension(dimension);
     }
+    let (files, filters) = layered_pack_files(packs, &overrides::PACK_KINDS);
+    // Mod dimensions sit below every pack, so any pack's filter can hide them.
+    for filter in &filters {
+        out.hide_lower(filter);
+    }
     let mut not_read: BTreeMap<String, usize> = BTreeMap::new();
     let mut warnings = Vec::new();
-    for pack in packs {
-        for file in pack.list_kinds(&overrides::PACK_KINDS) {
-            if let Some(id) = overrides::template_id(&file) {
-                out.set_template(
-                    id,
-                    horizon_assets::resource_source::Resource::file(pack.source.clone(), file),
-                );
-                continue;
+    for (pack, file) in files {
+        if let Some(id) = overrides::template_id(&file) {
+            out.set_template(
+                id,
+                horizon_assets::resource_source::Resource::file(pack.source.clone(), file),
+            );
+            continue;
+        }
+        let read = || String::from_utf8(pack.read(&file)?).ok();
+        match out.add_file(&pack.id, &file, read) {
+            PackFile::Read | PackFile::Other => {}
+            PackFile::NotRead(kind) => {
+                *not_read.entry(format!("{}: {kind}", pack.id)).or_default() += 1
             }
-            let read = || String::from_utf8(pack.read(&file)?).ok();
-            match out.add_file(&pack.id, &file, read) {
-                PackFile::Read | PackFile::Other => {}
-                PackFile::NotRead(kind) => {
-                    *not_read.entry(format!("{}: {kind}", pack.id)).or_default() += 1
-                }
-                PackFile::Unreadable => warnings.push(format!("{}: {file}: unreadable", pack.id)),
-            }
+            PackFile::Unreadable => warnings.push(format!("{}: {file}: unreadable", pack.id)),
         }
     }
     warnings.extend(out.finish(biomes));
@@ -1741,11 +1802,14 @@ mod tests {
         let saved = r#"{"enabled":["file/fine","file/broken"],"disabled":[]}"#;
         std::fs::write(dir.join("datapacks.json"), saved).unwrap();
         let packs = discover(&dir);
-        assert_eq!(enabled_ids(&dir, &packs, &[]), ["file/fine", "file/broken"]);
+        assert_eq!(
+            enabled_ids(legacy_selection(&dir).as_ref(), &packs, &[]),
+            ["file/fine", "file/broken"]
+        );
 
         let before = select_safe_mode(&dir, &packs).unwrap();
         assert_eq!(before.as_deref(), Some(saved.as_bytes()));
-        let loaded = enabled_ids(&dir, &packs, &[]);
+        let loaded = enabled_ids(legacy_selection(&dir).as_ref(), &packs, &[]);
         assert!(loaded.is_empty(), "{loaded:?}");
 
         save_safe_mode_selection(&dir, &loaded).unwrap();
@@ -1753,7 +1817,10 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join("datapacks.json")).unwrap()).unwrap();
         assert_eq!(file, serde_json::json!({"enabled": [], "disabled": []}));
         // The next normal start finds both packs as new ones, in name order.
-        assert_eq!(enabled_ids(&dir, &packs, &[]), ["file/broken", "file/fine"]);
+        assert_eq!(
+            enabled_ids(legacy_selection(&dir).as_ref(), &packs, &[]),
+            ["file/broken", "file/fine"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2101,76 +2168,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The selection in a vanilla-saved level.dat's `DataPacks` (parsed by
+    /// `save::data_pack_selection`): `enabled_ids` follows it, and the legacy
+    /// `datapacks.json`, once written, stands for it instead.
     #[test]
-    fn enabled_packs_override_worldgen_in_order() {
-        let dir = std::env::temp_dir().join(format!("hz-datapack-worldgen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let write = |pack: &str, p: &str, t: &str| {
-            let path = dir.join("datapacks").join(pack).join(p);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, t).unwrap();
-        };
-        for pack in ["a", "b", "off"] {
-            write(pack, "pack.mcmeta", r#"{"pack":{"description":"fixture"}}"#);
-            write(pack, "data/minecraft/worldgen/noise/cave.json", pack);
-            write(pack, "data/p/structure/room/a.nbt", pack);
-            write(
-                pack,
-                "data/minecraft/tags/worldgen/biome/is_hill.json",
-                "{\"values\":[]}",
-            );
-        }
-        write("a", "data/minecraft/worldgen/biome/new_peaks.json", "{}");
-        write("a", "data/minecraft/worldgen/biome/plains.json", "{}");
-        write(
-            "a",
-            "data/minecraft/worldgen/world_preset/normal.json",
-            "{}",
-        );
-        write(
-            "b",
-            "data/minecraft/dimension_type/overworld.json",
-            "{\"min_y\":-64,\"height\":2096}",
-        );
-        // `b` is enabled first, so `a` (enabled after it) wins.
-        std::fs::write(
-            dir.join("datapacks.json"),
-            "{\"enabled\":[\"file/b\",\"file/a\"],\"disabled\":[\"file/off\"]}",
-        )
-        .unwrap();
-        let packs = discover(&dir);
-        let enabled = enabled_ids(&dir, &packs, &[]);
-        assert_eq!(enabled, ["file/b", "file/a"]);
-        let enabled: Vec<&DataPack> = enabled
-            .iter()
-            .map(|id| packs.iter().find(|p| &p.id == id).unwrap())
-            .collect();
-        let (o, warnings) = worldgen_overrides(&enabled, |b| b == "minecraft:plains");
-        assert_eq!(
-            o.entries("noises").collect::<Vec<_>>(),
-            [("minecraft:cave", "a")]
-        );
-        assert_eq!(o.templates().len(), 1);
-        assert_eq!(o.templates()["p:room/a"].read().unwrap(), b"a");
-        assert_eq!(
-            o.entries("biomes").collect::<Vec<_>>(),
-            [("minecraft:plains", "{}")]
-        );
-        let tag_packs: Vec<&str> = o.tags("biome_tags").map(|(_, p, _)| p).collect();
-        assert_eq!(tag_packs, ["file/b", "file/a"]);
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings[0].contains("minecraft:new_peaks"));
-        assert!(warnings[1].contains("worldgen/world_preset"));
-        assert_eq!(
-            o.level_height("minecraft:overworld").map(|h| h.height),
-            Some(2096)
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    /// A world as a vanilla server saved it: the selection is in level.dat, and the world
-    /// has no `datapacks.json`.
-    #[test]
-    fn a_world_without_a_selection_file_keeps_the_selection_of_its_level_dat() {
+    fn a_saved_level_dat_selection_selects_its_packs() {
         let dir =
             std::env::temp_dir().join(format!("hz-datapack-level-dat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2183,27 +2185,34 @@ mod tests {
             )
             .unwrap();
         }
-        let ids =
-            |ids: &[&str]| Tag::List(ids.iter().map(|id| Tag::String((*id).into())).collect());
-        let packs = Tag::compound([
-            ("Enabled", ids(&["vanilla", "file/on", "file/gone"])),
-            ("Disabled", ids(&["file/off", "trade_rebalance"])),
-        ]);
-        horizon_world::datafix::files::write_dat(
-            &dir.join("level.dat"),
-            &Tag::compound([("Data", Tag::compound([("DataPacks", packs)]))]),
-        )
-        .unwrap();
         let packs = discover(&dir);
-        // The enabled pack, then the one neither list names; the disabled one stays off.
-        assert_eq!(enabled_ids(&dir, &packs, &[]), ["file/on", "file/new"]);
+        // The selection a vanilla-saved level.dat holds (`save::data_pack_selection`
+        // parses it): the enabled pack, then the one neither list names; the
+        // disabled one stays off, the missing one is skipped.
+        let saved: Selection = (
+            ["vanilla", "file/on", "file/gone"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ["file/off", "trade_rebalance"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        assert_eq!(
+            enabled_ids(Some(&saved), &packs, &[]),
+            ["file/on", "file/new"]
+        );
         // Horizon's own selection file, once written, is the selection.
         std::fs::write(
             dir.join("datapacks.json"),
             r#"{"enabled":["file/off"],"disabled":["file/on","file/new"]}"#,
         )
         .unwrap();
-        assert_eq!(enabled_ids(&dir, &packs, &[]), ["file/off"]);
+        assert_eq!(
+            enabled_ids(legacy_selection(&dir).as_ref(), &packs, &[]),
+            ["file/off"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
     use horizon_core::nbt::parse_snbt;
@@ -3000,7 +3009,11 @@ mod tests {
         let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join("old.zip")).unwrap());
         zip.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())
             .unwrap();
-        std::io::Write::write_all(&mut zip, br#"{"pack":{"pack_format":48}}"#).unwrap();
+        std::io::Write::write_all(
+            &mut zip,
+            br#"{"pack":{"description":"fixture","pack_format":48}}"#,
+        )
+        .unwrap();
         zip.finish().unwrap();
         let infos = screen_packs(&dir, &root);
         let ids: Vec<&str> = infos.iter().map(|p| p.id.as_str()).collect();
@@ -3016,17 +3029,65 @@ mod tests {
                 Compat::Compatible
             ]
         );
-        let selected = ["vanilla", "file/old.zip", "file/fns"].map(String::from);
-        install(&dir, &world, &selected).unwrap();
+        install(&dir, &world).unwrap();
         let packs = discover(&world);
         let ids: Vec<&str> = packs.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["file/fns", "file/off", "file/old.zip"]);
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(world.join("datapacks.json")).unwrap()).unwrap();
-        assert_eq!(
-            saved,
-            serde_json::json!({"enabled": selected, "disabled": ["file/off"]})
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `Pack.readMetaAndCreate` reads a zip pack's metadata as a folder
+    /// pack's: a zip whose `pack.mcmeta` does not parse, or parses without
+    /// a description, is dropped rather than loaded with the metadata
+    /// defaulted away, while a sound zip loads beside a sound folder. The
+    /// same gate keeps a dropped pack out of the data-pack screen and out
+    /// of what `install` copies into a new world.
+    #[test]
+    fn a_zip_pack_with_unreadable_metadata_is_dropped() {
+        let root =
+            std::env::temp_dir().join(format!("hz-datapack-zip-metadata-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let zip_pack = |name: &str, meta: &[u8]| {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(root.join(name)).unwrap());
+            zip.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zip, meta).unwrap();
+            zip.finish().unwrap();
+        };
+        zip_pack("corrupt.zip", b"{");
+        zip_pack("nodescription.zip", br#"{"pack":{"pack_format":48}}"#);
+        zip_pack(
+            "sound.zip",
+            br#"{"pack":{"description":"fixture","pack_format":48}}"#,
         );
+        let folder = root.join("folderpack");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("pack.mcmeta"),
+            r#"{"pack":{"description":"fixture"}}"#,
+        )
+        .unwrap();
+        let bare = root.join("barefolder");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("pack.mcmeta"), r#"{"pack":{"pack_format":48}}"#).unwrap();
+        let packs = discover_folder(&root);
+        let ids: Vec<&str> = packs.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["file/folderpack", "file/sound.zip"]);
+        let screened: Vec<String> = screen_packs(&root, &root)
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(screened, ["file/folderpack", "file/sound.zip", "vanilla"]);
+        let world = std::env::temp_dir().join(format!(
+            "hz-datapack-zip-metadata-world-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&world);
+        install(&root, &world).unwrap();
+        let installed: Vec<String> = discover(&world).into_iter().map(|p| p.id).collect();
+        assert_eq!(installed, ["file/folderpack", "file/sound.zip"]);
+        let _ = std::fs::remove_dir_all(&world);
         let _ = std::fs::remove_dir_all(&root);
     }
 

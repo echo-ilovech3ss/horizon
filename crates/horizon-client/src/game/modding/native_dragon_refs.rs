@@ -5,7 +5,7 @@ use super::{
     commands::Target,
     dragon::{Dragon, Fight},
 };
-use mod_api::{DragonPhase, DragonRef, EntityRef, LivingRef, MobRef};
+use mod_api::{DragonFightState, DragonPhase, DragonRef, EntityRef, LevelRef, LivingRef, MobRef};
 
 impl Game<'_> {
     /// The dragon an entity handle names now.
@@ -69,15 +69,67 @@ impl Game<'_> {
         Some(self.native_dragon_fight(dragon)?.previously_killed)
     }
 
+    /// Snapshot of the End's dragon fight (`EnderDragonFight`), whether or not the dragon
+    /// is alive and while the End is parked. None for a stale handle, a client, a level
+    /// other than the End, or before the fight's first tick.
+    pub(super) fn level_dragon_fight(&self, level: LevelRef) -> Option<DragonFightState> {
+        self.native_level_world(level)?;
+        if level.dimension() != Dim::End.key() || !self.fight.loaded {
+            return None;
+        }
+        Some(DragonFightState::new(
+            self.fight.killed,
+            self.fight.previously_killed,
+            self.fight.respawn_stage(),
+            self.fight.alive_crystals,
+        ))
+    }
+
+    /// `EnderDragonFight.tryRespawn`: attempt to start the respawn sequence when the End
+    /// is in place on a logical server. Loads the fight first if needed.
+    pub(super) fn level_dragon_fight_try_respawn(&mut self, level: LevelRef) -> bool {
+        if self.native_level_world(level).is_none()
+            || level.dimension() != Dim::End.key()
+            || self.dim != Dim::End
+        {
+            return false;
+        }
+        self.try_respawn()
+    }
+
+    /// `EnderDragonFight.resetSpikeCrystals`: clear beams and invulnerability from spike
+    /// crystals when the End is in place on a logical server. Loads the fight first if needed.
+    pub(super) fn level_dragon_fight_reset_spike_crystals(&mut self, level: LevelRef) -> bool {
+        if self.native_level_world(level).is_none()
+            || level.dimension() != Dim::End.key()
+            || self.dim != Dim::End
+        {
+            return false;
+        }
+        self.load_fight();
+        self.reset_spike_crystals();
+        true
+    }
+
     /// `EnderDragon.canAttack` (`canBeSeenAsEnemy`) and `Mob.asValidTarget`
-    /// for the targets Horizon models: mobs and players. Armor stands, end
-    /// crystals and the like are not supported.
+    /// for the living targets Horizon models: mobs, players and armor
+    /// stands (the same refusals `armor_stand_targets` spells: invisible or
+    /// marker stands, and invulnerable ones). An end crystal is no
+    /// `LivingEntity` in vanilla either, so it can never be a mob target.
     fn native_dragon_valid_target(&self, target: Target) -> bool {
         match target {
             Target::Mob(id) => self
                 .mobs
                 .iter()
                 .any(|m| m.id == id && !m.removed && m.alive() && !m.invulnerable_flag),
+            Target::Stand(id) => self.armor_stands.iter().any(|a| {
+                // Positive health, as in `armor_stand_targets`: a NaN health
+                // a save can carry is no target either.
+                a.id == id && !a.invisible && !a.marker && a.health > 0.0 && {
+                    let (flag, window) = self.saved_invulnerability(a.id);
+                    !flag && window <= 0
+                }
+            }),
             Target::Player | Target::Guest(_) => self
                 .native_player_facts(target)
                 .is_some_and(|p| p.alive && !p.invulnerable && !matches!(p.mode, 1 | 3)),
@@ -279,7 +331,8 @@ mod tests {
                 assert_eq!(Dragon::from_nbt(&tag, 0).unwrap().persistent, want);
             }
 
-            // A target a mod set: valid mobs only, and it goes stale.
+            // A target a mod set: valid mobs and armor stands only, and it
+            // goes stale with the target's validity.
             let zombie = game.living(game.entity(12).unwrap()).unwrap();
             let shield = game.living(game.entity(13).unwrap()).unwrap();
             let stand = game.living(game.entity(14).unwrap()).unwrap();
@@ -287,8 +340,16 @@ mod tests {
             assert!(mob.set_target(game, Some(zombie)));
             assert_eq!(mob.target(game), Some(zombie));
             assert!(!mob.set_target(game, Some(shield)));
-            assert!(!mob.set_target(game, Some(stand)));
+            assert!(mob.set_target(game, Some(stand)));
+            assert_eq!(mob.target(game), Some(stand));
             assert!(!mob.set_target(game, Some(dragon.mob().living())));
+            assert_eq!(mob.target(game), Some(stand));
+            // A marker stand is no target, as in `armor_stand_targets`.
+            game.armor_stands[0].marker = true;
+            assert_eq!(mob.target(game), None);
+            assert!(!mob.set_target(game, Some(stand)));
+            game.armor_stands[0].marker = false;
+            assert!(mob.set_target(game, Some(zombie)));
             assert_eq!(mob.target(game), Some(zombie));
             game.mobs[0].invulnerable_flag = true;
             assert_eq!(mob.target(game), None);
@@ -591,7 +652,7 @@ mod tests {
             remote.profile = 42;
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:ender_dragon", [0.0; 3], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:ender_dragon", [0.0; 3], [0.0; 3]);
             place_parts(game);
             // The server tells this client of the dragon alone; the parts are its copies of it.
             let dragon = game.entity(15).unwrap();

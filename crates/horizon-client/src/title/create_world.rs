@@ -189,7 +189,8 @@ impl WorldOptions {
             None => (None, None, None),
         };
         let vanilla_preset = preset.as_deref().and_then(crate::save::WorldPreset::of_id);
-        let (pack_dir, data_packs) = crate::datapack::for_recreate(dir);
+        let saved = crate::datapack::legacy_selection(dir).or_else(|| level.data_packs.clone());
+        let (pack_dir, data_packs) = crate::datapack::for_recreate(dir, saved.as_ref());
         Self {
             hardcore: level.hardcore,
             difficulty: DIFFICULTIES
@@ -823,6 +824,7 @@ impl Title {
                 self.create_field(
                     atlas,
                     batch,
+                    cursor,
                     (super::WORLD_NAME, name, 32),
                     [gx + 1.0, gy + 13.0, 208.0],
                     focus == 0,
@@ -844,6 +846,7 @@ impl Title {
                 self.create_field(
                     atlas,
                     batch,
+                    cursor,
                     (super::WORLD_SEED, seed, 32),
                     [gx, gy + 41.0, 308.0],
                     focus == 1,
@@ -873,15 +876,23 @@ impl Title {
         &self,
         atlas: &HudAtlas,
         batch: &mut HudBatch,
+        cursor: (f32, f32),
         (id, value, max): (crate::clipboard::FieldId, &str, usize),
         [x, y, width]: [f32; 3],
         focused: bool,
         hint: Option<&str>,
     ) {
         let rect = [x, y, width, 20.0];
-        self.caret
-            .borrow_mut()
-            .draw(batch, atlas, (id, value, max), rect, focused, self.started);
+        let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+        self.caret.borrow_mut().draw_hovered(
+            batch,
+            atlas,
+            (id, value, max),
+            rect,
+            focused,
+            self.started,
+            hovered,
+        );
         crate::widgets::name_last_edit_box(|| {
             tr(if id == super::WORLD_NAME {
                 "selectWorld.enterName"

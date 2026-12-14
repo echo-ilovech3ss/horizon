@@ -1,4 +1,5 @@
 use super::*;
+use horizon_client::lan::guest::AfterArrival;
 
 impl Game<'_> {
     pub(in crate::game) fn guest_respawn(&mut self, conn: u32) {
@@ -12,6 +13,44 @@ impl Game<'_> {
         let world = self.world_spawn_position();
         let spawn = host.hub.guests[i].spawn.unwrap_or(world);
         if !host.hub.guests[i].dead {
+            return;
+        }
+        // A player of a resident region respawns in it, when the respawn point is in the region's level: the
+        // chunks round the world spawn are theirs to load (the split, merge or hand-off that follows takes the
+        // player to the region that has them). A respawn point in another level is a trip between levels: the
+        // dead player is handed to the server thread's game, which respawns them there at the start of this
+        // level's next pass (`Game::deliver_respawn_handoffs`); no region comes home for it.
+        if self.regions.link.is_some()
+            && self.options.dedicated.is_some()
+            && host.hub.guests[i]
+                .respawn_elsewhere
+                .as_ref()
+                .is_some_and(|saved| {
+                    RespawnConfig::from_saved(saved).dim != self.dim
+                        || host.hub.guests[i].dimension != self.dim.id()
+                })
+        {
+            let dim = self.dim;
+            let position = host.hub.guests[i].position;
+            let Some(kit) = self.lan.as_mut().and_then(|h| h.take_player_kit(conn, dim)) else {
+                return;
+            };
+            self.bind_lan_residents();
+            self.regions.conns_dirty = true;
+            self.regions
+                .tasks
+                .hand_off(crate::game::region_tasks::HandOff {
+                    kit,
+                    from: dim,
+                    arrival: crate::game::region_tasks::Arrival {
+                        dim,
+                        position,
+                        rotation: None,
+                        keep_motion: false,
+                    },
+                    trip: None,
+                    respawn: true,
+                });
             return;
         }
         let (uuid, entity_id) = (host.hub.guests[i].uuid, host.hub.guests[i].entity_id);
@@ -31,7 +70,21 @@ impl Game<'_> {
         // The new `ServerPlayer` is filed where it is placed, untold.
         self.entity_section_forget(entity_id as u32);
         // PlayerList.respawn removes the dead player (Player.remove).
-        self.guest_drop_carried(i);
+        // `LivingEntity.remove` rechecks the combat tracker, so a fight
+        // death ended leaves combat here, before the Respawn packet.
+        let combat_duration = self
+            .guest_combat
+            .get_mut(&conn)
+            .and_then(|tracker| tracker.take_death_leave());
+        if let Some(duration) = combat_duration
+            && let Some(host) = self.lan.as_ref()
+        {
+            host.hub.send_to(
+                conn,
+                &C::PlayerCombatEnd(play::PlayerCombatEnd { duration }),
+            );
+        }
+        self.guest_body_removed(i);
         // AbstractContainerScreen.tick / ServerPlayer.closeContainer: the dead
         // player's open container goes with it, so a chest's lid (its opener
         // count) falls instead of staying up for a player who is gone.
@@ -274,8 +327,13 @@ impl Game<'_> {
             self.respawn_trip(conn, config);
         } else if forced_spawn.is_none() {
             // TeleportTransition.createDefault: no point of its own, so the
-            // world spawn's free column once its chunks have loaded.
-            self.world_spawn_trip(conn, None);
+            // world spawn's free column once its chunks have loaded. A resident region's player gets it where
+            // they end up holding them, which may be another region (`Game::run_after_arrivals`).
+            if self.regions.link.is_some() {
+                host_after_arrival(self, i, AfterArrival::WorldSpawnTrip);
+            } else {
+                self.world_spawn_trip(conn, None);
+            }
         }
         // PlayerRespawnEvent, at the end of PlayerList.respawn: the player is
         // placed, in their respawn level, with their state swapped in so the
@@ -326,6 +384,8 @@ impl Game<'_> {
             // FishingHook.shouldStopFishing: its owner is dead.
             if let Some(play) = self.lan.as_mut().and_then(|host| host.play.get_mut(&conn)) {
                 play.hook.discard();
+                play.swings = 0;
+                play.swing.current = None;
             }
             // ServerPlayer.die: shoulder parrots are dropped at the death
             // spot before the loot and the death message. `host`'s borrow
@@ -338,6 +398,8 @@ impl Game<'_> {
         let here = host.hub.here(&host.hub.guests[gi]);
         let g = &host.hub.guests[gi];
         if g.health <= 0.0 && !g.dead {
+            // Once dead, client_loaded() is always false until respawn.
+            let loaded_before_death = g.client_loaded();
             host.hub.guests.update(gi, |g| {
                 g.dead = true;
                 g.last_death = Some((
@@ -347,6 +409,13 @@ impl Game<'_> {
             });
             let g = &host.hub.guests[gi];
             let (id, at) = (g.entity_id, g.position);
+            // `LivingEntity.remove` rechecks the combat tracker on any
+            // death, whatever route the death message takes below (an
+            // explicit cause, below the world, messages off): a fight this
+            // death ends leaves combat at removal, in `guest_respawn`.
+            if let Some(tracker) = self.guest_combat.get_mut(&conn) {
+                tracker.note_death_in_combat(self.world.game_time);
+            }
             let reward = Experience {
                 level: g.xp_level,
                 progress: g.xp_progress,
@@ -364,6 +433,31 @@ impl Game<'_> {
             let drops = (g.game_mode != SPECTATOR)
                 .then(|| [at[0], at[1] + g.eye_height() - f64::from(0.3f32), at[2]]);
             let cause = host.play.get_mut(&conn).and_then(|p| p.death_cause.take());
+            // Where in its life the guest died (horizon-rust/horizon#16273): the deaths around a join, a
+            // hand-off or a chunk still loading are told from the rest by this line and the death message that
+            // follows it.
+            if horizon_client::lan::guest::trace_movement() {
+                let ticks = host.hub.ticks;
+                let g = &host.hub.guests[gi];
+                let chunk = ((at[0].floor() as i32) >> 4, (at[2].floor() as i32) >> 4);
+                log::info!(
+                    "[death] {name} ({}): {} ticks after joining, {} after being placed, {} after entering the level, \
+                     {} after the last teleport; at ({:.2}, {:.2}, {:.2}) in {}; client loaded {}; chunk held by the \
+                     level {}, sent to the client {}",
+                    cause.as_deref().unwrap_or("combat"),
+                    ticks.saturating_sub(g.joined_tick),
+                    ticks.saturating_sub(g.placed_at),
+                    ticks.saturating_sub(g.level_entered),
+                    ticks.saturating_sub(g.teleport_tick),
+                    at[0],
+                    at[1],
+                    at[2],
+                    g.dimension,
+                    loaded_before_death,
+                    self.world.chunks.contains_key(&chunk),
+                    g.sent_chunks.contains(&chunk),
+                );
+            }
             // ServerPlayer.die opens with `gameEvent(ENTITY_DIE)` at the player:
             // sculk sensors and wardens hear the death.
             if here {
@@ -387,12 +481,19 @@ impl Game<'_> {
             // ServerPlayer.die: with showDeathMessages, the message goes to
             // the dying player's death screen and to everyone the team lets
             // see it; without it, the death screen gets an empty one.
+            // The dying player's own kill packet, when it cannot be
+            // encoded for the wire: `ServerPlayer.die`'s exceptionallySend
+            // fallback (death.attack.even_more_magic over a
+            // death.attack.message_too_long hover), built at the send. The
+            // broadcast keeps the full message, as vanilla's does.
+            let mut kill_message: Option<horizon_core::nbt::Tag> = None;
             let message = if self
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::SHOW_DEATH_MESSAGES)
             {
                 let me = self.player_text(&name, uuid);
+                let display_name = me.clone();
                 let text = match cause {
                     Some(key) => horizon_client::text::Text::translate(&key, &[me]),
                     None if at[1] < self.world.below_world_y() => {
@@ -401,6 +502,9 @@ impl Game<'_> {
                     None => self.guest_death_message(conn, me),
                 };
                 let message = horizon_client::lan::data::component_nbt(&text.component());
+                kill_message = Some(horizon_client::lan::data::component_nbt(
+                    &death_kill_message(&text, &display_name).component(),
+                ));
                 let board = &self.score.board;
                 let Some(host) = self.lan.as_ref() else {
                     return;
@@ -431,7 +535,16 @@ impl Game<'_> {
                         crate::game::chat::PLAYER_NAME,
                     )
                 {
-                    self.system_message(text);
+                    // A guest's `/kill` runs this death inside its command
+                    // capture: the broadcast above already told the guests,
+                    // so the host-window copy must bypass the capture or
+                    // the feedback would echo it to the issuing guest a
+                    // second time (#20506).
+                    if self.chat_capture.is_some() {
+                        self.system_message_local(text);
+                    } else {
+                        self.system_message(text);
+                    }
                 }
                 message
             } else {
@@ -442,7 +555,10 @@ impl Game<'_> {
             };
             host.hub.send_to(
                 conn,
-                &C::PlayerCombatKill(play::PlayerCombatKill { id, message }),
+                &C::PlayerCombatKill(play::PlayerCombatKill {
+                    id,
+                    message: kill_message.unwrap_or(message),
+                }),
             );
             // LivingEntity.die: the death animation, the dying player included.
             host.hub.entity_event(id, 3);
@@ -838,6 +954,80 @@ impl Game<'_> {
     }
 }
 
+/// Sets what the game that ends up holding guest `i` does for them at the start of its next tick.
+fn host_after_arrival(game: &mut Game<'_>, i: usize, what: AfterArrival) {
+    if let Some(host) = game.lan.as_mut() {
+        host.hub.guests.update(i, |g| g.after_arrival = Some(what));
+    }
+}
+
+impl Game<'_> {
+    /// What a player's game owes them at the start of its tick: a respawn at the world spawn finds its free
+    /// column ([`AfterArrival`]). A stray the server's thread holds for a level with resident regions waits: its
+    /// region does it.
+    pub(in crate::game) fn run_after_arrivals(&mut self) {
+        let on_server = self.regions.link.is_none();
+        let waits = on_server && self.level_has_residents(self.dim);
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let mut trips = Vec::new();
+        for g in host.hub.guests.iter() {
+            if !waits && g.placed && g.after_arrival == Some(AfterArrival::WorldSpawnTrip) {
+                trips.push(g.conn);
+            }
+        }
+        for conn in trips {
+            if let Some(host) = self.lan.as_mut()
+                && let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn)
+            {
+                host.hub.guests.update(i, |g| g.after_arrival = None);
+            }
+            self.world_spawn_trip(conn, None);
+        }
+    }
+}
+
+/// The message in a dying player's own `ClientboundPlayerCombatKillPacket`:
+/// `ServerPlayer.die`'s `PacketSendListener.exceptionallySend` fallback
+/// (ServerPlayer.java:901-911). Vanilla builds the substitute only when
+/// the send fails (`PacketSendListener.java:22-36`): the dying player then
+/// gets `death.attack.even_more_magic` under the display name, hovered by
+/// `death.attack.message_too_long` holding the message stripped to 256
+/// (UTF-16 units, as `Component.getString(256)` counts) in yellow, while
+/// every other recipient still gets the full message, as vanilla's
+/// broadcast does.
+///
+/// Horizon's send surface is `Guest::send`'s `try_encode`, which drops a
+/// refused packet — but for a component it never refuses: the NBT codec
+/// has no `validate`, and `Writer::nbt` silently degrades an unencodable
+/// tag to `End`. So the failure is detected the way vanilla's write
+/// fails: components travel as network NBT (`ByteBufCodecs`' tag codec),
+/// and `check_network_nbt` attempts that exact write (within the network
+/// quota, strings within modified-UTF-8 limits) and reads it back. Only
+/// when that fails does the substitute stand in.
+fn death_kill_message(
+    text: &horizon_client::text::Text,
+    display_name: &horizon_client::text::Text,
+) -> horizon_client::text::Text {
+    use horizon_client::text::{Style, Text, YELLOW};
+    let tag = horizon_client::lan::data::component_nbt(&text.component());
+    if horizon_protocol::buf::check_network_nbt(&tag).is_ok() {
+        return text.clone();
+    }
+    let plain = text.plain();
+    let truncated = crate::game::remote_chat::truncate_utf16(&plain, 256);
+    let explanation = Text::translate(
+        "death.attack.message_too_long",
+        &[Text::colored(truncated, YELLOW)],
+    );
+    let name = display_name.clone();
+    Text::translate("death.attack.even_more_magic", &[name]).with_style(&Style {
+        hover: Some(std::sync::Arc::new(explanation)),
+        ..Style::default()
+    })
+}
+
 /// `ServerPlayer.die`'s `clearFire()` and `setTicksFrozen(0)` on a dying
 /// player's body. `Entity.clearFire` keeps a negative count
 /// (`Math.min(0, remainingFireTicks)`); the on-fire flag follows `fire_ticks`.
@@ -847,8 +1037,14 @@ fn put_out_and_thaw(m: &mut horizon_client::motion::PlayerMotion) {
 }
 
 #[cfg(test)]
+#[path = "tests/combat_death_leave_tests.rs"]
+mod combat_death_leave_tests;
+#[cfg(test)]
 #[path = "tests/death_fire_frost_tests.rs"]
 mod death_fire_frost_tests;
+#[cfg(test)]
+#[path = "tests/death_message_fallback_tests.rs"]
+mod death_message_fallback_tests;
 #[cfg(test)]
 mod quarantine_tests {
     use super::*;

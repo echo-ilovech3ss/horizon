@@ -131,6 +131,8 @@ mod tests {
                     attacker: Some(Who::Player),
                     from: Some([0.0; 3]),
                     attacker_species: None,
+                    direct: false,
+                    direct_on_fire: false,
                 };
                 let mut mob = sheep(game, player_blow);
                 // The last hurt by a player, so the death rolls experience.
@@ -165,6 +167,8 @@ mod tests {
                     attacker: None,
                     from: None,
                     attacker_species: None,
+                    direct: false,
+                    direct_on_fire: false,
                 };
                 let mob = sheep(game, fall);
                 game.mob_died(&mob);
@@ -183,6 +187,8 @@ mod tests {
                         attacker: None,
                         from: None,
                         attacker_species: None,
+                        direct: false,
+                        direct_on_fire: false,
                     },
                 );
                 mob.health = 20.0;
@@ -205,6 +211,8 @@ mod tests {
                         attacker: Some(Who::Player),
                         from: Some([0.0; 3]),
                         attacker_species: None,
+                        direct: false,
+                        direct_on_fire: false,
                     },
                 );
                 game.mob_died(&mob);
@@ -296,6 +304,8 @@ mod tests {
                     attacker: None,
                     from: None,
                     attacker_species: None,
+                    direct: false,
+                    direct_on_fire: false,
                 };
                 let mob = sheep(game, fall);
                 game.mob_died(&mob);

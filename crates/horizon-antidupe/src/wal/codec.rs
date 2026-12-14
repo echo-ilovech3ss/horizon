@@ -11,6 +11,10 @@ use std::{
     sync::Arc,
 };
 
+/// A snapshot's format: 1 wrote each place's watched totals with their item names, 2 indexes
+/// them into a table of item names and one of distinct totals (see [`snapshot`]). Both read.
+pub(super) const SNAPSHOT_VERSION: u8 = 2;
+
 #[derive(Default)]
 struct Encode(Vec<u8>);
 struct Decode<'a>(&'a [u8]);
@@ -251,6 +255,93 @@ impl Encode {
         Ok(())
     }
 
+    /// The snapshot's watched section (version 2): the item names, the distinct totals as
+    /// (name, total) pairs, then each place with the index of its totals and of each vehicle's.
+    /// Nearly every place shares one map of zeros (`State::share`), found by its address.
+    fn watched_places<'a>(
+        &mut self,
+        places: &[(&'a PlaceKey, &'a Arc<WatchedCounts>, &'a VehicleCounts)],
+    ) -> io::Result<()> {
+        fn index<'m>(
+            counts: &'m WatchedCounts,
+            maps: &mut Vec<&'m WatchedCounts>,
+            by_value: &mut HashMap<&'m WatchedCounts, u32>,
+        ) -> io::Result<u32> {
+            if let Some(&at) = by_value.get(counts) {
+                return Ok(at);
+            }
+            let at = u32::try_from(maps.len())
+                .map_err(|_| invalid("anti-dupe storage collection is too large"))?;
+            maps.push(counts);
+            by_value.insert(counts, at);
+            Ok(at)
+        }
+        let mut maps = Vec::<&WatchedCounts>::new();
+        let mut by_value = HashMap::<&WatchedCounts, u32>::new();
+        let mut by_address = HashMap::<*const WatchedCounts, u32>::new();
+        let mut rows = Vec::with_capacity(places.len());
+        for &(_, counts, vehicles) in places {
+            let at = match by_address.get(&Arc::as_ptr(counts)) {
+                Some(&at) => at,
+                None => {
+                    let at = index(counts, &mut maps, &mut by_value)?;
+                    by_address.insert(Arc::as_ptr(counts), at);
+                    at
+                }
+            };
+            let vehicles = (vehicles.iter())
+                .map(|(&uuid, counts)| Ok((uuid, index(counts, &mut maps, &mut by_value)?)))
+                .collect::<io::Result<Vec<_>>>()?;
+            rows.push((at, vehicles));
+        }
+        let mut names = HashMap::<&str, u32>::new();
+        let mut name_list = Vec::<&str>::new();
+        for counts in &maps {
+            for item in counts.keys() {
+                if !names.contains_key(&**item) {
+                    names.insert(item, name_list.len() as u32);
+                    name_list.push(item);
+                }
+            }
+        }
+        self.len(name_list.len())?;
+        for name in name_list {
+            self.string(name)?;
+        }
+        self.len(maps.len())?;
+        for counts in maps {
+            self.len(counts.len())?;
+            for (item, &total) in counts {
+                self.u32(names[&**item]);
+                self.u64(total);
+            }
+        }
+        self.len(places.len())?;
+        for (&(place, _, _), (at, vehicles)) in places.iter().zip(rows) {
+            self.place(place)?;
+            self.u32(at);
+            self.len(vehicles.len())?;
+            for (uuid, at) in vehicles {
+                self.u128(uuid);
+                self.u32(at);
+            }
+        }
+        Ok(())
+    }
+
+    /// The version 1 watched section: each place's totals with their item names.
+    fn watched_places_v1(
+        &mut self,
+        places: &[(&PlaceKey, &Arc<WatchedCounts>, &VehicleCounts)],
+    ) -> io::Result<()> {
+        self.len(places.len())?;
+        for &(place, counts, vehicles) in places {
+            self.place(place)?;
+            self.watched(counts, vehicles)?;
+        }
+        Ok(())
+    }
+
     fn counts(&mut self, counts: &WatchedCounts) -> io::Result<()> {
         self.len(counts.len())?;
         for (item, &count) in counts {
@@ -280,6 +371,76 @@ impl<'a> Decode<'a> {
         (0..self.count(12)?)
             .map(|_| Ok((self.string()?, self.u64()?)))
             .collect()
+    }
+
+    /// [`Self::counts`] with each item name allocated once for the whole snapshot.
+    fn counts_named(&mut self, names: &mut HashSet<Arc<str>>) -> io::Result<WatchedCounts> {
+        (0..self.count(12)?)
+            .map(|_| {
+                let len = self.count(1)?;
+                let text = std::str::from_utf8(self.take(len)?).map_err(invalid_utf8)?;
+                let name = match names.get(text) {
+                    Some(name) => name.clone(),
+                    None => {
+                        let name = Arc::<str>::from(text);
+                        names.insert(name.clone());
+                        name
+                    }
+                };
+                Ok((name, self.u64()?))
+            })
+            .collect()
+    }
+
+    /// A version 1 snapshot's watched section, into the places it names.
+    fn watched_places_v1(&mut self, state: &mut State) -> io::Result<()> {
+        let mut names = HashSet::new();
+        for _ in 0..self.count(9)? {
+            let place = self.place()?;
+            let counts = self.counts_named(&mut names)?;
+            let vehicles = (0..self.count(20)?)
+                .map(|_| Ok((self.u128()?, self.counts_named(&mut names)?)))
+                .collect::<io::Result<_>>()?;
+            let counts = state.share(Arc::new(counts));
+            let saved = (state.sealed_places.get_mut(&place))
+                .ok_or_else(|| invalid("watched totals refer to an unknown place"))?;
+            saved.watched = Some(counts);
+            saved.vehicles = vehicles;
+        }
+        Ok(())
+    }
+
+    /// A version 2 snapshot's watched section (see `Encode::watched_places`).
+    fn watched_places(&mut self, state: &mut State) -> io::Result<()> {
+        let names = (0..self.count(4)?)
+            .map(|_| self.string())
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut maps = Vec::new();
+        for _ in 0..self.count(4)? {
+            let mut counts = WatchedCounts::new();
+            for _ in 0..self.count(12)? {
+                let name = (names.get(self.u32()? as usize))
+                    .ok_or_else(|| invalid("watched totals name an unknown item"))?;
+                counts.insert(name.clone(), self.u64()?);
+            }
+            maps.push(state.share(Arc::new(counts)));
+        }
+        let map = |at: u32| {
+            maps.get(at as usize)
+                .ok_or_else(|| invalid("watched totals index is out of bounds"))
+        };
+        for _ in 0..self.count(9)? {
+            let place = self.place()?;
+            let counts = map(self.u32()?)?.clone();
+            let vehicles = (0..self.count(20)?)
+                .map(|_| Ok((self.u128()?, WatchedCounts::clone(map(self.u32()?)?))))
+                .collect::<io::Result<_>>()?;
+            let saved = (state.sealed_places.get_mut(&place))
+                .ok_or_else(|| invalid("watched totals refer to an unknown place"))?;
+            saved.watched = Some(counts);
+            saved.vehicles = vehicles;
+        }
+        Ok(())
     }
 
     fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
@@ -635,7 +796,7 @@ fn decode_record(reader: &mut Decode<'_>) -> io::Result<RecordKind> {
             let ids = reader.ids()?;
             let (watched, vehicles) = if tag == 11 {
                 let (counts, vehicles) = reader.watched()?;
-                (Some(counts), vehicles)
+                (Some(Arc::new(counts)), vehicles)
             } else {
                 (None, VehicleCounts::new())
             };
@@ -697,6 +858,12 @@ pub(super) fn read_batch(version: u8, bytes: &[u8]) -> io::Result<(Batch, Vec<Re
 }
 
 pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
+    snapshot_as(state, SNAPSHOT_VERSION)
+}
+
+/// The payload of a snapshot in format `version` ([`SNAPSHOT_VERSION`], or 1 for tests that open
+/// a store as an earlier server wrote it).
+fn snapshot_as(state: &State, version: u8) -> io::Result<Vec<u8>> {
     let mut out = Encode(Vec::with_capacity(state.active.len().saturating_mul(40)));
     out.u16(state.instance);
     out.u64(state.high_water_seq);
@@ -752,10 +919,10 @@ pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
     let provenance =
         !state.minted.is_empty() || !state.sources.is_empty() || !state.held.is_empty();
     if !watched.is_empty() || provenance {
-        out.len(watched.len())?;
-        for (place, counts, vehicles) in watched {
-            out.place(place)?;
-            out.watched(counts, vehicles)?;
+        if version == VERSION {
+            out.watched_places_v1(&watched)?;
+        } else {
+            out.watched_places(&watched)?;
         }
     }
     if provenance {
@@ -777,7 +944,8 @@ pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
 
 pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u64)> {
     let mut reader = Decode(bytes);
-    if reader.u8()? != VERSION {
+    let version = reader.u8()?;
+    if version != VERSION && version != SNAPSHOT_VERSION {
         return Err(invalid("unsupported anti-dupe snapshot version"));
     }
     let generation = reader.u64()?;
@@ -843,15 +1011,10 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
         }
     }
     if !reader.0.is_empty() {
-        for _ in 0..reader.count(9)? {
-            let place = reader.place()?;
-            let (counts, vehicles) = reader.watched()?;
-            let saved = state
-                .sealed_places
-                .get_mut(&place)
-                .ok_or_else(|| invalid("watched totals refer to an unknown place"))?;
-            saved.watched = Some(counts);
-            saved.vehicles = vehicles;
+        if version == VERSION {
+            reader.watched_places_v1(&mut state)?;
+        } else {
+            reader.watched_places(&mut state)?;
         }
     }
     if !reader.0.is_empty() {
@@ -950,4 +1113,71 @@ pub(super) fn read_crash_doubt(bytes: &[u8]) -> io::Result<super::CrashDoubt> {
         bindings,
         places,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A snapshot keeps each place's watched totals and its vehicles' in the current format, and
+    /// a store an earlier server wrote in format 1 opens with the same totals.
+    #[test]
+    fn watched_totals_survive_both_snapshot_formats() {
+        let zeros: WatchedCounts = [
+            ("minecraft:diamond".into(), 0),
+            ("minecraft:emerald".into(), 0),
+        ]
+        .into();
+        let held: WatchedCounts = [
+            ("minecraft:diamond".into(), 6),
+            ("minecraft:emerald".into(), 0),
+        ]
+        .into();
+        let places = [
+            (
+                PlaceKey::Chunk(0, 0, 0),
+                zeros.clone(),
+                VehicleCounts::new(),
+            ),
+            (
+                PlaceKey::Chunk(0, 1, 0),
+                zeros.clone(),
+                VehicleCounts::new(),
+            ),
+            (
+                PlaceKey::Player(7),
+                held.clone(),
+                [(9u128, held.clone())].into(),
+            ),
+        ];
+        let mut state = State::new(1);
+        for (place, counts, vehicles) in &places {
+            state.apply(
+                1,
+                &RecordKind::Seal {
+                    place: place.clone(),
+                    ids: HashSet::new(),
+                    watched: Some(Arc::new(counts.clone())),
+                    vehicles: vehicles.clone(),
+                },
+            );
+        }
+        for version in [VERSION, SNAPSHOT_VERSION] {
+            let mut bytes = vec![version];
+            bytes.extend_from_slice(&5u64.to_le_bytes());
+            bytes.extend(snapshot_as(&state, version).unwrap());
+            let (read, generation) = read_snapshot(&bytes, 1).unwrap();
+            assert_eq!(generation, 5);
+            assert_eq!(read.sealed_places.len(), places.len());
+            for (place, counts, vehicles) in &places {
+                let saved = read.sealed_places.get(place).unwrap();
+                assert_eq!(
+                    saved.watched.as_deref(),
+                    Some(counts),
+                    "{version} {place:?}"
+                );
+                assert_eq!(&saved.vehicles, vehicles, "{version} {place:?}");
+            }
+        }
+    }
 }

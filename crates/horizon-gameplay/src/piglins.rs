@@ -2,6 +2,7 @@
 //! bartering when the admiring is over, and the hand-over of currency.
 use crate::piglin_level::PiglinLevel;
 use horizon_client::{
+    entities::ItemEntity,
     first_person::SwingAnimation,
     items::ItemStack,
     mobs::{
@@ -228,7 +229,10 @@ pub fn piglin_throw<L: PiglinLevel + ?Sized>(
         d[1] / len * VELOCITY,
         d[2] / len * VELOCITY,
     ];
-    l.spawn_item(stack, from, v, 10);
+    let id = m.id;
+    // BehaviorUtils.throwItem: ItemEntity.setThrower(the piglin), saved as Thrower.
+    let thrower = Some(l.mob_uuid(id));
+    l.spawn_item(stack, from, v, 10, thrower);
 }
 /// Piglins notice wanted items on the ground within 9 blocks (`PiglinAi.wantsToPickup`:
 /// gold and other loved items, nuggets, food, gear), walk to them and
@@ -285,7 +289,11 @@ pub fn piglin_pickups<L: PiglinLevel + ?Sized>(l: &mut L) {
                 // scaffolding occupied by the piglin as open rather than its stable top slab.
                 // Position-only context is sufficient because piglins never hold scaffolding.
                 let e = &dropped[j];
-                let at = Vec3::new(e.position.x, e.position.y + 0.2125, e.position.z);
+                let at = Vec3::new(
+                    e.position.x,
+                    e.position.y + ItemEntity::EYE_HEIGHT,
+                    e.position.z,
+                );
                 w.line_of_sight_for(Some(pos.y), eye, at)
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));

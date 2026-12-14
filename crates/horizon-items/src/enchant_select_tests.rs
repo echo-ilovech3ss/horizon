@@ -3,6 +3,18 @@ use super::*;
 #[test]
 fn loot_removed_enchantable_preserves_random() {
     let mut items = crate::enchant::tests::sample_items();
+    // The real diamond sword prototype carries `enchantable`; without it in
+    // the fixture a `!enchantable` removal has no prototype component to
+    // remove and leaves no marker, as vanilla's patch sanitising dictates.
+    let (prototype, _) =
+        horizon_core::nbt::parse_snbt(r#"{"minecraft:enchantable":{"value":15}}"#).unwrap();
+    let horizon_core::nbt::Tag::Compound(prototype) = prototype else {
+        panic!("a prototype compound");
+    };
+    items.component_defaults = std::sync::Arc::new(std::collections::HashMap::from([(
+        "minecraft:diamond_sword".to_owned(),
+        prototype,
+    )]));
     items.enchantments = crate::enchant::tests::sample().into();
     let props = horizon_world::chunk::BlockProperties::new();
     let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",

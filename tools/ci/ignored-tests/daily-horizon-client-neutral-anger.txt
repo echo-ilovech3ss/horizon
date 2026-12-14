@@ -1,0 +1,2 @@
+# A reloaded neutral mob (iron golem, bee) resumes its saved anger at a mob: the angry_at UUID resolves in the level and becomes its target.
+horizon-client game::last_hurt_by_mob_tests::a_reloaded_neutral_mob_resumes_its_anger_at_a_mob lib daily resources

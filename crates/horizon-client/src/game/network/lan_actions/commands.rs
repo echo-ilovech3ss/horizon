@@ -41,14 +41,50 @@ impl Game<'_> {
         }
         // ListPlayersCommand needs no permission and lists every player. A mod that took `list`
         // over (`replace_vanilla_commands`) answers it instead, as every other path asks.
-        let words: Vec<&str> = command.split(' ').collect();
+        // Vanilla registers `list` with no `requires`, so it runs at permission 0; Horizon's
+        // guest-commands flag promises more on a published world: with guest command access
+        // off, a non-operator guest gets the unknown-command answer instead of every name
+        // and UUID. Operators (the integrated owner included) keep it, as they keep the
+        // native commands below.
+        // `split_whitespace`, not `split(' ')`: the gate must also recognise
+        // `list  uuids` and `list<TAB>uuids`, so those spellings cannot slip
+        // past it to the queued dispatcher when guest access is off. (With
+        // access on, this shortcut answers them, where the queued dispatcher
+        // would syntax-error on the extra separator.)
+        let words: Vec<&str> = command.split_whitespace().collect();
         let Some(host) = self.lan.as_ref() else {
             return;
         };
-        if words[0] == "list"
+        if words.first() == Some(&"list")
             && (words.len() == 1 || words[1..] == ["uuids"])
             && self.native_commands.taken("list").is_none()
         {
+            let allowed = self.options.dedicated.is_some() || self.allow_commands();
+            // Operators keep `list` even at permission level zero (an ops.json
+            // entry, `admin_feedback::is_op`), and so do local splitscreen
+            // seats: neither is the remote LAN guest this gate targets.
+            let guest_commands = host.hub.guest(conn).is_some_and(|g| {
+                g.permission > 0
+                    || host.hub.split_players.contains(&g.uuid)
+                    || admin_feedback::is_op(&host.hub, g.uuid)
+            }) || if host.hub.config.integrated {
+                    host.hub.config.guest_commands
+                } else {
+                    host.settings.guest_commands && allowed
+                };
+            if !guest_commands {
+                host.hub.send_to(
+                    conn,
+                    &C::SystemChat(play::SystemChat {
+                        content: horizon_protocol::text::translatable(
+                            "command.unknown.command",
+                            &[],
+                        ),
+                        overlay: false,
+                    }),
+                );
+                return;
+            }
             let content = host.hub.list_reply(words.len() == 2);
             host.hub.send_to(
                 conn,
@@ -61,7 +97,7 @@ impl Game<'_> {
         }
         // A native mod's command, for every player its level allows,
         // whether the world allows commands or not (game/modding/native_server.rs).
-        let allowed = self.options.dedicated.is_some() || self.allow_commands();
+        let allowed = self.is_logical_server() || self.allow_commands();
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -123,6 +159,7 @@ impl Game<'_> {
     /// The guests' queued commands, run with the hub in `self.lan` so that
     /// they reach the other players too (`/give Bob`, `/tp Bob`, `/kick`).
     pub(in crate::game) fn run_guest_commands(&mut self) {
+        self.retry_deferred_commands();
         loop {
             let Some(host) = self.lan.as_mut() else {
                 return;
@@ -148,9 +185,12 @@ impl Game<'_> {
         c: GuestCommand,
     ) -> Option<(bool, Vec<horizon_client::text::Text>)> {
         let swap = self.enter_guest(c.conn)?;
-        let (mut ok, mut lines) = self.in_entered_turn(swap, |game| {
+        let (mut ok, mut lines, scattered, routed) = self.in_entered_turn(swap, |game| {
             game.chat_capture = Some(Vec::new());
+            game.regions.routed_away = false;
             let level = std::mem::replace(&mut game.ui.registries.permission, c.permission);
+            game.regions.deferrable =
+                !c.quiet && crate::game::region_tasks::is_teleport_command(&c.command);
             let ok = if game.perform_native_command(c.conn, c.permission, &c.command) {
                 true
             } else if c.quiet {
@@ -159,8 +199,19 @@ impl Game<'_> {
                 game.run_command(&c.command)
             };
             game.ui.registries.permission = level;
-            (ok, game.chat_capture.take().unwrap_or_default())
+            game.regions.deferrable = false;
+            let lines = game.chat_capture.take().unwrap_or_default();
+            // What the command sent to other regions (region_scatter.rs): their answers come in a tick or two.
+            let scattered = game.take_scattered();
+            let routed = std::mem::take(&mut game.regions.routed_away);
+            (ok, lines, scattered, routed)
         });
+        // The command asked another region something: it is held, and run again from the start once the answer
+        // is in. What its failed run said is not told.
+        if std::mem::take(&mut self.regions.command_deferred) {
+            self.hold_command(c);
+            return Some((true, Vec::new()));
+        }
         if !self.save_after_guest_turn.is_empty() {
             let deferred = std::mem::take(&mut self.save_after_guest_turn);
             ok = self.finish_deferred_save_all(deferred, &mut lines) && ok;
@@ -174,6 +225,17 @@ impl Game<'_> {
         }
         // What the command earned is announced before its feedback.
         self.announce_guest_advancements();
+        if !scattered.is_empty() {
+            // A command given whole to another game did nothing here: what that game says is what is told.
+            let local = crate::game::region_tasks::Outcome {
+                ok: ok && !routed,
+                lines: lines.clone(),
+                ..Default::default()
+            };
+            self.hold_for_regions(c.conn, scattered, local);
+            self.send_admin_feedback(Some(c.conn));
+            return Some((ok, lines));
+        }
         for line in &lines {
             let Some(host) = self.lan.as_ref() else {
                 return Some((ok, lines));
@@ -189,6 +251,42 @@ impl Game<'_> {
         // The other operators hear of it; never the player whose command it was.
         self.send_admin_feedback(Some(c.conn));
         Some((ok, lines))
+    }
+
+    /// Holds the lines of a command that also ran in other regions until they answer, then tells the player what
+    /// the regions where it did something said (or, where it did nothing anywhere, its own region's failure).
+    fn hold_for_regions(
+        &mut self,
+        conn: u32,
+        scattered: Vec<(
+            std::sync::mpsc::Receiver<crate::game::region_tasks::Outcome>,
+            usize,
+        )>,
+        local: crate::game::region_tasks::Outcome,
+    ) {
+        let Some(sender) = self
+            .lan
+            .as_ref()
+            .and_then(|h| h.hub.guest(conn))
+            .map(|g| g.sender.clone())
+        else {
+            return;
+        };
+        self.regions.tasks.gather(
+            scattered,
+            local,
+            Box::new(move |_, local, got| {
+                for line in crate::game::region_tasks::merged_lines(local, got) {
+                    sender.send(
+                        C::SystemChat(play::SystemChat {
+                            content: horizon_client::lan::data::component_nbt(&line.component()),
+                            overlay: false,
+                        })
+                        .encode(),
+                    );
+                }
+            }),
+        );
     }
 
     /// The `broadcastToAdmins` lines a command queued (`source`: the guest
@@ -270,10 +368,10 @@ impl Game<'_> {
         } else {
             std::sync::Arc::new(self.ui.dispatcher.0.without_paths(&hidden_paths))
         };
-        // Server players and lists, not the host's registries: a dedicated server has no local player.
+        // Server players and lists, not the host's registries: a logical server has no local player.
         let triggers =
             super::super::scoreboard::trigger_objectives_for(&self.score.board, &player_name);
-        let mut players = if self.options.dedicated.is_some() {
+        let mut players = if self.is_logical_server() {
             Vec::new()
         } else {
             self.ui.registries.players.clone()

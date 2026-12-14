@@ -351,6 +351,10 @@ impl Game<'_> {
                         attacker: owner.map(horizon_client::mobs::Who::Mob),
                         from: Some(f.pos),
                         attacker_species: None,
+                        // `indirectMagic(fangs, owner)`: the fangs are the
+                        // direct entity with or without an owner.
+                        direct: true,
+                        direct_on_fire: false,
                     },
                 )
                 && owner.is_some()

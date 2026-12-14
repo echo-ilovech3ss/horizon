@@ -122,6 +122,12 @@ pub struct Memories {
     /// A hoglin's `NEAREST_VISIBLE_ADULT_HOGLINS` and a piglin's
     /// `NEAREST_VISIBLE_ADULT_PIGLINS` (brutes too), nearest first.
     pub adults: Vec<u32>,
+    /// A piglin's or brute's `NEARBY_ADULT_PIGLINS`:
+    /// `PiglinAi.findNearbyAdultPiglins` over the `NEAREST_LIVING_ENTITIES`
+    /// sensor list — the adult piglins and brutes in follow range, nearest
+    /// first, with no line-of-sight test, as last sensed. The anger and
+    /// hunt broadcasts read this list, not a live scan.
+    pub nearby_adults: Vec<u32>,
     /// A piglin's `NEAREST_VISIBLE_ZOMBIFIED`.
     pub zombified: Option<Who>,
     /// A piglin's `NEAREST_VISIBLE_NEMESIS`: a wither skeleton or a wither.
@@ -255,9 +261,13 @@ impl Memories {
 }
 /// `Sensor.isEntityTargetable`: `TargetingConditions.forNonCombat()` within
 /// the follow range and in sight, which a `NearestVisibleLivingEntities`
-/// applies to every entity it lists.
+/// applies to every entity it lists. The range is scaled by the target's
+/// visibility, except for the body's current attack target (`ai.target`,
+/// the stand-in for the `ATTACK_TARGET` memory), which is tested with
+/// invisibility testing ignored.
 fn visible(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
     let range = m.attrs.follow_range;
+    let current = m.ai.target == Some(who);
     match who {
         Who::Player => {
             let Some(p) = w.selected_player() else {
@@ -266,13 +276,22 @@ fn visible(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
             if !p.alive || p.spectator {
                 return false;
             }
-            let r =
-                (range * w.player_visibility(p, m.id, p.visibility_percent(m.species()))).max(2.0);
+            let visibility = if current {
+                1.0
+            } else {
+                w.player_visibility(p, m.id, p.visibility_percent(m.species()))
+            };
+            let r = (range * visibility).max(2.0);
             m.distance_sqr(p.position) <= r * r && m.sees(w, who)
         }
         Who::Mob(id) => {
             let Some(s) = w.seen(id) else { return false };
-            s.alive && m.distance_sqr(s.position) <= range * range && m.sees(w, who)
+            let reach = if current {
+                range.max(2.0).powi(2)
+            } else {
+                w.reach_sqr(id, m, range)
+            };
+            s.alive && m.distance_sqr(s.position) <= reach && m.sees(w, who)
         }
     }
 }
@@ -320,9 +339,12 @@ fn hoglin_sense(m: &mut Mob, w: &MobWorld) {
 /// `PiglinSpecificSensor.doTick`: what a piglin sees: adult piglins (brutes
 /// too) and hoglins counted, the nearest baby hoglin, the nearest zombified
 /// piglin or zoglin, the nearest wither skeleton or wither, a player holding
-/// gold, and `NEAREST_TARGETABLE_PLAYER_NOT_WEARING_GOLD`.
+/// gold, and `NEAREST_TARGETABLE_PLAYER_NOT_WEARING_GOLD`. It also stores
+/// `NEARBY_ADULT_PIGLINS` from the `NEAREST_LIVING_ENTITIES` list, which
+/// needs no sight test (see [`sense_nearby_adults`]).
 fn piglin_sense(m: &mut Mob, w: &MobWorld) {
     let mut adults = Vec::new();
+    let mut nearby_adults = Vec::new();
     let mut hoglins = 0;
     let mut baby_hoglin = None;
     let mut zombified = None;
@@ -352,6 +374,9 @@ fn piglin_sense(m: &mut Mob, w: &MobWorld) {
             Who::Mob(id) => {
                 let Some(s) = w.seen(id) else { continue };
                 let (species, baby) = (s.species, s.baby);
+                if !baby && matches!(species, Species::Piglin | Species::PiglinBrute) {
+                    nearby_adults.push(id);
+                }
                 match species {
                     Species::Hoglin if baby && baby_hoglin.is_none() && visible(m, w, who) => {
                         baby_hoglin = Some(id);
@@ -385,12 +410,29 @@ fn piglin_sense(m: &mut Mob, w: &MobWorld) {
     b.hurt = hurt;
     b.piglins = adults.len() as i32;
     b.adults = adults;
+    b.nearby_adults = nearby_adults;
     b.hoglins = hoglins;
     b.baby_hoglin = baby_hoglin;
     b.zombified = zombified;
     b.nemesis = nemesis;
     b.gold_less_player = gold_less_player;
     b.sees_loved = loved;
+}
+/// `PiglinAi.findNearbyAdultPiglins` at sense time, for a brute: the
+/// `NEAREST_LIVING_ENTITIES` list's adult piglins and brutes, nearest
+/// first, no sight test. `piglin_sense` collects the same list in its
+/// loop; a brute's `PiglinBruteSpecificSensor` run stores only this.
+fn sense_nearby_adults(m: &mut Mob, w: &MobWorld) {
+    let mut nearby_adults = Vec::new();
+    for who in living_near(m, w) {
+        let Who::Mob(id) = who else { continue };
+        if w.seen(id)
+            .is_some_and(|s| !s.baby && matches!(s.species, Species::Piglin | Species::PiglinBrute))
+        {
+            nearby_adults.push(id);
+        }
+    }
+    m.extra.piglin.nearby_adults = nearby_adults;
 }
 /// `Brain.setActiveActivityToFirstValid`: the first valid activity of a
 /// piglin's list (admiring, fighting, avoiding, celebrating, riding, idle), of
@@ -887,17 +929,65 @@ fn much_further_than_target(m: &Mob, w: &MobWorld, other: Vec3) -> bool {
 }
 /// `Sensor.isEntityAttackable`, or `isEntityAttackableIgnoringLineOfSight`
 /// without `check_sight`: `TargetingConditions.forCombat()` within the
-/// follow range.
+/// follow range, scaled by the target's visibility except for the body's
+/// current attack target, which ignores invisibility testing.
 fn attackable(m: &mut Mob, w: &MobWorld, who: Who, check_sight: bool) -> bool {
     let range = m.attrs.follow_range;
+    let current = m.ai.target == Some(who);
     match who {
+        Who::Player if current => m.can_target_player_ignoring_visibility(w, range, check_sight),
         Who::Player => m.can_target_player(w, range, check_sight),
         Who::Mob(id) => {
             let Some(s) = w.seen(id) else { return false };
+            let reach = if current {
+                range.max(2.0).powi(2)
+            } else {
+                w.reach_sqr(id, m, range)
+            };
             s.alive
                 && !s.playing_dead
-                && m.distance_sqr(s.position) <= range * range
+                && m.distance_sqr(s.position) <= reach
                 && (!check_sight || m.sees(w, who))
+        }
+    }
+}
+/// `Sensor.isEntityAttackableIgnoringLineOfSight(recipient, target)` for a
+/// broadcast recipient known only by its snapshot: `PiglinAi.setAngerTarget`'s
+/// own recheck — forCombat within the recipient's follow range, no sight
+/// test, scaled by the target's visibility as seen by the recipient. The
+/// recipient's current attack target (`Seen::target`, piglins' stand-in for
+/// the `ATTACK_TARGET` memory) ignores invisibility testing. The player
+/// rules are `can_target_player`'s (alive, not spectator or creative, never
+/// an ally) at the recipient's range.
+fn recipient_attackable(recipient: &Seen, w: &MobWorld, by: Who) -> bool {
+    let range = recipient.follow_range;
+    let current = recipient.target == Some(by);
+    match by {
+        Who::Player => {
+            let Some(p) = w.selected_player() else {
+                return false;
+            };
+            let reach = if current {
+                range.max(2.0).powi(2)
+            } else {
+                let visibility =
+                    w.player_visibility(p, recipient.id, p.visibility_percent(recipient.species));
+                (range * visibility).max(2.0).powi(2)
+            };
+            p.alive
+                && !p.spectator
+                && !p.creative
+                && !p.allies.contains(&recipient.id)
+                && recipient.position.distance_squared(p.position) <= reach
+        }
+        Who::Mob(id) => {
+            let Some(t) = w.seen(id) else { return false };
+            let reach = if current {
+                range.max(2.0).powi(2)
+            } else {
+                w.seen_reach_sqr(id, recipient.id, recipient.species, range)
+            };
+            t.alive && !t.playing_dead && recipient.position.distance_squared(t.position) <= reach
         }
     }
 }
@@ -990,28 +1080,30 @@ fn same_type(w: &MobWorld, a: Who, b: Who) -> bool {
     }
 }
 /// `PiglinAi.broadcastAngerTarget`: as a hit on a baby, or on an adult that
-/// retaliates, calls it, the adult piglins around it that have no target
-/// (brutes too, unless the attacker is a hoglin, which they cannot hunt) take
-/// the attacker as theirs.
-fn broadcast_anger(m: &Mob, w: &MobWorld, by: Who, at: Vec3, events: &mut Vec<MobEvent>) {
-    let range = m.attrs.follow_range;
+/// retaliates, calls it, the adult piglins of its stored
+/// `NEARBY_ADULT_PIGLINS` that have no target (brutes too, unless the
+/// attacker is a hoglin, which they cannot hunt) take the attacker as
+/// theirs. Membership is the sensor list as last sensed, not a live scan;
+/// who is called is read from that list, nearest first. Each recipient is
+/// then rechecked as `PiglinAi.setAngerTarget` rechecks it: a hoglin
+/// attacker asks the recipient piglin `canHunt`, and the target must be
+/// attackable ignoring line of sight from the recipient.
+fn broadcast_anger(m: &Mob, w: &MobWorld, by: Who, events: &mut Vec<MobEvent>) {
     let hoglin = species_of(w, by) == Some(Species::Hoglin);
     let huntable = matches!(by, Who::Mob(id) if w.seen(id).is_some_and(|s| s.huntable));
     if hoglin && !huntable {
         return;
     }
-    let id = m.id;
-    let others: Vec<u32> = w
-        .nearby(m.position, range, move |s| {
-            s.id != id
-                && !s.baby
-                && s.target.is_none()
-                && (s.species == Species::Piglin || (s.species == Species::PiglinBrute && !hoglin))
-                && s.position.distance_squared(at) <= range * range
-        })
-        .map(|s| s.id)
-        .collect();
-    for mob in others {
+    for &mob in &m.extra.piglin.nearby_adults {
+        let Some(s) = w.seen(mob) else { continue };
+        if !s.alive
+            || s.target.is_some()
+            || !(s.species == Species::Piglin || (s.species == Species::PiglinBrute && !hoglin))
+            || (hoglin && s.cannot_hunt)
+            || !recipient_attackable(s, w, by)
+        {
+            continue;
+        }
         events.push(w.route_player_event(MobEvent::SetTarget {
             mob,
             target: by,
@@ -1028,15 +1120,13 @@ fn broadcast_anger(m: &Mob, w: &MobWorld, by: Who, at: Vec3, events: &mut Vec<Mo
 /// player, so the game answers the event; `player` is the attacker's
 /// connection, which the mob's tick fills in.
 fn broadcast_universal_anger(m: &Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    let piglins = living_near(m, w)
-        .into_iter()
-        .filter_map(|who| match who {
-            Who::Mob(id) => w.seen(id).and_then(|s| {
-                (!s.baby && matches!(s.species, Species::Piglin | Species::PiglinBrute))
-                    .then_some(id)
-            }),
-            Who::Player => None,
-        })
+    let piglins = m
+        .extra
+        .piglin
+        .nearby_adults
+        .iter()
+        .copied()
+        .filter(|&id| w.seen(id).is_some_and(|s| s.alive))
         .collect();
     events.push(
         w.route_initial_player_event(MobEvent::PiglinUniversalAnger {
@@ -1101,10 +1191,15 @@ fn piglin_hurt(
     if m.is_baby() {
         remember_avoid(m, by, at, 100);
         if attackable(m, w, by, false) {
-            broadcast_anger(m, w, by, at, events);
+            broadcast_anger(m, w, by, events);
         }
         m.ai.last_hurt_by = None;
-    } else if species == Some(Species::Hoglin) && hoglins_outnumber_piglins(m) {
+    // `PiglinBruteAi.wasHurtBy` is `maybeRetaliate` alone: a brute never
+    // retreats from hoglins, so the outnumbered retreat is a piglin's.
+    } else if species == Some(Species::Hoglin)
+        && m.species() == Species::Piglin
+        && hoglins_outnumber_piglins(m)
+    {
         set_avoid_target_and_dont_hunt(m, w, lr, by, at);
         broadcast_retreat(m, w, by, at, events);
         m.ai.last_hurt_by = None;
@@ -1123,15 +1218,17 @@ fn piglin_hurt(
             set_anger_target(m, by, species);
             // `maybeRetaliate`: `broadcastAngerTarget` calls the adult piglins around it
             // to the attacker, a brute's as a piglin's: the piglins and the brutes.
-            broadcast_anger(m, w, by, at, events);
+            broadcast_anger(m, w, by, events);
         }
     } else {
         m.ai.last_hurt_by = None;
     }
 }
-/// What a piglin or hoglin handles before its goals run: the retreats other
-/// mobs broadcast to it, the hit `wasHurtBy` reacts to and, for a piglin,
-/// its celebration.
+/// What a piglin, a brute or a hoglin handles before its goals run: the
+/// retreats other mobs broadcast to it, the hit `wasHurtBy` reacts to and,
+/// for a piglin, its celebration. `PiglinBruteAi.wasHurtBy` is
+/// `PiglinAi.maybeRetaliate` too, so a brute's hit broadcasts its anger
+/// from the tick that stores `NEARBY_ADULT_PIGLINS`.
 pub fn before_goals(m: &mut Mob, w: &MobWorld, lr: &mut LevelRandom, events: &mut Vec<MobEvent>) {
     for (from, at) in std::mem::take(&mut m.extra.piglin.retreats) {
         retreat_from_nearest(m, w, lr, from, at);
@@ -1430,7 +1527,8 @@ fn sees_player(m: &Mob, w: &MobWorld) -> bool {
 /// `Sensor.isEntityAttackableIgnoringLineOfSight` for the player, in the
 /// shape a `when` gate (a shared `&Mob`) can ask: alive, not a spectator or
 /// creative, not spared, no ally, within the follow range scaled by the
-/// player's visibility (`TargetingConditions`: max(range * visibility, 2)).
+/// player's visibility (`TargetingConditions`: max(range * visibility, 2)),
+/// except for the current attack target, which ignores invisibility testing.
 fn player_attackable_ignoring_los(m: &Mob, w: &MobWorld) -> bool {
     let Some(p) = w.selected_player() else {
         return false;
@@ -1438,7 +1536,11 @@ fn player_attackable_ignoring_los(m: &Mob, w: &MobWorld) -> bool {
     if !p.alive || p.spectator || p.creative || m.spares_players(w) || p.allies.contains(&m.id) {
         return false;
     }
-    let visibility = w.player_visibility(p, m.id, p.visibility_percent(m.species()));
+    let visibility = if m.ai.target == Some(Who::Player) {
+        1.0
+    } else {
+        w.player_visibility(p, m.id, p.visibility_percent(m.species()))
+    };
     let range = (m.attrs.follow_range * visibility).max(2.0);
     m.distance_sqr(p.position) <= range * range
 }
@@ -1469,11 +1571,18 @@ fn angry_mob_valid(m: &Mob, w: &MobWorld) -> bool {
     };
     let range = m.attrs.follow_range;
     // The scaled range of `TargetingConditions`, as `reach_sqr` computes it
-    // for a mob target.
+    // for a mob target — unless the angry mob is also the current attack
+    // target, which `isEntityAttackableIgnoringLineOfSight` tests with
+    // invisibility testing ignored.
+    let reach = if m.ai.target == Some(Who::Mob(id)) {
+        range.max(2.0).powi(2)
+    } else {
+        w.reach_sqr(id, m, range)
+    };
     s.alive
         && !s.playing_dead
         && !m.spares_target(w, Who::Mob(id))
-        && m.distance_sqr(s.position) <= w.reach_sqr(id, m, range)
+        && m.distance_sqr(s.position) <= reach
 }
 /// `StartAttacking`'s own gates for a piglin, shared by its player and
 /// nemesis goals: an adult, not retreating, not next to a zombified piglin
@@ -1591,6 +1700,139 @@ fn piglin_gold_less_player(m: &Mob, w: &MobWorld) -> bool {
         && !angry_player_valid(m, w)
         && !(m.extra.piglin.universal_anger > 0 && player_visible_attackable(m, w))
         && m.extra.piglin.nemesis.is_none()
+}
+/// The nemesis branch as a target goal: acquires through
+/// [`piglin_nemesis_branch`], so the target it takes is the one
+/// `piglin_is_nearest_valid_attack_target` keeps — a plain
+/// `NearestTarget` live scan orders from the eyes and could take (and
+/// keep re-taking) a nemesis the sensed memory, ordered from the feet,
+/// ranks behind another. Sight is required to keep the target, as the
+/// `NearestTarget` goal it replaces required it.
+#[derive(Clone, Debug)]
+struct NemesisTarget {
+    found: Option<Who>,
+    st: TargetState,
+}
+impl NemesisTarget {
+    fn new() -> Self {
+        let mut st = TargetState::default();
+        st.unseen_memory = 60;
+        Self { found: None, st }
+    }
+}
+impl Goal for NemesisTarget {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        TARGET
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if m.random.next_int_bound(reduced(10)).unwrap_or(1) != 0 {
+            return false;
+        }
+        if !piglin_nemesis_gate(m, cx.w) {
+            return false;
+        }
+        self.found = piglin_nemesis_branch(m, cx.w);
+        self.found.is_some()
+    }
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        target_continue(&mut self.st, true, m, cx)
+    }
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        m.set_ai_target(cx.w, self.found);
+        let mut st = TargetState::default();
+        st.unseen_memory = 60;
+        self.st = st;
+    }
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        m.set_ai_target(cx.w, None);
+    }
+}
+/// The nemesis branch's live scan, which [`piglin_nemesis_branch`] falls
+/// back to when no sensed nemesis stands: the nearest wither skeleton or
+/// wither in reach and in sight, targetable and not allied, ordered from
+/// the eyes. `piglin_sense`'s `NEAREST_VISIBLE_NEMESIS` memory is the
+/// sensed form of the same list; the scan covers a nemesis that appears
+/// between sensor ticks.
+fn piglin_nearest_visible_nemesis(m: &mut Mob, w: &MobWorld) -> Option<Who> {
+    let range = m.attrs.follow_range;
+    let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
+    let id = m.id;
+    let teams = &w.teams;
+    let own = teams.of(Who::Mob(id));
+    w.nearby_species(
+        pos,
+        range,
+        &[Species::WitherSkeleton, Species::Wither],
+        move |s| {
+            s.id != id
+                && matches!(s.species, Species::WitherSkeleton | Species::Wither)
+                && s.targetable
+                && !s.playing_dead
+                && (own.is_none()
+                    || !crate::scoreboard::teams_allied(own, teams.of(Who::Mob(s.id))))
+        },
+    )
+    .find(|s| {
+        m.distance_sqr(s.position) <= w.reach_sqr(s.id, m, range) && m.sees(w, Who::Mob(s.id))
+    })
+    .map(|s| Who::Mob(s.id))
+}
+/// `findNearestValidAttackTarget`'s nemesis branch, shared by the finder
+/// and the nemesis target goal so acquisition and the held-target check
+/// cannot disagree: the sensed `NEAREST_VISIBLE_NEMESIS` while it still
+/// stands, else the live scan. The sensor orders by distance from the
+/// feet while the goal's live scan orders from the eyes, so on uneven
+/// ground they can name different nemeses; preferring the sensed one in
+/// both keeps the acquired target the one the check keeps.
+fn piglin_nemesis_branch(m: &mut Mob, w: &MobWorld) -> Option<Who> {
+    if let Some(nemesis @ Who::Mob(id)) = m.extra.piglin.nemesis
+        && w.seen(id)
+            .is_some_and(|s| s.alive && s.targetable && !s.playing_dead)
+    {
+        return Some(nemesis);
+    }
+    piglin_nearest_visible_nemesis(m, w)
+}
+/// `PiglinAi.findNearestValidAttackTarget`, whole and in its order: empty
+/// while a zombified piglin is near, else the `ANGRY_AT` entity attackable
+/// ignoring line of sight, else under `UNIVERSAL_ANGER` the nearest visible
+/// attackable player, else the sensed `NEAREST_VISIBLE_NEMESIS`, else the
+/// sensed player not wearing gold while it stays attackable.
+fn piglin_find_nearest_valid_attack_target(m: &mut Mob, w: &MobWorld) -> Option<Who> {
+    if near_zombified(m, w).is_some() {
+        return None;
+    }
+    if angry_mob_valid(m, w) {
+        return m.extra.piglin.angry_at;
+    }
+    if angry_player_valid(m, w) {
+        return Some(Who::Player);
+    }
+    if m.extra.piglin.universal_anger > 0 && player_visible_attackable(m, w) {
+        return Some(Who::Player);
+    }
+    // `NEAREST_VISIBLE_NEMESIS`: sensed first, else the live scan — the
+    // same branch the nemesis goal acquires with.
+    if let Some(nemesis) = piglin_nemesis_branch(m, w) {
+        return Some(nemesis);
+    }
+    // `NEAREST_TARGETABLE_PLAYER_NOT_WEARING_GOLD`, rechecked as
+    // `Sensor.isEntityAttackable` (sight included) rechecks it in vanilla.
+    if m.extra
+        .piglin
+        .gold_less_player
+        .is_some_and(|uuid| w.selected_player().is_some_and(|p| p.uuid == uuid))
+        && attackable(m, w, Who::Player, true)
+    {
+        return Some(Who::Player);
+    }
+    None
+}
+/// `PiglinAi.isNearestValidAttackTarget`: the held target is the one
+/// `findNearestValidAttackTarget` now picks.
+fn piglin_is_nearest_valid_attack_target(m: &mut Mob, w: &MobWorld) -> bool {
+    m.ai.target.is_some() && piglin_find_nearest_valid_attack_target(m, w) == m.ai.target
 }
 /// `PiglinBruteAi.findNearestValidAttackTarget` for the player: the nearest
 /// visible attackable player, unless an `ANGRY_AT` mob stands ahead of it.
@@ -1793,7 +2035,13 @@ impl Goal for FightMelee {
         self.try_start_walk(m, cx, block, reached);
 
         m.look_at_speed([t.position.x, t.eye_y, t.position.z], 30.0, 30.0);
-        let can_hit = m.within_melee_range(cx.w, &t) && m.sees(cx.w, who);
+        // `SetWalkTargetFromAttackTargetIfTargetOutOfReach`: the walk stops
+        // only at attack range. This goal's production users are a melee
+        // piglin (`NoMeleeWithSpear` keeps it off while a crossbow is held;
+        // the crossbow piglin's walk-stop is `crossbow_goal`'s) and a brute
+        // (`Mob.canUseNonMeleeWeapon` is always false), so for both the
+        // attack range is melee range.
+        let can_hit = m.sees(cx.w, who) && m.within_melee_range(cx.w, &t);
         self.walk = !can_hit;
         // `MeleeAttack.create(20)`: the memory expires on the 21st tick.
         let now = i64::from(m.age);
@@ -1839,11 +2087,7 @@ pub fn register_piglin(m: &mut Mob) {
     // mob or player and the universal-anger player, then a nemesis, then a
     // player not wearing gold.
     m.ai.targets.add(2, AngryTarget::new(piglin_angry_branch));
-    m.ai.targets.add(
-        3,
-        NearestTarget::species(&[Species::WitherSkeleton, Species::Wither], true)
-            .when(piglin_nemesis_gate),
-    );
+    m.ai.targets.add(3, NemesisTarget::new());
     m.ai.targets
         .add(4, NearestTarget::player(true).when(piglin_gold_less_player));
     m.ai.targets.add(5, HuntHoglin::default());
@@ -1933,14 +2177,22 @@ impl Goal for HuntHoglin {
         set_anger_target(m, target, target_species);
         m.extra.ints[0] = time_between_hunts(m);
         let Who::Mob(hoglin) = target else { return };
-        let range = m.attrs.follow_range;
-        let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
-        let id = m.id;
-        let others: Vec<u32> =
-            cx.w.nearby(pos, range, |s| {
-                s.id != id && s.species == Species::Piglin && !s.baby
+        // `StartHuntingHoglin` over `findNearbyAdultPiglins`: the stored
+        // sensor list, piglins only (a brute never hunts), each rechecked
+        // as `PiglinAi.setAngerTarget` rechecks its recipient.
+        let others: Vec<u32> = m
+            .extra
+            .piglin
+            .nearby_adults
+            .iter()
+            .copied()
+            .filter(|&id| {
+                cx.w.seen(id).is_some_and(|s| {
+                    s.alive
+                        && s.species == Species::Piglin
+                        && recipient_attackable(s, cx.w, Who::Mob(hoglin))
+                })
             })
-            .map(|s| s.id)
             .collect();
         for mob in others {
             let ticks = time_between_hunts(m);
@@ -1972,7 +2224,11 @@ pub fn register_brute(m: &mut Mob) {
     g.add(5, BruteStrollHome { next_ok: 0 });
     g.add(5, Stroll::avoiding_water(0.6));
     g.add(6, LookAtPlayer::new(8.0));
-    let mut hurt = HurtByTarget::new().alert();
+    // No `alert()`: `PiglinBruteAi.wasHurtBy` (`maybeRetaliate`, in
+    // `before_goals`) calls the piglins and brutes of `NEARBY_ADULT_PIGLINS`
+    // itself; a species-only alert here would duplicate that for brutes
+    // and miss the piglins. The goal still takes the attacker as target.
+    let mut hurt = HurtByTarget::new();
     hurt.ignore = vec![Species::Piglin, Species::PiglinBrute];
     m.ai.targets.add(1, hurt);
     // `PiglinBruteAi.findNearestValidAttackTarget`, in its order: the
@@ -2473,6 +2729,20 @@ pub fn ai_step(
     {
         m.ai.target = target;
     }
+    // `PiglinAi.initFightActivity`: `StopAttackingIfTargetInvalid` with
+    // `!isNearestValidAttackTarget`: an adult piglin gives up a held target
+    // `findNearestValidAttackTarget` no longer picks — a nemesis over the
+    // gold-less player, a nearer nemesis, an `ANGRY_AT` mob or player over
+    // both — for the target goals to re-pick in its order.
+    if m.species() == Species::Piglin
+        && !m.is_baby()
+        && activity(m) == Activity::Fight
+        && m.ai.target.is_some()
+        && !piglin_is_nearest_valid_attack_target(m, w)
+        && let super::TargetChange::Set(target) = w.change_target(m, true, None)
+    {
+        m.ai.target = target;
+    }
     // `Brain.forgetOutdatedMemories`: `ADMIRING_DISABLED`, `DISABLE_WALK_TO_ADMIRE_ITEM`
     // and an `ADMIRING_ITEM` nothing is held for run out.
     let b = &mut m.extra.piglin;
@@ -2549,6 +2819,14 @@ pub fn ai_step(
     if m.species() == Species::Piglin && m.alive() && m.age.wrapping_add(m.id).is_multiple_of(20) {
         m.extra.repellent = find_piglin_repellent(m, w);
         piglin_sense(m, w);
+    }
+    // `PiglinBruteSpecificSensor` (every 20 ticks): a brute's
+    // `NEAREST_LIVING_ENTITIES` list, for its anger broadcast.
+    if m.species() == Species::PiglinBrute
+        && m.alive()
+        && m.age.wrapping_add(m.id).is_multiple_of(20)
+    {
+        sense_nearby_adults(m, w);
     }
 }
 /// What `Piglin.finishConversion` does before converting: `PiglinAi.cancelAdmiring`
@@ -2681,7 +2959,11 @@ pub fn hoglin_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     } else {
         "entity.hoglin.attack"
     };
-    cx.events.push(MobEvent::Sound(sound, m.center(), 1.0, 1.0));
+    // `Hoglin.doHurtTarget`: `makeSound(HOGLIN_ATTACK)`, which a silent
+    // hoglin (or zoglin) does not play.
+    if !m.silent {
+        cx.events.push(MobEvent::Sound(sound, m.center(), 1.0, 1.0));
+    }
 }
 /// `AbstractPiglinModel.setupAnim`: the ears flap around their default angle
 /// (30 degrees for adults, 5 for babies).
@@ -3134,6 +3416,8 @@ mod hurt_broadcast_tests {
             let piglin = mob(2, Species::Piglin, Vec3::new(3.0, 64.0, 0.0));
             let others = [piglin.seen(None, &crate::items::Items::empty())];
             w.others = &others;
+            // The sensor tick that stored `NEARBY_ADULT_PIGLINS`, before the hit.
+            piglin_sense(&mut brute, &w);
             let mut lr = crate::mobs::world::level_random(1);
             before_goals(&mut brute, &w, &mut lr, &mut events);
         });
@@ -3181,6 +3465,8 @@ mod hurt_broadcast_tests {
                 brute.seen(None, &items),
             ];
             w.others = &others;
+            // The sensor tick that stored `NEARBY_ADULT_PIGLINS`, before the hit.
+            piglin_sense(&mut hit, &w);
             let mut lr = crate::mobs::world::level_random(1);
             before_goals(&mut hit, &w, &mut lr, &mut events);
         });
@@ -3207,6 +3493,78 @@ mod hurt_broadcast_tests {
             })
             .collect();
         assert_eq!(angered, [vec![2, 3, 4]], "{events:?}");
+    }
+
+    /// `PiglinAi.broadcastAngerTarget` over `findNearbyAdultPiglins`: the
+    /// called piglins are the `NEAREST_LIVING_ENTITIES` list as last sensed,
+    /// not who is near the victim now — a piglin sensed at 3 blocks and
+    /// since moved to the far side, still within its own follow range of
+    /// the attacker (the player at x=2; follow range 16), is still called,
+    /// and one arrived since the sense is not. But `PiglinAi.setAngerTarget`
+    /// rechecks each recipient (`isEntityAttackableIgnoringLineOfSight`
+    /// from the recipient), so the same piglin moved beyond its follow
+    /// range of the attacker is not angered.
+    #[test]
+    #[ignore = "daily"]
+    fn an_anger_broadcast_calls_the_sensed_list_not_who_is_near_now() {
+        let mut in_range_events = Vec::new();
+        let mut beyond_events = Vec::new();
+        let ran = with_test_world(&[], |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(2.0, 64.0, 0.0)));
+            let mut victim = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            victim.ai.last_hurt_by = Some(Who::Player);
+            victim.ai.last_hurt_by_time = 5;
+            let items = crate::items::Items::empty();
+            // Sense tick: piglin 2 in follow range, piglin 3 not there yet.
+            let sensed = mob(2, Species::Piglin, Vec3::new(3.0, 64.0, 0.0));
+            let sensed_others = [sensed.seen(None, &items)];
+            w.others = &sensed_others;
+            piglin_sense(&mut victim, &w);
+            assert_eq!(victim.extra.piglin.nearby_adults, [2]);
+            let mut lr = crate::mobs::world::level_random(1);
+            // Since the sense: piglin 2 moved across the victim to x=-10
+            // (12 from the player, inside its follow range), piglin 3
+            // arrived next door. A hit now calls the sensed piglin only.
+            let moved = mob(2, Species::Piglin, Vec3::new(-10.0, 64.0, 0.0));
+            let arrived = mob(3, Species::Piglin, Vec3::new(1.0, 64.0, 0.0));
+            let now_others = [moved.seen(None, &items), arrived.seen(None, &items)];
+            w.others = &now_others;
+            before_goals(&mut victim, &w, &mut lr, &mut in_range_events);
+            // A second hit with piglin 2 since moved to x=40 (38 from the
+            // player, beyond its follow range): the recheck rejects it.
+            victim.extra.piglin.hurt_seen = 0;
+            let far = mob(2, Species::Piglin, Vec3::new(40.0, 64.0, 0.0));
+            let far_others = [far.seen(None, &items)];
+            w.others = &far_others;
+            before_goals(&mut victim, &w, &mut lr, &mut beyond_events);
+        });
+        if !ran {
+            return;
+        }
+        assert!(
+            in_range_events.iter().any(|e| matches!(
+                e,
+                MobEvent::SetTarget {
+                    mob: 2,
+                    target: Who::Player,
+                    player: None,
+                }
+            )),
+            "the sensed piglin is called from across the victim: {in_range_events:?}"
+        );
+        assert!(
+            !in_range_events
+                .iter()
+                .any(|e| matches!(e, MobEvent::SetTarget { mob: 3, .. })),
+            "the piglin that arrived after the sense is not called: {in_range_events:?}"
+        );
+        assert!(
+            !beyond_events
+                .iter()
+                .any(|e| matches!(e, MobEvent::SetTarget { mob: 2, .. })),
+            "a sensed piglin beyond its follow range of the attacker is not angered: {beyond_events:?}"
+        );
     }
 
     /// `findNearestValidAttackTarget`: while `UNIVERSAL_ANGER` lasts, a piglin whose
@@ -3301,6 +3659,31 @@ mod target_priority_tests {
         m.ai.targets = targets;
         taken
     }
+    /// Tick `ai_step` once, as the mob tick does after its goals.
+    fn step_piglin(m: &mut Mob, w: &MobWorld) {
+        let mut events = Vec::new();
+        ai_step(m, w, &mut crate::mobs::world::level_random(0), &mut events);
+    }
+    /// Tick the target goals until `want` is held, as in play.
+    fn acquire_piglin_until(m: &mut Mob, w: &MobWorld, want: Who) -> Option<Who> {
+        let mut targets = std::mem::take(&mut m.ai.targets);
+        let mut level = crate::health::TestLevel::new(0);
+        let mut events = Vec::new();
+        let mut cx = Cx {
+            w,
+            level: &mut level.level(),
+            events: &mut events,
+        };
+        for _ in 0..400 {
+            targets.tick(m, &mut cx);
+            if m.ai.target == Some(want) {
+                break;
+            }
+        }
+        let taken = m.ai.target;
+        m.ai.targets = targets;
+        taken
+    }
 
     /// `PiglinAi.findNearestValidAttackTarget`: a visible nemesis (a wither
     /// skeleton here) outranks a player not wearing gold, and an `ANGRY_AT`
@@ -3348,6 +3731,136 @@ mod target_priority_tests {
             let mut brute = mob(1, Species::PiglinBrute, Vec3::new(0.0, 64.0, 0.0));
             register_brute(&mut brute);
             assert_eq!(acquire(&mut brute, &w), Some(Who::Mob(2)));
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `Sensor.isEntityTargetable` / `isEntityAttackable` scale the follow
+    /// range by the target's visibility (`TargetingConditions.test`:
+    /// `max(range * getVisibilityPercent, 2)`): a bare invisible mob at 10
+    /// blocks is beyond a piglin's 2-block floor, a fully armoured invisible
+    /// one (16 * 0.7 * 1.0) is not, and a worn piglin head halves the range
+    /// to a piglin. The current attack target ignores invisibility testing
+    /// in every arm, including a broadcast recipient's.
+    #[test]
+    #[ignore = "daily"]
+    fn brain_sensors_scale_the_range_by_a_mobs_visibility() {
+        use horizon_items::equipment::{CHEST, FEET, HEAD, LEGS};
+        let items = crate::items::Items::empty();
+        let seen_of = |species: Species, x: f64, invisible: bool, worn: &[&str]| {
+            let mut target = mob(2, species, Vec3::new(x, 64.0, 0.0));
+            target.invisible = invisible;
+            for (slot, item) in [FEET, LEGS, CHEST, HEAD].into_iter().zip(worn.iter()) {
+                target.extra.set_slot_id(slot, Some((*item).into()));
+            }
+            target.seen(None, &items)
+        };
+        let armour = [
+            "minecraft:iron_boots",
+            "minecraft:iron_leggings",
+            "minecraft:iron_chestplate",
+            "minecraft:iron_helmet",
+        ];
+        for (name, seen, expected) in [
+            (
+                "a visible wither skeleton at 10 blocks",
+                seen_of(Species::WitherSkeleton, 10.0, false, &[]),
+                true,
+            ),
+            (
+                "a bare invisible wither skeleton at 10 blocks (16 * 0.07, floored to 2)",
+                seen_of(Species::WitherSkeleton, 10.0, true, &[]),
+                false,
+            ),
+            (
+                "the same invisible skeleton at 1.5 blocks, inside the floor",
+                seen_of(Species::WitherSkeleton, 1.5, true, &[]),
+                true,
+            ),
+            (
+                "a fully armoured invisible skeleton at 10 blocks (16 * 0.7)",
+                seen_of(Species::WitherSkeleton, 10.0, true, &armour),
+                true,
+            ),
+            (
+                "a zombie in a piglin head at 10 blocks (16 * 0.5)",
+                seen_of(
+                    Species::Zombie,
+                    10.0,
+                    false,
+                    &["", "", "", "minecraft:piglin_head"],
+                ),
+                false,
+            ),
+            (
+                "the same zombie at 7 blocks",
+                seen_of(
+                    Species::Zombie,
+                    7.0,
+                    false,
+                    &["", "", "", "minecraft:piglin_head"],
+                ),
+                true,
+            ),
+        ] {
+            let others = [seen];
+            let ran = with_test_world(&others, |w, _| {
+                let mut w = w.clone();
+                w.others = &others;
+                let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+                piglin.attrs.follow_range = 16.0;
+                assert_eq!(visible(&mut piglin, &w, Who::Mob(2)), expected, "{name}");
+                assert_eq!(
+                    attackable(&mut piglin, &w, Who::Mob(2), true),
+                    expected,
+                    "{name}"
+                );
+                assert_eq!(
+                    attackable(&mut piglin, &w, Who::Mob(2), false),
+                    expected,
+                    "{name} (ignoring line of sight)"
+                );
+                let recipient =
+                    mob(3, Species::Piglin, Vec3::new(0.0, 64.0, 0.0)).seen(None, &items);
+                assert_eq!(
+                    recipient_attackable(&recipient, &w, Who::Mob(2)),
+                    expected,
+                    "{name} (broadcast recipient)"
+                );
+            });
+            assert!(ran, "vanilla data is missing");
+        }
+        // The current attack target ignores invisibility testing: the same
+        // bare invisible skeleton at 10 blocks.
+        let others = [seen_of(Species::WitherSkeleton, 10.0, true, &[])];
+        let ran = with_test_world(&others, |w, _| {
+            let mut w = w.clone();
+            w.others = &others;
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            piglin.attrs.follow_range = 16.0;
+            set_anger_target(&mut piglin, Who::Mob(2), Some(Species::WitherSkeleton));
+            assert!(!visible(&mut piglin, &w, Who::Mob(2)), "not yet the target");
+            assert!(!angry_mob_valid(&piglin, &w), "scaled range is 2 blocks");
+            piglin.ai.target = Some(Who::Mob(2));
+            assert!(visible(&mut piglin, &w, Who::Mob(2)), "the attack target");
+            assert!(attackable(&mut piglin, &w, Who::Mob(2), true));
+            assert!(attackable(&mut piglin, &w, Who::Mob(2), false));
+            assert!(angry_mob_valid(&piglin, &w));
+            let mut recipient_mob = mob(3, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            recipient_mob.ai.target = Some(Who::Mob(2));
+            let recipient = recipient_mob.seen(None, &items);
+            assert!(recipient_attackable(&recipient, &w, Who::Mob(2)));
+            // The player arm scales the same way, with the same exemption.
+            let mut player = test_player(Vec3::new(10.0, 64.0, 0.0));
+            player.invisible = true;
+            w.player = Some(player);
+            piglin.ai.target = None;
+            assert!(
+                !visible(&mut piglin, &w, Who::Player),
+                "an invisible player at 10 blocks"
+            );
+            piglin.ai.target = Some(Who::Player);
+            assert!(visible(&mut piglin, &w, Who::Player), "the attack target");
         });
         assert!(ran, "vanilla data is missing");
     }
@@ -3637,6 +4150,172 @@ mod target_priority_tests {
         assert!(ran, "vanilla data is missing");
     }
 
+    /// `PiglinAi.isNearestValidAttackTarget`: a piglin fighting a nemesis
+    /// gives it up for an `ANGRY_AT` mob behind a wall — the anger branch
+    /// ignores line of sight and outranks the nemesis, and while it stands
+    /// the nemesis is not re-picked.
+    #[test]
+    #[ignore = "daily"]
+    fn a_piglin_switches_to_its_anger_behind_a_wall_over_a_nemesis() {
+        use crate::mobs::world::with_built_test_world;
+        let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(-3.0, 64.0, 0.0));
+        let zombie = mob(9, Species::ZombifiedPiglin, Vec3::new(5.0, 64.0, 0.0));
+        let items = crate::items::Items::empty();
+        let others = [skeleton.seen(None, &items), zombie.seen(None, &items)];
+        let ran = with_built_test_world(&others, wall_build, |w, _| {
+            let mut w = w.clone();
+            w.others = &others;
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            register_piglin(&mut piglin);
+            assert_eq!(acquire(&mut piglin, &w), Some(Who::Mob(2)));
+            set_anger_target(&mut piglin, Who::Mob(9), Some(Species::ZombifiedPiglin));
+            assert!(
+                !piglin.sees(&w, Who::Mob(9)),
+                "the wall hides the angry mob"
+            );
+            step_piglin(&mut piglin, &w);
+            assert_eq!(
+                piglin.ai.target, None,
+                "the nemesis is no longer the nearest valid target"
+            );
+            assert_eq!(
+                acquire_piglin_until(&mut piglin, &w, Who::Mob(9)),
+                Some(Who::Mob(9))
+            );
+            step_piglin(&mut piglin, &w);
+            assert_eq!(
+                piglin.ai.target,
+                Some(Who::Mob(9)),
+                "the anger branch still picks the mob over the nemesis"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `PiglinAi.isNearestValidAttackTarget`: a piglin fighting a player
+    /// not wearing gold keeps it while it is still the sensed gold-less
+    /// player, and gives it up for a nemesis the sensor then sees — the
+    /// nemesis branch stands between the anger branches and the gold-less
+    /// player.
+    #[test]
+    #[ignore = "daily"]
+    fn a_piglin_switches_from_a_goldless_player_to_a_nemesis() {
+        let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(3.0, 64.0, 0.0));
+        let items = crate::items::Items::empty();
+        let first: [Seen; 0] = [];
+        let both = [skeleton.seen(None, &items)];
+        let ran = with_test_world(&first, |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(2.0, 64.0, 0.0)));
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            register_piglin(&mut piglin);
+            piglin_sense(&mut piglin, &w);
+            assert_eq!(acquire(&mut piglin, &w), Some(Who::Player));
+            step_piglin(&mut piglin, &w);
+            assert_eq!(
+                piglin.ai.target,
+                Some(Who::Player),
+                "the sensed gold-less player is still the nearest valid target"
+            );
+            w.others = &both;
+            piglin_sense(&mut piglin, &w);
+            assert!(
+                piglin.extra.piglin.nemesis.is_some(),
+                "the sensor now sees the nemesis"
+            );
+            step_piglin(&mut piglin, &w);
+            assert_eq!(
+                piglin.ai.target, None,
+                "the gold-less player is no longer the nearest valid target"
+            );
+            assert_eq!(
+                acquire_piglin_until(&mut piglin, &w, Who::Mob(2)),
+                Some(Who::Mob(2))
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `PiglinAi.isNearestValidAttackTarget`: a piglin fighting a wither
+    /// skeleton gives it up for a nearer nemesis — here the wither boss,
+    /// which the nemesis branch names beside the skeleton.
+    #[test]
+    #[ignore = "daily"]
+    fn a_piglin_switches_to_a_nearer_wither_boss() {
+        let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(6.0, 64.0, 0.0));
+        let wither = mob(3, Species::Wither, Vec3::new(3.0, 64.0, 0.0));
+        let items = crate::items::Items::empty();
+        let first = [skeleton.seen(None, &items)];
+        let both = [skeleton.seen(None, &items), wither.seen(None, &items)];
+        let ran = with_test_world(&first, |w, _| {
+            let mut w = w.clone();
+            w.others = &first;
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            register_piglin(&mut piglin);
+            assert_eq!(acquire(&mut piglin, &w), Some(Who::Mob(2)));
+            step_piglin(&mut piglin, &w);
+            assert_eq!(
+                piglin.ai.target,
+                Some(Who::Mob(2)),
+                "the only nemesis is still the nearest valid target"
+            );
+            w.others = &both;
+            piglin_sense(&mut piglin, &w);
+            step_piglin(&mut piglin, &w);
+            assert_eq!(
+                piglin.ai.target, None,
+                "the skeleton is no longer the nearest valid target"
+            );
+            assert_eq!(
+                acquire_piglin_until(&mut piglin, &w, Who::Mob(3)),
+                Some(Who::Mob(3))
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `PiglinAi.isNearestValidAttackTarget`: acquisition and the
+    /// held-target check name the same nemesis on uneven ground. The
+    /// sensor orders from the feet, so it senses the skeleton at
+    /// (3, 64, 0) over the wither at (3.1, 65, 0); a live scan from the
+    /// eyes (eye height 1.3 in this helper) would order them the other
+    /// way and re-take a target the check keeps clearing.
+    #[test]
+    #[ignore = "daily"]
+    fn a_piglin_acquires_the_sensed_nemesis_not_the_eye_nearest() {
+        let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(3.0, 64.0, 0.0));
+        let wither = mob(3, Species::Wither, Vec3::new(3.1, 65.0, 0.0));
+        let items = crate::items::Items::empty();
+        let both = [skeleton.seen(None, &items), wither.seen(None, &items)];
+        let ran = with_test_world(&both, |w, _| {
+            let mut w = w.clone();
+            w.others = &both;
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            register_piglin(&mut piglin);
+            piglin_sense(&mut piglin, &w);
+            assert_eq!(
+                piglin.extra.piglin.nemesis,
+                Some(Who::Mob(2)),
+                "the sensor orders nemeses from the feet"
+            );
+            assert_eq!(
+                acquire(&mut piglin, &w),
+                Some(Who::Mob(2)),
+                "acquisition takes the sensed nemesis, not the eye-nearest"
+            );
+            for _ in 0..3 {
+                piglin_sense(&mut piglin, &w);
+                step_piglin(&mut piglin, &w);
+                assert_eq!(
+                    piglin.ai.target,
+                    Some(Who::Mob(2)),
+                    "the held sensed nemesis is not cleared and re-taken"
+                );
+            }
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
     /// `PiglinSpecificSensor` remembers the player entity itself: a gold
     /// wearer rebound as the selected player before the next sensor tick
     /// does not inherit the gold-less memory.
@@ -3690,6 +4369,49 @@ mod target_priority_tests {
             };
             goal.tick(&mut piglin, &mut cx);
             assert_eq!(piglin.extra.piglin.cant_reach_since, None);
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// A brute's `BehaviorUtils.isWithinAttackRange(body, target, 1)` test
+    /// is always melee (`Mob.canUseNonMeleeWeapon` is false; `Piglin` alone
+    /// overrides it, and a crossbow piglin's walk-stop is its crossbow
+    /// goal's, tested in `illager.rs`): holding a crossbow at six blocks —
+    /// inside projectile range less the margin, beyond melee range — a
+    /// brute keeps walking and does not melee.
+    #[test]
+    #[ignore = "daily"]
+    fn a_brute_holding_a_crossbow_keeps_walking_beyond_melee_range() {
+        let ran = with_test_world(&[], |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(6.5, 64.0, 0.5)));
+            let walk_at = |m: &mut Mob, w: &MobWorld| {
+                let mut level = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut goal = FightMelee::default();
+                goal.tick(
+                    m,
+                    &mut Cx {
+                        w,
+                        level: &mut level.level(),
+                        events: &mut events,
+                    },
+                );
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, MobEvent::DamagePlayer { .. })),
+                    "no melee strike beyond melee range: {events:?}"
+                );
+                goal.walk
+            };
+            let mut brute = mob(1, Species::PiglinBrute, Vec3::new(0.5, 64.0, 0.5));
+            brute.ai.target = Some(Who::Player);
+            brute.extra.set_main_hand(Some("minecraft:crossbow".into()));
+            assert!(
+                walk_at(&mut brute, &w),
+                "a brute's attack range stays melee, crossbow or not"
+            );
         });
         assert!(ran, "vanilla data is missing");
     }

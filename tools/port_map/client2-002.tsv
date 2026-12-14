@@ -65,7 +65,7 @@ SkyRenderer.renderSunriseAndSunset	port	crates/horizon-client-render/src/gfx/pac
 SkyRenderer.renderEndSky	port	crates/horizon-client-render/src/gfx/end_sky.rs::EndSky::draw	End sky cube
 SkyRenderer.buildSunriseFan	port	crates/horizon-client-render/src/gfx/pack_sky.rs::PackSky::new	gap: minor: a unit 16-segment fan; the 120 and -40 block shape is not built here
 SkyRenderer.buildCelestialQuad	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	the sun's sprite quad (+/-size corners at height 100) with the sun's UV order, built in the body closure
-SkyRenderer.buildMoonPhases	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	the moon sprite quad with the moon phases' reversed UV order, phase picked from sky.moon_phase; gap: minor: the phase comes from the dimension's moon_phase(game time), not the environment's visual/moon_phase value
+SkyRenderer.buildMoonPhases	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	the moon sprite quad with the moon phases' reversed UV order, phase picked from sky.moon_phase
 SkyRenderer.buildSkyDisc	port	crates/horizon-client-render/src/gfx/pack_sky.rs::disc	16-block disc fan (top and bottom)
 SkyRenderer.close	skip:other		releases sky buffers; Rust drops the wgpu buffers
 SpriteCoordinateExpander.addVertex	skip:other		no callers in this vanilla tree; UV wrapper for sprite quads

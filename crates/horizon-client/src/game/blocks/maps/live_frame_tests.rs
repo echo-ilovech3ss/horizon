@@ -167,6 +167,7 @@ fn frame_adoption(glow_first: bool) {
             );
             let other = ids.iter().copied().find(|&other| other != id).unwrap();
             assert!(map.frames.iter().any(|f| f.entity_id == other as i32));
+            drop(map);
             // Re-establish the actual production map association for the next independent write.
             let frame = game.item_frames.iter_mut().find(|f| f.id == id).unwrap();
             frame.item = Some(stack.clone());
@@ -178,4 +179,96 @@ fn frame_adoption(glow_first: bool) {
             game.map(0).unwrap().tick_framed(1, 0, false, false, f);
         }
     }
+}
+
+/// `ItemFrame.readAdditionalSaveData` -> `setItem(stack, false)`: a saved
+/// stack loads holding one item and plays the add sound (the glow frame's
+/// own event), a normal count-1 save is unchanged, and an empty frame
+/// plays nothing.
+#[test]
+#[ignore = "daily"]
+fn persisted_frame_load_clamps_to_one_and_plays_the_add_sound() {
+    let mut resources = None;
+    let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+    let saved = |id: &str, pos: [i32; 3], item: Option<&ItemStack>| {
+        let mut tag = Tag::compound([
+            ("id", Tag::String(id.into())),
+            ("UUID", Tag::IntArray(vec![115, 0, 0, pos[0]])),
+            ("block_pos", Tag::IntArray(pos.to_vec())),
+            ("Facing", Tag::Byte(5)),
+        ]);
+        if let (Some(item), Tag::Compound(map)) = (item, &mut tag) {
+            map.insert("Item".into(), horizon_client::save::item_to_nbt(item));
+        }
+        tag
+    };
+    let loads = |game: &mut Game<'_>, tag: Tag, uuid: [i32; 4]| {
+        game.load_item_frame(tag, Some(uuid));
+        let frame = game.item_frames.last().unwrap();
+        (
+            frame.item.as_ref().map(|s| (s.item.clone(), s.count)),
+            frame.glow,
+        )
+    };
+    game.audio.heard.clear();
+    // A hand-crafted count above one loads as one, with the add sound.
+    let (item, glow) = loads(
+        &mut game,
+        saved(
+            "minecraft:item_frame",
+            [10, 101, 5],
+            Some(&ItemStack::new("minecraft:stone", 5)),
+        ),
+        [115, 0, 0, 1],
+    );
+    assert_eq!(item, Some(("minecraft:stone".into(), 1)));
+    assert!(!glow);
+    assert_eq!(
+        game.audio.heard.get("minecraft:entity.item_frame.add_item"),
+        Some(&1)
+    );
+    // A normal count-1 save loads unchanged, still with the add sound.
+    let (item, _) = loads(
+        &mut game,
+        saved(
+            "minecraft:item_frame",
+            [11, 101, 5],
+            Some(&ItemStack::new("minecraft:stone", 1)),
+        ),
+        [115, 0, 0, 2],
+    );
+    assert_eq!(item, Some(("minecraft:stone".into(), 1)));
+    assert_eq!(
+        game.audio.heard.get("minecraft:entity.item_frame.add_item"),
+        Some(&2)
+    );
+    // A glow frame's crafted stack clamps the same way, on its own sound.
+    let (item, glow) = loads(
+        &mut game,
+        saved(
+            "minecraft:glow_item_frame",
+            [12, 101, 5],
+            Some(&ItemStack::new("minecraft:stone", 3)),
+        ),
+        [115, 0, 0, 3],
+    );
+    assert_eq!(item, Some(("minecraft:stone".into(), 1)));
+    assert!(glow);
+    assert_eq!(
+        game.audio
+            .heard
+            .get("minecraft:entity.glow_item_frame.add_item"),
+        Some(&1)
+    );
+    // An empty frame holds nothing and plays no add sound.
+    let (item, _) = loads(
+        &mut game,
+        saved("minecraft:item_frame", [13, 101, 5], None),
+        [115, 0, 0, 4],
+    );
+    assert_eq!(item, None);
+    assert_eq!(
+        game.audio.heard.get("minecraft:entity.item_frame.add_item"),
+        Some(&2)
+    );
 }

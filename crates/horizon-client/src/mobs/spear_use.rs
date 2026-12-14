@@ -11,6 +11,7 @@ use super::{
     brain::Timed,
     gear,
     goals::{Cx, Goal, LOOK, MOVE, goal_clone, reduced},
+    push::root_vehicle,
 };
 use crate::first_person::SwingAnimation;
 use crate::spear::{Kinetic, REACH, hits_in_reach};
@@ -141,21 +142,39 @@ struct Candidate {
 }
 
 /// The entities a stab may hit (`PiercingWeapon.canHitEntity`): the player
-/// the mob sees and the other living mobs near it, but not the mount it sits
-/// on or the rider it carries.
+/// the mob sees and the other living mobs near it, but not one sharing its
+/// root vehicle (`Entity.isPassengerOfSameVehicle`: the mount it sits on,
+/// every vehicle above that, and every rider on the stack).
 fn candidates(m: &Mob, w: &MobWorld) -> Vec<Candidate> {
+    let root = root_vehicle(w, m.id, m.extra.mount);
     let mut out = Vec::new();
     if let Some(p) = w.selected_player().filter(|p| p.alive && !p.spectator) {
-        out.push(Candidate {
-            who: Who::Player,
-            bounds: p.bounds,
-            speed: p.velocity.scale(20.0),
-        });
+        // `isPassengerOfSameVehicle` binds the player target too: a player
+        // on the attacker's stack (its own root vehicle equals the
+        // attacker's) is not hittable. The player's root comes from the
+        // vehicle it rides; unmounted, it is the player itself, known by
+        // its identity. A passenger whose vehicle the snapshot does not
+        // name (a LAN guest) keeps the old inclusion.
+        let shares = match p.riding_vehicle {
+            Some(v) => root_vehicle(w, v, Some(v)) == root,
+            None => {
+                !p.passenger
+                    && w.selected_player_identity()
+                        .is_some_and(|(_, id)| id == root)
+            }
+        };
+        if !shares {
+            out.push(Candidate {
+                who: Who::Player,
+                bounds: p.bounds,
+                speed: p.velocity.scale(20.0),
+            });
+        }
     }
     let r = 6.0;
     let area = m.bounds().inflate(Vec3::new(r, r, r));
     for s in w.others_near(area) {
-        if s.id == m.id || !s.alive || m.extra.mount == Some(s.id) || m.extra.rider == Some(s.id) {
+        if s.id == m.id || !s.alive || root_vehicle(w, s.id, s.vehicle) == root {
             continue;
         }
         out.push(Candidate {
@@ -181,13 +200,17 @@ fn head_look_angle(m: &Mob) -> Vec3 {
 }
 
 /// `KineticWeapon.getMotion`: the known speed per second of the attacker, or
-/// of the mount it rides.
+/// of its root vehicle when it rides (`getRootVehicle`), not merely the
+/// mount it sits on. A root vehicle that is no mob in the snapshot (a boat)
+/// leaves the attacker's own known speed.
 fn motion(m: &Mob, w: &MobWorld, known_speed: Vec3) -> Vec3 {
-    m.extra
-        .mount
-        .and_then(|id| w.seen(id))
-        .map_or(known_speed, |s| s.known_speed)
-        .scale(20.0)
+    if m.extra.mount.is_some() {
+        let root = root_vehicle(w, m.id, m.extra.mount);
+        if let Some(s) = w.seen(root) {
+            return s.known_speed.scale(20.0);
+        }
+    }
+    known_speed.scale(20.0)
 }
 
 /// `KineticWeapon.damageEntities` for a mob: from `delay_ticks` of the use
@@ -309,6 +332,8 @@ fn stab_attack(
         attacker: Some(Who::Mob(m.id)),
         from: Some(from),
         attacker_species: Some(m.species()),
+        direct: true,
+        direct_on_fire: false,
     };
     let mut affected = deals_knockback;
     if deals_damage {
@@ -338,7 +363,17 @@ fn stab_attack(
         let power = gear::knockback(m) as f32 / 2.0;
         cause_extra_knockback(m, target, power, source, w, events);
     }
-    if dismounts && w.target_info(target).is_some_and(|t| t.passenger) {
+    // `LivingEntity.stabAttack`: `!target.is(CANNOT_BE_DISMOUNTED_BY_ITEM_USAGE)`.
+    let immune = match target {
+        Who::Mob(id) => w
+            .seen(id)
+            .is_some_and(|s| s.kind.flags.cannot_be_dismounted_by_item_usage),
+        Who::Player => w.entity_type_is(
+            "minecraft:cannot_be_dismounted_by_item_usage",
+            "minecraft:player",
+        ),
+    };
+    if dismounts && !immune && w.target_info(target).is_some_and(|t| t.passenger) {
         affected = true;
         events.push(w.route_player_event(MobEvent::StabDismount { target }));
     }
@@ -370,10 +405,18 @@ fn cause_extra_knockback(
     m.velocity = Vec3::new(m.velocity.x * 0.6, m.velocity.y, m.velocity.z * 0.6);
 }
 
-/// `Mob.chargeSpeedModifier` of the mount: a zombie horse runs 1.4 times as
-/// fast with a charging rider, a camel husk 4 times.
+/// `Mob.chargeSpeedModifier` of the root vehicle, as the spear behaviours
+/// read it (`((Mob) mob.getRootVehicle()).chargeSpeedModifier()`, 1.0 when
+/// the root vehicle is no mob): a zombie horse runs 1.4 times as fast with a
+/// charging rider, a camel husk 4 times, on the whole stack above them.
 fn charge_speed_modifier(m: &Mob, w: &MobWorld) -> f32 {
-    match m.extra.mount.and_then(|id| w.seen(id)).map(|s| s.species) {
+    let root = root_vehicle(w, m.id, m.extra.mount);
+    let species = if root == m.id {
+        Some(m.species())
+    } else {
+        w.seen(root).map(|s| s.species)
+    };
+    match species {
         Some(Species::ZombieHorse) => 1.4,
         Some(Species::CamelHusk) => 4.0,
         _ => 1.0,
@@ -964,8 +1007,11 @@ impl<G: Goal + Clone + 'static> Goal for NoMeleeWithSpear<G> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Mob, count_use_tick, is_using_item, seconds_to_disable_blocking, start_using_item,
+        Mob, Who, candidates, charge_speed_modifier, count_use_tick, is_using_item, motion,
+        seconds_to_disable_blocking, stab_attack, start_using_item,
     };
+    use crate::mobs::MobEvent;
+    use crate::mobs::Species;
     use horizon_core::geometry::Vec3;
 
     fn spear_zombie() -> Mob {
@@ -1007,6 +1053,165 @@ mod tests {
             5.0,
             "main hand in use"
         );
+    }
+
+    /// The spear reads of a rider come from its root vehicle, not the mount
+    /// it sits on: a zombie on a cow on a zombie horse charges at the horse's
+    /// 1.4 with the horse's motion, and no mob on its stack is a stab
+    /// candidate, while a bystander still is.
+    #[test]
+    #[ignore = "daily"]
+    fn a_riders_charge_motion_and_candidates_come_from_its_root_vehicle() {
+        let items = crate::items::Items::empty();
+        let at = |id: u32, species: Species, pos: Vec3| {
+            let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+            kind.species = species;
+            Mob::new(id, std::sync::Arc::new(kind), pos, 0.0)
+        };
+        let mut rider = at(1, Species::Zombie, Vec3::ZERO);
+        rider.extra.mount = Some(2);
+        let mut middle = at(2, Species::Cow, Vec3::ZERO);
+        middle.extra.mount = Some(3);
+        let mut horse = at(3, Species::ZombieHorse, Vec3::ZERO);
+        horse.previous = Vec3::new(-0.5, 0.0, 0.0);
+        let mut co_rider = at(5, Species::Cow, Vec3::ZERO);
+        co_rider.extra.mount = Some(2);
+        let bystander = at(4, Species::Cow, Vec3::new(1.0, 0.0, 0.0));
+        let others = [middle, horse, co_rider, bystander]
+            .iter()
+            .map(|m| m.seen(None, &items))
+            .collect::<Vec<_>>();
+        assert!(crate::mobs::world::with_test_world(&others, |w, _types| {
+            assert_eq!(
+                charge_speed_modifier(&rider, w),
+                1.4,
+                "the root vehicle's chargeSpeedModifier, not the cow's"
+            );
+            assert_eq!(
+                motion(&rider, w, Vec3::new(9.0, 0.0, 0.0)),
+                Vec3::new(10.0, 0.0, 0.0),
+                "the root vehicle's known speed per second"
+            );
+            let whos: Vec<Who> = candidates(&rider, w).into_iter().map(|c| c.who).collect();
+            assert_eq!(
+                whos,
+                [Who::Mob(4)],
+                "only the bystander is on the stack's outside"
+            );
+            // The player target obeys the same rule: a player riding the
+            // attacker's cow shares its root vehicle and is skipped, one
+            // riding the bystander (or unmounted) is a candidate.
+            let mut p = crate::mobs::world::test_player(Vec3::ZERO);
+            let mut on_stack = w.clone();
+            p.passenger = true;
+            p.riding_vehicle = Some(2);
+            on_stack.player = Some(p.clone());
+            let whos: Vec<Who> = candidates(&rider, &on_stack)
+                .into_iter()
+                .map(|c| c.who)
+                .collect();
+            assert_eq!(whos, [Who::Mob(4)], "a co-rider player is skipped");
+            let mut off_stack = w.clone();
+            p.riding_vehicle = Some(4);
+            off_stack.player = Some(p);
+            let whos: Vec<Who> = candidates(&rider, &off_stack)
+                .into_iter()
+                .map(|c| c.who)
+                .collect();
+            assert_eq!(
+                whos,
+                [Who::Player, Who::Mob(4)],
+                "a player on another stack is a candidate"
+            );
+            // Unmounted, the player's own id is its root: a mob riding the
+            // player cannot stab it, the rider on the cow still can.
+            let mut unmounted_player = w.clone();
+            let mut p = crate::mobs::world::test_player(Vec3::ZERO);
+            p.passenger = false;
+            unmounted_player.player = Some(p);
+            unmounted_player.player_identity = Some(([0; 4], 99));
+            let mut on_player = at(8, Species::Zombie, Vec3::ZERO);
+            on_player.extra.mount = Some(99);
+            let whos: Vec<Who> = candidates(&on_player, &unmounted_player)
+                .into_iter()
+                .map(|c| c.who)
+                .collect();
+            assert!(
+                !whos.contains(&Who::Player),
+                "a mob on the player cannot stab it"
+            );
+            let whos: Vec<Who> = candidates(&rider, &unmounted_player)
+                .into_iter()
+                .map(|c| c.who)
+                .collect();
+            assert!(
+                whos.contains(&Who::Player),
+                "an unmounted player is a candidate for other mobs"
+            );
+        }));
+        let unmounted = at(1, Species::Zombie, Vec3::ZERO);
+        assert!(crate::mobs::world::with_test_world(&others, |w, _types| {
+            assert_eq!(charge_speed_modifier(&unmounted, w), 1.0);
+        }));
+    }
+
+    /// `LivingEntity.stabAttack` on a passenger target: a type in
+    /// `#cannot_be_dismounted_by_item_usage` keeps its vehicle while the
+    /// damage and the pushes still land; a type outside it is dismounted.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mobs_spear_stab_keeps_an_immune_passenger_mounted() {
+        let items = crate::items::Items::empty();
+        let target = |immune: bool| {
+            let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+            kind.flags.cannot_be_dismounted_by_item_usage = immune;
+            let mut m = Mob::new(2, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+            m.extra.mount = Some(99);
+            m.seen(None, &items)
+        };
+        for immune in [true, false] {
+            let others = [target(immune)];
+            assert!(crate::mobs::world::with_test_world(&others, |w, _types| {
+                let mut attacker =
+                    Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+                let mut events = Vec::new();
+                let affected = stab_attack(
+                    &mut attacker,
+                    Who::Mob(2),
+                    3.0,
+                    (true, true, true),
+                    w,
+                    &mut events,
+                );
+                assert!(affected, "immune={immune}");
+                assert!(
+                    events.iter().any(|e| matches!(
+                        e,
+                        MobEvent::AttackMob { target: 2, amount, .. } if *amount == 3.0
+                    )),
+                    "the damage lands, immune={immune}: {events:?}"
+                );
+                assert!(
+                    events.iter().any(|e| matches!(
+                        e,
+                        MobEvent::Knockback {
+                            target: Who::Mob(2),
+                            ..
+                        }
+                    )),
+                    "the knockback lands, immune={immune}: {events:?}"
+                );
+                let dismounted = events.iter().any(|e| {
+                    matches!(
+                        e,
+                        MobEvent::StabDismount {
+                            target: Who::Mob(2)
+                        }
+                    )
+                });
+                assert_eq!(dismounted, !immune, "immune={immune}: {events:?}");
+            }));
+        }
     }
 
     /// The counters a mod's `living_set_item_use_remaining` leaves a 72000

@@ -99,6 +99,60 @@ pub fn distance_property(value: Option<&str>) -> u32 {
         .min(MAX_DISTANCE)
 }
 
+/// The server.properties key (Horizon's own): how many MiB of sampled tiles the server keeps in
+/// memory, for every player to share; see [`Caches`].
+pub const MEMORY_PROPERTY: &str = "horizon-lod-memory-mb";
+/// The server.properties key (Horizon's own): how many MiB of baked far terrain (`lod::bake`) each
+/// level's folder may hold; the oldest go past it.
+pub const DISK_PROPERTY: &str = "horizon-lod-disk-mb";
+/// The most either may be, in MiB (a terabyte).
+const MAX_CACHE_MIB: u64 = 1 << 20;
+
+/// How much sampled far terrain the server keeps for the players to come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caches {
+    /// Bytes of tiles kept in memory, for every level together (`cache`).
+    pub memory: usize,
+    /// Bytes of baked terrain each level's folder may hold (`lod::bake`); the file that was
+    /// written longest ago goes past it.
+    pub disk: u64,
+}
+impl Default for Caches {
+    fn default() -> Self {
+        Self {
+            memory: cache::MAX_BYTES,
+            disk: crate::lod::bake::DEFAULT_LIMIT,
+        }
+    }
+}
+impl Caches {
+    /// [`MEMORY_PROPERTY`] and [`DISK_PROPERTY`] as server.properties holds them, in MiB; one that
+    /// is missing or isn't a number is the default. Memory keeps room for the tiles that may be
+    /// kept at all (a quarter of it, [`MAX_REPLY`]).
+    pub fn from_properties(memory: Option<&str>, disk: Option<&str>) -> Self {
+        let mib = |value: Option<&str>| {
+            value
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|m| m.min(MAX_CACHE_MIB) << 20)
+        };
+        let default = Self::default();
+        Self {
+            memory: mib(memory).map_or(default.memory, |m| (m as usize).max(4 * MAX_REPLY)),
+            disk: mib(disk).unwrap_or(default.disk),
+        }
+    }
+}
+static CACHES: std::sync::OnceLock<Caches> = std::sync::OnceLock::new();
+/// The server's settings of what it keeps (`Caches::default` where nothing set them: a client's
+/// own single-player world is baked as the default says).
+pub fn caches() -> Caches {
+    CACHES.get().copied().unwrap_or_default()
+}
+/// A dedicated server's settings, read once as it starts.
+pub fn configure(caches: Caches) {
+    let _ = CACHES.set(caches);
+}
+
 /// What the server serves, as it tells a Horizon client while it configures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Offer {
@@ -579,6 +633,22 @@ mod tests {
         assert_eq!(distance_property(Some(" 64 ")), 64);
         assert_eq!(distance_property(Some("5000")), MAX_DISTANCE);
         assert_eq!(distance_property(Some("far")), 0);
+    }
+
+    #[test]
+    fn the_kept_terrain_settings_are_megabytes_with_a_default_and_a_floor() {
+        let default = Caches::default();
+        assert_eq!(Caches::from_properties(None, None), default);
+        assert_eq!(Caches::from_properties(Some("lots"), Some("-5")), default);
+        let set = Caches::from_properties(Some(" 128 "), Some("2048"));
+        assert_eq!((set.memory, set.disk), (128 << 20, 2048 << 20));
+        // 0 on disk keeps nothing there; memory keeps room for the biggest reply it may hold.
+        let none = Caches::from_properties(Some("0"), Some("0"));
+        assert_eq!((none.memory, none.disk), (4 * MAX_REPLY, 0));
+        assert_eq!(
+            Caches::from_properties(None, Some("999999999")).disk,
+            MAX_CACHE_MIB << 20
+        );
     }
 
     #[test]

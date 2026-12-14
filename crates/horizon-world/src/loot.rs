@@ -2108,7 +2108,12 @@ impl<R: RandomSource> Context<'_, R> {
             }
             "minecraft:set_enchantments" => {
                 if let Some(map) = f["enchantments"].as_object() {
-                    set_enchantments(&mut stack, map, |value| self.int(value));
+                    set_enchantments(
+                        &mut stack,
+                        map,
+                        f["add"].as_bool().unwrap_or(false),
+                        |value| self.int(value),
+                    );
                 }
             }
             "minecraft:set_potion" => stack.potion = f["id"].as_str().map(str::to_owned),
@@ -2613,12 +2618,13 @@ impl<R: RandomSource> Context<'_, R> {
             if !pool["condition"].is_null() && !self.condition(&pool["condition"]) {
                 continue;
             }
+            let base = self.int(&pool["rolls"]);
             let bonus = if pool["bonus_rolls"].is_null() {
                 0.0
             } else {
                 self.float(&pool["bonus_rolls"])
             };
-            let rolls = self.int(&pool["rolls"]) + (bonus * self.luck).floor() as i32;
+            let rolls = base + (bonus * self.luck).floor() as i32;
             for _ in 0..rolls {
                 self.add_random_item(pool, &mut |c, stack| {
                     let stack = c.modify(&pool["modifier"], stack);
@@ -2752,24 +2758,44 @@ struct Choice<'v> {
     item: Option<String>,
 }
 /// `SetEnchantmentsFunction.run`: set each enchantment in `map` to its level
-/// and keep the others (a book transmutes to an enchanted book first).
+/// clamped to 0..=255 (`add` adds it to the level already there first) and
+/// keep the others (a book transmutes to an enchanted book first).
 fn set_enchantments(
     stack: &mut LootStack,
     map: &serde_json::Map<String, serde_json::Value>,
+    add: bool,
     mut level: impl FnMut(&serde_json::Value) -> i32,
 ) {
     if stack.item == "minecraft:book" {
         stack.item = "minecraft:enchanted_book".into();
     }
     for (name, value) in map {
-        enchant(stack, name, level(value).max(0));
+        let provided = level(value);
+        let target = if add {
+            let existing = stack
+                .enchantments
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or(0, |(_, l)| *l);
+            (i64::from(existing) + i64::from(provided)).clamp(0, 255) as i32
+        } else {
+            provided.clamp(0, 255)
+        };
+        enchant(stack, name, target);
     }
 }
 
+/// `ItemEnchantments.Mutable.set`: a level of 0 or below takes the entry
+/// away, any other is capped at 255 — the only clamp the loot functions
+/// that write through it ever see, whatever the enchantment's own maximum.
 fn enchant(stack: &mut LootStack, name: &str, level: i32) {
-    match stack.enchantments.iter_mut().find(|(n, _)| n == name) {
-        Some(slot) => slot.1 = level,
-        None => stack.enchantments.push((name.to_owned(), level)),
+    match stack.enchantments.iter().position(|(n, _)| n == name) {
+        Some(slot) if level <= 0 => {
+            stack.enchantments.remove(slot);
+        }
+        Some(slot) => stack.enchantments[slot].1 = level.min(255),
+        None if level > 0 => stack.enchantments.push((name.to_owned(), level.min(255))),
+        None => {}
     }
 }
 
@@ -2875,7 +2901,7 @@ mod namespace_tests {
         stack.enchantments.push(("minecraft:sharpness".into(), 1));
         stack.enchantments.push(("minecraft:mending".into(), 1));
         let map = serde_json::json!({"minecraft:sharpness": 2, "minecraft:unbreaking": 3});
-        set_enchantments(&mut stack, map.as_object().unwrap(), |value| {
+        set_enchantments(&mut stack, map.as_object().unwrap(), false, |value| {
             value.as_i64().unwrap_or(0) as i32
         });
         assert_eq!(&*stack.item, "minecraft:enchanted_book");
@@ -2887,6 +2913,43 @@ mod namespace_tests {
                 ("minecraft:unbreaking".to_owned(), 3),
             ]
         );
+    }
+
+    /// `SetEnchantmentsFunction` with `add`: the provider's level is added
+    /// to the one already on the stack, the sum (or the provider's alone,
+    /// without `add`) clamped to 0..=255, and a clamped 0 takes the entry
+    /// away (`ItemEnchantments.Mutable.set`) — no reference to any
+    /// enchantment's own maximum anywhere.
+    #[test]
+    fn set_enchantments_adds_clamps_and_removes_at_zero() {
+        let mut stack = LootStack::new("minecraft:diamond_sword");
+        stack.enchantments.push(("minecraft:sharpness".into(), 250));
+        stack.enchantments.push(("minecraft:mending".into(), 1));
+        let map = serde_json::json!({
+            "minecraft:sharpness": 10,
+            "minecraft:mending": -1,
+            "minecraft:unbreaking": 300,
+        });
+        set_enchantments(&mut stack, map.as_object().unwrap(), true, |value| {
+            value.as_i64().unwrap_or(0) as i32
+        });
+        assert_eq!(
+            stack.enchantments,
+            [
+                ("minecraft:sharpness".to_owned(), 255),
+                ("minecraft:unbreaking".to_owned(), 255),
+            ]
+        );
+        // Without `add` the same map replaces: 10, gone at a negative
+        // provider clamped to 0, and 255 for the over-maximum provider.
+        let map = serde_json::json!({
+            "minecraft:sharpness": 10,
+            "minecraft:unbreaking": -3,
+        });
+        set_enchantments(&mut stack, map.as_object().unwrap(), false, |value| {
+            value.as_i64().unwrap_or(0) as i32
+        });
+        assert_eq!(stack.enchantments, [("minecraft:sharpness".to_owned(), 10)]);
     }
 
     /// The same root and packs share one map while it is held; other packs

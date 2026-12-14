@@ -453,13 +453,28 @@ pub fn work_sound(index: u8) -> Option<&'static str> {
 }
 /// A `CropBlock` at `p`.
 pub fn crop(w: &MobWorld, p: [i32; 3]) -> bool {
-    w.facts
-        .get(w.world.block(p[0], p[1], p[2]))
-        .has_class("CropBlock")
+    crop_at(w.facts, w.world.block(p[0], p[1], p[2]))
+}
+/// A `CropBlock` state, for a caller holding the state's facts and id
+/// instead of a `MobWorld` (the bonemeal repick at the grow tick).
+pub fn crop_at(
+    facts: &crate::blocks::BlockFacts,
+    state: horizon_world::registry::BlockStateId,
+) -> bool {
+    facts.get(state).has_class("CropBlock")
 }
 /// `CropBlock.isMaxAge` for the block at `p`.
 pub fn ripe_crop(w: &MobWorld, p: [i32; 3]) -> bool {
-    let facts = w.facts.get(w.world.block(p[0], p[1], p[2]));
+    ripe_at(w.facts, w.registry, w.world.block(p[0], p[1], p[2]))
+}
+/// `CropBlock.isMaxAge` for a state, as [`ripe_crop`] reads it through a
+/// `MobWorld`'s registry.
+pub fn ripe_at(
+    facts: &crate::blocks::BlockFacts,
+    registry: &horizon_world::registry::BlockRegistry,
+    state: horizon_world::registry::BlockStateId,
+) -> bool {
+    let facts = facts.get(state);
     if !facts.has_class("CropBlock") {
         return false;
     }
@@ -472,7 +487,9 @@ pub fn ripe_crop(w: &MobWorld, p: [i32; 3]) -> bool {
     } else {
         7
     };
-    w.prop(p[0], p[1], p[2], "age")
+    registry
+        .state(state)
+        .and_then(|s| s.properties.get("age"))
         .and_then(|age| age.parse::<i32>().ok())
         .is_some_and(|age| age >= max)
 }
@@ -813,8 +830,10 @@ pub struct Meeting {
 }
 /// `TradeWithVillager.tick` for villagers `a` and `b` (indices into `mobs`):
 /// `Villager.gossip` (at most once in 1200 ticks for both), then surplus
-/// food and wanted wares taken out of `a`'s inventory, by the food values
-/// and stack sizes of `items`.
+/// food and wanted wares taken out of `a`'s inventory. The food thrown is
+/// what `stack.has(DataComponents.VILLAGER_FOOD)` accepts -- the component
+/// present on the stack, at any nutrition, its own patch over the item's
+/// default; the excess that allows it is still counted in food points.
 pub fn meet(
     mobs: &mut crate::join_seq::JoinList<Mob>,
     a: usize,
@@ -844,8 +863,10 @@ pub fn meet(
     let mut thrown = Vec::new();
     if excess
         && (farmer || wants_more)
-        && let Some(s) =
-            ext_mut(&mut mobs[a]).take_half_stack(|s| food_points(items, &s.item) > 0, max_stack)
+        && let Some(s) = ext_mut(&mut mobs[a]).take_half_stack(
+            |s| s.carries_component(items.get(&s.item), "minecraft:villager_food"),
+            max_stack,
+        )
     {
         thrown.push(s);
     }
@@ -1866,6 +1887,43 @@ mod tests {
         assert!(e.can_gossip(6200));
         assert!(e.can_gossip(4000));
     }
+    /// `TradeWithVillager.tick` throws by `ItemStack.has(VILLAGER_FOOD)`: a
+    /// stack whose component is present is thrown at any nutrition -- a
+    /// 0-nutrition definition, a stack patched with the component -- where
+    /// a nutrition test would keep both.
+    #[test]
+    fn a_meeting_throws_stacks_carrying_villager_food_at_any_nutrition() {
+        let items = crate::test_resources::villager_food_items(&[
+            ("minecraft:bread", 4),
+            ("minecraft:carrot", 0),
+        ]);
+        let thrown_of = |first: ItemStack| {
+            let mut a = villager();
+            let mut b = villager();
+            b.id = 2;
+            ext_mut(&mut a).inventory = vec![first, stack("minecraft:bread", 10)];
+            let mut mobs: crate::join_seq::JoinList<Mob> = [a, b].into_iter().collect();
+            meet(&mut mobs, 0, 1, 10_000, &items, profession_table()).thrown
+        };
+        let thrown = thrown_of(stack("minecraft:carrot", 50));
+        assert_eq!(thrown.len(), 1, "the 0-nutrition carrot stack goes");
+        assert_eq!(&*thrown[0].item, "minecraft:carrot");
+        assert_eq!(thrown[0].count, 25);
+
+        let mut patched = stack("minecraft:stick", 50);
+        patched.data_mut().set_other(
+            "minecraft:villager_food",
+            Some(horizon_core::nbt::Tag::compound(vec![(
+                "nutrition",
+                horizon_core::nbt::Tag::Int(0),
+            )])),
+        );
+        let thrown = thrown_of(patched);
+        assert_eq!(thrown.len(), 1, "the patched stick stack goes");
+        assert_eq!(&*thrown[0].item, "minecraft:stick");
+        assert_eq!(thrown[0].count, 25);
+    }
+
     #[test]
     fn villager_food_values() {
         let items = &vanilla_food();

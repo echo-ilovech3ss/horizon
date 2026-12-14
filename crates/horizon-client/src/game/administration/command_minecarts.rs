@@ -56,23 +56,13 @@ impl Game<'_> {
                 return Continue(None);
             }
             c.command.last_output = None;
-            // MinecartCommandBase.createCommandSourceStack: the cart's
-            // position and rotation at game master level.
-            let source = Source {
-                entity: Some(Target::Cart(id)),
-                pos: [c.position.x, c.position.y, c.position.z],
-                rot: [c.yaw, 0.0],
-                eyes: false,
-                silent: false,
-                store: None,
-                dimension,
-                origin_dimension: dimension,
-                origin_player: false,
-                level: None,
-                block: None,
-                cart: Some(id),
-            };
-            Continue(Some((command, source)))
+            // The cart's position and rotation, for the source created
+            // inside the guard below.
+            Continue(Some((
+                command,
+                [c.position.x, c.position.y, c.position.z],
+                c.yaw,
+            )))
         }) else {
             return false;
         };
@@ -80,19 +70,42 @@ impl Game<'_> {
             std::ops::ControlFlow::Break(done) => return done,
             std::ops::ControlFlow::Continue(command) => command,
         };
-        if let Some((command, source)) = command {
+        if let Some((command, cart_pos, yaw)) = command {
             // The mods' `command_block_command`: they may run the line themselves and answer.
             let at = [
-                source.pos[0].floor() as i32,
-                source.pos[1].floor() as i32,
-                source.pos[2].floor() as i32,
+                cart_pos[0].floor() as i32,
+                cart_pos[1].floor() as i32,
+                cart_pos[2].floor() as i32,
             ];
             let (run, replies) = self.command_block_command_answer(at, &command);
             for reply in replies {
                 self.cart_command_output(id, reply);
             }
             let successes = if run {
-                self.run_as_game_master(&command, source)
+                // `BaseCommandBlock.performCommand`: the source is created
+                // inside the guard, and `Name` is only `getName().getString()`.
+                let name = self
+                    .edit_command_cart(id, |c| Text::plain(&c.command.name()))
+                    .unwrap_or_default();
+                Self::executing_command_block(name, &command, || {
+                    // MinecartCommandBase.createCommandSourceStack: the cart's
+                    // position and rotation at game master level.
+                    let source = Source {
+                        entity: Some(Target::Cart(id)),
+                        pos: cart_pos,
+                        rot: [yaw, 0.0],
+                        eyes: false,
+                        silent: false,
+                        store: None,
+                        dimension,
+                        origin_dimension: dimension,
+                        origin_player: false,
+                        level: None,
+                        block: None,
+                        cart: Some(id),
+                    };
+                    self.run_as_game_master(&command, source)
+                })
             } else {
                 0
             };
@@ -126,7 +139,13 @@ impl Game<'_> {
     /// `CommandSourceStack.sendSuccess` from a command minecart: its output
     /// when `send_command_feedback`, and `broadcastToAdmins` when
     /// `command_block_output`.
-    pub(super) fn cart_command_success(&mut self, id: u32, message: Text, broadcast: bool) {
+    pub(super) fn cart_command_success(
+        &mut self,
+        id: u32,
+        message: Text,
+        broadcast: bool,
+        entity_name: Option<Text>,
+    ) {
         let Some(name) = self
             .carts
             .iter()
@@ -143,13 +162,12 @@ impl Game<'_> {
             self.cart_command_output(id, message.clone());
         }
         if broadcast
-            && feedback
             && self
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::COMMAND_BLOCK_OUTPUT)
         {
-            self.broadcast_source_to_admins(name, message);
+            self.broadcast_source_to_admins(entity_name.unwrap_or(name), message);
         }
     }
 

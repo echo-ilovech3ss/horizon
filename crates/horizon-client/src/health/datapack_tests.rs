@@ -71,7 +71,11 @@ fn datapack_damage_initial_snapshot_uses_the_prepared_worlds_features() {
     .unwrap();
     let packs = crate::datapack::discover_with_features(&world, &root);
     let snapshot = |features: &[String]| {
-        let enabled = crate::datapack::enabled_ids(&world, &packs, features);
+        let enabled = crate::datapack::enabled_ids(
+            crate::save::data_pack_selection(&world).as_ref(),
+            &packs,
+            features,
+        );
         let selected: Vec<_> = enabled
             .iter()
             .filter_map(|id| packs.iter().find(|p| &p.id == id))

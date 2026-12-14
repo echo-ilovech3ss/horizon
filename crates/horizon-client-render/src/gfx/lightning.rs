@@ -138,7 +138,10 @@ impl<T> Cache<T> {
         // HashMap::retain keeps its allocation. Release historical peak capacity
         // as well as meshes once the storm (or connection) is gone.
         if self.meshes.is_empty() {
-            self.meshes = HashMap::new();
+            self.meshes.clear();
+            if self.meshes.capacity() > 0 {
+                self.meshes.shrink_to_fit();
+            }
         } else if self.meshes.capacity() > self.meshes.len() * 4 {
             self.meshes.shrink_to_fit();
         }

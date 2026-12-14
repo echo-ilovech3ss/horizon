@@ -105,7 +105,7 @@ impl Game<'_> {
             c.cooldown_tick()
         };
         if changed {
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
         }
         if !lit {
             self.sleep_idle_campfire(pos, false);
@@ -151,6 +151,20 @@ impl Game<'_> {
                 }
                 continue;
             };
+            // `CampfireBlockEntity.cookTick`: a result the level's enabled
+            // features do not enable (`ItemStack.isItemEnabled`) is neither
+            // dropped nor cleared — the item stays cooking in its slot, as
+            // in the no-result case above.
+            if !self.item_enabled(&result) {
+                if let Some(BlockEntity::Campfire(c)) = self.world.block_entities.get_mut(&pos)
+                    && c.items[slot].is_none()
+                {
+                    c.items[slot] = Some(item);
+                } else {
+                    self.campfire_drop(pos, item);
+                }
+                continue;
+            }
             self.native_block_cook([pos.0, pos.1, pos.2], &item.item, &result.item);
             self.campfire_drop(pos, result);
             self.mark_block_entity_updated(pos);

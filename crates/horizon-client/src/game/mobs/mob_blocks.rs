@@ -152,7 +152,7 @@ impl Game<'_> {
         let Some(kind) = self.res.mob_types().get("minecraft:elder_guardian") else {
             return;
         };
-        let Some(r) = self.gui.atlas.sprites.get("entity/guardian_elder").copied() else {
+        let Some(r) = self.gui.atlas.sprites.get(&kind.texture).copied() else {
             return;
         };
         let age = (ELDER_GUARDIAN_LIFETIME - left) as f32 + alpha as f32;

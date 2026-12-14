@@ -1206,7 +1206,7 @@ fn watched_only_seal_replays_after_a_phase_one_wal_batch() {
     let updated = RecordKind::Seal {
         place: place.clone(),
         ids: HashSet::new(),
-        watched: Some(watched),
+        watched: Some(std::sync::Arc::new(watched)),
         vehicles: Default::default(),
     };
     writer.append(1, vec![legacy]).unwrap();
@@ -3878,6 +3878,67 @@ fn two_live_copies_of_a_stack_the_crash_gave_back_are_the_crash() {
         );
         after.flush(Flush::Shutdown);
     }
+}
+
+/// Ticks start again from 0 in each process. Gear an earlier run saw go missing late in its run
+/// is retired an hour into the next run, not only once the next run's clock passes the earlier's.
+#[test]
+fn gear_missing_before_a_restart_is_retired_an_hour_into_the_next_run() {
+    let scratch = Scratch::new();
+    let status = |ledger: &dyn Sink| {
+        ledger
+            .query(0, &horizon_core::provenance::Query::Status)
+            .lines[0]
+            .clone()
+    };
+    let census = |ledger: &dyn Sink, tick, held: &[Held]| {
+        ledger.census(&Census {
+            tick,
+            pass: Pass::Save,
+            place: Place::EntityChunk {
+                dim: 0,
+                cx: 0,
+                cz: 0,
+            },
+            held,
+        });
+    };
+    {
+        let ledger = scratch.ledger();
+        let gone = ledger.reserve(1).start;
+        census(
+            &*ledger,
+            500_000,
+            &[totem(gone, Location::Entity { uuid: 9, slot: 0 })],
+        );
+        census(&*ledger, 500_010, &[]);
+        assert!(
+            status(&*ledger).contains("missing=1"),
+            "{}",
+            status(&*ledger)
+        );
+        ledger.flush(Flush::Shutdown);
+    }
+    let ledger = scratch.ledger();
+    census(&*ledger, crate::ledger::LOST_AFTER - 1, &[]);
+    ledger.flush(Flush::Save);
+    assert!(
+        status(&*ledger).contains("missing=1"),
+        "{}",
+        status(&*ledger)
+    );
+    census(&*ledger, crate::ledger::LOST_AFTER, &[]);
+    ledger.flush(Flush::Save);
+    assert!(
+        status(&*ledger).contains("missing=0"),
+        "{}",
+        status(&*ledger)
+    );
+    assert!(
+        status(&*ledger).contains("terminal=1"),
+        "{}",
+        status(&*ledger)
+    );
 }
 
 /// A mob's gear seen in its entity chunk's save, then gone from that chunk's next save (the mob

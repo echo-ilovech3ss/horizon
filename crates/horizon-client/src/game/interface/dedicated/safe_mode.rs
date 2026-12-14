@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 pub(super) struct SafeMode {
     world: PathBuf,
     before: Option<Option<Vec<u8>>>,
+    /// The world's saved selection before the safe one, put back in the level
+    /// data when `keep` cannot save (the file goes back in `Drop`).
+    before_selection: Option<horizon_client::datapack::Selection>,
 }
 
 impl Game<'_> {
@@ -28,22 +31,34 @@ impl Game<'_> {
         Ok(SafeMode {
             world: world.to_owned(),
             before: Some(before),
+            before_selection: horizon_client::save::data_pack_selection(world),
         })
     }
 }
 
 impl SafeMode {
-    /// The load succeeded: save the selection it used (`enabled`, `vanilla` left out as Horizon's
-    /// file always leaves it) the way vanilla's level.dat holds it.
-    pub(super) fn keep(mut self, enabled: &[String]) {
-        match horizon_client::datapack::save_safe_mode_selection(&self.world, enabled) {
-            Ok(()) => self.before = None,
-            // `Drop` puts the world's own selection back rather than leave the safe one.
-            Err(e) => log_from(
-                "main",
-                "WARN",
-                &format!("Horizon: couldn't save the safe-mode data pack selection: {e}"),
-            ),
+    /// The load succeeded: save the selection it used (`vanilla` left out of the legacy
+    /// file, as that file always leaves it; the level data gets the whole
+    /// `getSelectedPacks(.., false)`, nothing disabled) the way vanilla's level.dat
+    /// holds it, so the next save writes it there instead of the safe load's
+    /// "everything else disabled".
+    pub(super) fn keep(mut self, game: &mut Game<'_>) {
+        match horizon_client::datapack::save_safe_mode_selection(&self.world, game.fns.enabled())
+        {
+            Ok(()) => {
+                self.before = None;
+                game.record_safe_mode_selection();
+            }
+            // `Drop` puts the world's own selection file back rather than leave the safe
+            // one; the level data goes back with it.
+            Err(e) => {
+                game.level.data_packs = self.before_selection.clone();
+                log_from(
+                    "main",
+                    "WARN",
+                    &format!("Horizon: couldn't save the safe-mode data pack selection: {e}"),
+                );
+            }
         }
     }
 }

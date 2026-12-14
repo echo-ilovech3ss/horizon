@@ -104,7 +104,11 @@ fn a_refused_sting_leaves_the_bee_alone() {
 fn a_landed_sting_sets_the_stinger_and_poisons_on_normal_and_hard() {
     let mut resources = None;
     let mut game = crate::game::game_tests::tests::server_game(&mut resources);
-    for (difficulty, poison_ticks) in [(Difficulty::Normal, 200), (Difficulty::Hard, 360)] {
+    for (difficulty, poison_ticks) in [
+        (Difficulty::Easy, 0),
+        (Difficulty::Normal, 200),
+        (Difficulty::Hard, 360),
+    ] {
         game.mobs.clear();
         game.world.health_rules.difficulty = difficulty;
         game.audio.capture = Some(Vec::new());
@@ -120,6 +124,9 @@ fn a_landed_sting_sets_the_stinger_and_poisons_on_normal_and_hard() {
         assert_eq!(bee::get(bee_mob).unwrap().angry_at, None, "{difficulty:?}");
         let pig_mob = game.mobs.iter().find(|m| m.id == pig).unwrap();
         assert!(pig_mob.health < 10.0, "{difficulty:?}");
+        // `Bee.doHurtTarget` leaves the stinger in any hurt living victim,
+        // on easy too, where no poison follows.
+        assert_eq!(pig_mob.extra.stuck.stingers, 1, "{difficulty:?}");
         let poison = pig_mob
             .extra
             .effects
@@ -127,7 +134,7 @@ fn a_landed_sting_sets_the_stinger_and_poisons_on_normal_and_hard() {
             .find(|effect| effect.id == "minecraft:poison");
         assert_eq!(
             poison.map(|effect| (effect.duration, effect.amplifier)),
-            Some((poison_ticks, 0)),
+            (poison_ticks > 0).then_some((poison_ticks, 0)),
             "{difficulty:?}"
         );
         assert_eq!(

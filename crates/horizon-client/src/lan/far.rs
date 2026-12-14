@@ -310,6 +310,16 @@ impl Far {
         Saved::Waiting
     }
 
+    #[cfg(test)]
+    pub(super) fn finish_reads(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.asked.is_empty() {
+            self.poll();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+
     /// Takes in what the readers have read.
     pub fn poll(&mut self) {
         while let Ok((key, body)) = self.done.try_recv() {

@@ -135,6 +135,7 @@ pub fn teleport_to(
         w,
         Vec3::new(x, y, z),
         Some("minecraft:enderman_does_not_teleport_to"),
+        true,
         events,
     ) {
         return false;

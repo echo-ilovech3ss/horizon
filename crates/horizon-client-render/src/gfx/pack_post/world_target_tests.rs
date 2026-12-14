@@ -350,7 +350,7 @@ fn render(
         size,
         window,
         &[],
-        &mut |_, _, _, _| {},
+        &mut |_, _, _, _, _| {},
     );
     encoder.copy_texture_to_buffer(
         screen.texture().as_image_copy(),

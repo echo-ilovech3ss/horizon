@@ -870,6 +870,7 @@ def pick_scenario(d, out):
     d('command', command='gamemode creative')
     d('command', command='clear @s')
     d('give', item='oak_log', count=2)
+    d('wait', ticks=2)  # single player's server thread gives them
 
     def carried():
         return d('inventory')['carried']
@@ -884,6 +885,7 @@ def pick_scenario(d, out):
     d('close')
     d('command', command='clear @s')
     d('give', item='oak_log', count=2)
+    d('wait', ticks=2)  # single player's server thread gives them
 
     # 2. The tab's own display slot gives a full stack too, not one item.
     d('open_inventory')
@@ -896,6 +898,7 @@ def pick_scenario(d, out):
     d('command', command='gamemode survival')
     d('command', command='clear @s')
     d('give', item='oak_log', count=2)
+    d('wait', ticks=2)  # single player's server thread gives them
     assert d('open_inventory')['screen'] == 'inventory'
     d('click', id='slot-0', middle=True)
     # The clone of step 2 lived only on this client: ItemPickerMenu's carried stack is the
@@ -987,14 +990,17 @@ def manage_scenario(d, out):
     d('wait_for', condition='loaded', timeout=400)
     assert d('status')['player'] is not None
     d('give', item='bucket')
+    d('wait', ticks=2)  # single player's server thread gives it
     d('select', slot='bucket')
     pos = d('state')['player']['position']
     cow = d('summon', kind='cow', x=pos[0], y=pos[1], z=pos[2] + 2)['id']
     d('wait', ticks=5)
     d('interact_entity', id=cow)
+    d('wait', ticks=2)  # the server thread fills the bucket
     items = {s.get('item') for s in d('inventory')['hotbar'] if s}
     assert 'minecraft:milk_bucket' in items, items
     d('effect', id='speed', seconds=30, amplifier=1)
+    d('wait', ticks=2)  # and gives the effect
     effects = json.dumps(d('effects'))
     assert 'speed' in effects, effects
     d('xp', levels=5)

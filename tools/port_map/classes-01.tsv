@@ -5,7 +5,7 @@ GlowSquid.hurtServer	inline	crates/horizon-client/src/mobs.rs::Mob::hurt_server	
 WolfSoundVariants	skip:data		registry bootstrap of the wolf sound sets; sounds are in species.rs and finalize.rs
 AbstractDragonPhaseInstance.getTurnSpeed	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_dragon	0.7 / dist / rot turn for every phase but Landing; only applied while a fly target is set
 DragonChargePlayerPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Charging arm: 10-tick countdown once close; gap: minor: no collision re-target
-DragonDeathPhase.doClientTick	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::remote_dragon_phase_tick	Dying arm puffs an explosion emitter every 10 ticks at the dragon plus (rand-0.5)*8, +2, (rand-0.5)*8 on a remote client; gap: the integrated tick_dragon_death in game/mobs/dragon/death.rs draws only the tickDeath bursts at 180-200, so the single-player dying-flight puff is missing
+DragonDeathPhase.doClientTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase
 DragonDeathPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Dying arm sets health 1 or 0; gap: minor: egg found with the leaves-excluded heightmap, vanilla uses MOTION_BLOCKING
 DragonHoldingPatternPhase.doServerTick	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Holding arm; gap: minor: horizontal and vertical collision re-target not tracked (always false)
 DragonHoldingPatternPhase.findNewTarget	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_phase	Holding arm: landing roll, strafe pick by egg distance, ring path

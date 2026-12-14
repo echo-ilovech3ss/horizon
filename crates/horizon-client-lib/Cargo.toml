@@ -141,6 +141,8 @@ test-payload-probe = []
 test-publication-scope = []
 # Non-consuming residency journal observation for game fixtures only.
 test-residency-observer = []
+# Landing a fetched account status for the game tests only.
+test-account-status = []
 default = ["audio", "controllers"]
 # Dev-only: the ignored tracker-send benchmark uses the executable's allocator.
 tracker-send-bench = []

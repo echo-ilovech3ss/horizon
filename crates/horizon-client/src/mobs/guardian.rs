@@ -162,6 +162,8 @@ impl Goal for GuardianAttack {
                         attacker: Some(Who::Mob(m.id)),
                         from: Some(from),
                         attacker_species: Some(m.species()),
+                        direct: false,
+                        direct_on_fire: false,
                     },
                 }),
             }
@@ -351,6 +353,8 @@ pub fn hurt_server(m: &mut Mob, d: &Damage) {
                     attacker: Some(Who::Mob(m.id)),
                     from: Some(from),
                     attacker_species: Some(m.species()),
+                    direct: true,
+                    direct_on_fire: false,
                 },
             }),
             None => {}
@@ -490,6 +494,18 @@ mod elder_home_tests {
 pub fn client_tick(m: &mut Mob) {
     if m.extra.flag && m.extra.counter2 < attack_duration(m) {
         m.extra.counter2 += 1;
+    }
+}
+/// `Guardian.aiStep`'s client branch for the active attack target:
+/// `getLookControl().setLookAt(target, 90.0F, 90.0F)` and `tick()`, turning
+/// the head toward the target's eyes from this client's own positions — the
+/// synced head rotation only lerps the head afterwards. The body's yaw
+/// follows the head while the beam is active (`setYRot(yHeadRot)`).
+pub fn client_aim(m: &mut Mob, look_eye: [f64; 3]) {
+    m.look_at_speed(look_eye, 90.0, 90.0);
+    m.look_control_tick();
+    if m.extra.flag {
+        m.yaw = m.head_yaw;
     }
 }
 /// The beam's clock for rendering: (attack time with the partial tick,
@@ -681,5 +697,46 @@ mod tests {
                 assert_eq!(sounds, heard, "{kind} silent={silent}");
             }
         }
+    }
+
+    /// `Guardian.aiStep`'s client branch: with an active attack target the
+    /// client's own look control turns the head toward the target's eyes
+    /// (90 degrees a tick, either axis), whatever the synced head rotation
+    /// says, and the body yaw follows the head while the beam is active.
+    #[test]
+    fn a_remote_guardian_aims_its_head_at_the_target_eye_locally() {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.species = Species::Guardian;
+        let kind = Arc::new(kind);
+        // The test kind's eye height is 1.3: at (0, 64, 0) the eyes are 65.3.
+        let mut m = Mob::new(1, kind.clone(), Vec3::new(0.0, 64.0, 0.0), 10.0);
+        m.head_yaw = 80.0;
+        m.head_pitch = 30.0;
+        m.extra.flag = true;
+        // Ten ahead and ten above: yaw direction 0, pitch direction -45.
+        client_aim(&mut m, [0.0, 75.3, 10.0]);
+        assert!((m.head_yaw - 0.0).abs() < 0.01, "head yaw {}", m.head_yaw);
+        assert!(
+            (m.head_pitch + 45.0).abs() < 0.01,
+            "head pitch {}",
+            m.head_pitch
+        );
+        assert!(
+            (m.yaw - m.head_yaw).abs() < 0.01,
+            "body yaw follows the head"
+        );
+
+        // Ten to the side level with the eyes: yaw direction -90 (a full
+        // 90-degree turn in one tick), pitch direction 0.
+        let mut m = Mob::new(2, kind.clone(), Vec3::new(0.0, 64.0, 0.0), 0.0);
+        m.extra.flag = true;
+        client_aim(&mut m, [10.0, 65.3, 0.0]);
+        assert!((m.head_yaw + 90.0).abs() < 0.01, "head yaw {}", m.head_yaw);
+        assert!(m.head_pitch.abs() < 0.01, "head pitch {}", m.head_pitch);
+
+        // Without an active target the body yaw is left alone.
+        let mut m = Mob::new(3, kind, Vec3::new(0.0, 64.0, 0.0), 42.0);
+        client_aim(&mut m, [10.0, 65.3, 0.0]);
+        assert_eq!(m.yaw, 42.0, "body yaw without an active target");
     }
 }

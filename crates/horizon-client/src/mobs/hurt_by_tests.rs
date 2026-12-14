@@ -16,6 +16,8 @@ fn charge(owner: Who) -> Damage {
         attacker: Some(owner),
         from: Some([3.5, 64.0, 0.5]),
         attacker_species: (owner == Who::Mob(BREEZE)).then_some(Species::Breeze),
+        direct: false,
+        direct_on_fire: false,
     }
 }
 

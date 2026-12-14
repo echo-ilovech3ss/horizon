@@ -60,6 +60,10 @@ PROPERTIES = {
 }
 
 
+# More server.properties lines for every server (`--prop key=value`).
+EXTRA_PROPERTIES = {}
+
+
 def rss_mb(pid):
     """The process's resident memory in MiB, or None once it is gone."""
     try:
@@ -97,16 +101,19 @@ SUMMARY = re.compile(
     r'(?: for backlog \| (\d+) workers(?:, (\d+) allowed)?(?: \| (\d+) dropped unsampled)?)?')
 
 
-def timing(log):
+def timing(log, start=0, skip=0):
     """The server's `[far]` summary lines in `log`, as one: milliseconds a tile waited in the worker's queue,
     took to sample and encode (tiles not cached), waited for the tick that sent it, and from push to sent
     (means weighted by tiles, longest of the maxes), each sampling thread's busy share (mean of the lines),
-    their number (1 in the older single-thread lines) and how many of them may work, and the refusals. None when the server logged none."""
+    their number (1 in the older single-thread lines) and how many of them may work, and the refusals. None when the server logged none.
+    `start` is the byte the log had reached when the pass began (a server that serves more than one); `skip` discards
+    that many leading summary lines (the first after a pass boundary on a shared server can still hold the previous
+    pass's counters, which the server only resets when a summary comes due)."""
     try:
-        text = log.read_text(errors='replace')
+        text = log.read_bytes()[start:].decode(errors='replace')
     except OSError:
         return None
-    lines = [m.groups() for m in map(SUMMARY.search, text.splitlines()) if m]
+    lines = [m.groups() for m in map(SUMMARY.search, text.splitlines()) if m][skip:]
     if not lines:
         return None
 
@@ -135,7 +142,9 @@ def timing(log):
 
 
 def server(binary, folder, out, name, extra):
-    props = dict(PROPERTIES, **extra, **{'server-port': str(lab.free_port())})
+    # Merged as dicts, not kwargs: `--prop horizon-lod-distance=128` puts the same key in `extra`
+    # and `EXTRA_PROPERTIES`, which `dict(**a, **b)` refuses as a duplicate keyword.
+    props = {**PROPERTIES, **extra, **EXTRA_PROPERTIES, 'server-port': str(lab.free_port())}
     (folder / 'server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
     (folder / 'eula.txt').write_text('eula=true\n')
     command = [binary / f'horizon-client{EXE}', '--resources', RESOURCES, '--dedicated', '--nogui']
@@ -167,12 +176,90 @@ def run(binary, label, bots, layout, distance, world, scratch, out, dump, bots_b
     folder.mkdir(parents=True)
     if world:
         shutil.copytree(world, folder / 'world')
+    s, port = server(binary, folder, out, name, {'horizon-lod-distance': str(distance)})
+    try:
+        return ask(s, port, name, label, bots, layout, distance, out, dump, bots_bin, seconds, baseline, bot_args, link)
+    finally:
+        s.stop()
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def disk_use(world):
+    """Bytes and files of each far terrain folder under a world (`horizon_lod`, the baked samples; and `horizon_far_terrain`,
+    the detail chunks a client keeps): what a server keeps of it between starts."""
+    found = {}
+    for d in world.rglob('*'):
+        if d.is_dir() and d.name in ('horizon_lod', 'horizon_far_terrain'):
+            files = [f for f in d.rglob('*') if f.is_file()]
+            found[str(d.relative_to(world))] = {'bytes': sum(f.stat().st_size for f in files), 'files': len(files)}
+    return found
+
+
+def restarts(binary, label, bots, layout, distance, world, scratch, out, dump, bots_bin, seconds, bot_args=(),
+             keep=False, link=None):
+    """One server's far terrain filled three ways, one pass of the bots' plan each: cold (a world copy with no
+    far terrain kept), warm in memory (new bots on the same server), and warm on disk (the server stopped and
+    started again on the same folder, the bots new). Returns the three results, with `pass` set to
+    `cold`, `memory` and `restart`. With `dump` a fourth, `fresh`: the server stopped again and started on the
+    same folder with the baked terrain deleted, whose tiles are what the warm disk's must equal."""
+    name = f'{label}-{layout}-{bots}-restart-{int(time.time() * 1000) % 100000}'
+    folder = scratch / name
+    folder.mkdir(parents=True)
+    if world:
+        shutil.copytree(world, folder / 'world')
+        # The cold pass is a world with no far terrain kept: a `--world` that holds baked samples
+        # from an earlier run would otherwise start it warm on disk. The source world keeps its
+        # samples; the passes after cold make their own on this copy.
+        for folder_name in ('horizon_lod', 'horizon_far_terrain'):
+            for d in list((folder / 'world').rglob(folder_name)):
+                shutil.rmtree(d, ignore_errors=True)
+    found = []
+    s = None
+    try:
+        for kind in ('cold', 'memory', 'restart') + (('fresh',) if dump else ()):
+            if kind != 'memory':
+                if s:
+                    s.stop()
+                if kind == 'fresh':
+                    for d in (folder / 'world').rglob('horizon_lod'):
+                        shutil.rmtree(d)
+                log = out / f'{name}-{kind}.log'
+                s, port = server(binary, folder, out, f'{name}-{kind}', {'horizon-lod-distance': str(distance)})
+            start = log.stat().st_size
+            # The memory pass shares the cold pass's server (and its timing counters, reset only when
+            # a summary comes due): its first summary line can still hold cold counters, so it is
+            # skipped. Every other pass starts a server of its own.
+            r = ask(s, port, f'{name}-{kind}', label, bots, layout, distance, out, dump, bots_bin, seconds, False,
+                    bot_args, link, start, log, {'cold': 'Bot', 'memory': 'Mem', 'restart': 'Rst', 'fresh': 'Fre'}[kind],
+                    timing_skip=1 if kind == 'memory' else 0)
+            r['pass'] = kind
+            r['disk'] = disk_use(folder / 'world')
+            if keep:
+                # What the server left on disk after this pass, for looking at (each dimension's
+                # own copy, named by where in the world it lies, so they don't merge into one).
+                for d in (folder / 'world').rglob('horizon_*'):
+                    if d.is_dir() and d.parent.name != 'data':
+                        where = d.relative_to(folder / 'world').as_posix().replace('/', '-')
+                        shutil.copytree(d, out / f'{name}-{kind}-{where}', dirs_exist_ok=True)
+            found.append(r)
+            print(json.dumps(r), flush=True)
+    finally:
+        if s:
+            s.stop()
+        shutil.rmtree(folder, ignore_errors=True)
+    return found
+
+
+def ask(s, port, name, label, bots, layout, distance, out, dump, bots_bin, seconds, baseline, bot_args, link,
+        log_start=0, log=None, bot_name='Bot', timing_skip=0):
+    """The bots' pass on the running server `s` (listening on `port`): the measurements of `run`. `bot_name` names the
+    bots (a server that serves several passes needs a new name each, to see them join). `log` is the server's
+    output, from the byte `log_start` (default: `<out>/<name>.log`, all of it)."""
     report = out / f'{name}-bots.json'
     dump_dir = None
     if dump:
         dump_dir = out / 'tiles' / name
         dump_dir.mkdir(parents=True)
-    s, port = server(binary, folder, out, name, {'horizon-lod-distance': str(distance)})
     link_sock = None
     try:
         if link:
@@ -182,7 +269,7 @@ def run(binary, label, bots, layout, distance, world, scratch, out, dump, bots_b
             port = listen
         command = [bots_bin, '--server', f'127.0.0.1:{port}', '--bots', bots, '--behaviour', 'idle',
                    '--brand', 'horizon', '--far', distance, '--far-after', FAR_AFTER, '--join-every', 0.25,
-                   '--view-distance', 4, '--seconds', seconds + FAR_AFTER, '--far-exit', '--report', report, '--name', 'Bot']
+                   '--view-distance', 4, '--seconds', seconds + FAR_AFTER, '--far-exit', '--report', report, '--name', bot_name]
         if baseline:
             # The same bots and server with no far terrain asked for: the ticks' own cost, for the MSPT to be set against.
             command = command[:command.index('--far')] + command[command.index('--far-after') + 2:]
@@ -210,10 +297,10 @@ def run(binary, label, bots, layout, distance, world, scratch, out, dump, bots_b
                     pass
 
         threading.Thread(target=watch, daemon=True).start()
-        s.wait_for(rf'Bot{bots - 1} joined the game', 120)
+        s.wait_for(rf'{bot_name}{bots - 1} joined the game', 120)
         if layout == 'apart':
             for i in range(bots):
-                s.console(f'tp Bot{i} {i * 10000} 200 0')
+                s.console(f'tp {bot_name}{i} {i * 10000} 200 0')
         time.sleep(FAR_AFTER - 1)
         ticks = []
         rss_before = rss_mb(pid)
@@ -229,13 +316,12 @@ def run(binary, label, bots, layout, distance, world, scratch, out, dump, bots_b
         t1 = time.time()
         bots_proc.wait()
     finally:
+        # The link socket is ours alone: the server and its folder are the caller's to stop and remove.
         if link_sock is not None:
             # Shuts the listener down (waking its accept thread) and joins it.
             link_sock.close()
-        s.stop()
-        shutil.rmtree(folder, ignore_errors=True)
     data = json.loads(report.read_text())
-    server_timing = timing(out / f'{name}.log')
+    server_timing = timing(log or out / f'{name}.log', log_start, timing_skip)
     per = [b['far'] for b in data['per_bot'] if b.get('far')]
     plan_seconds = [p['seconds'] for p in per if p['seconds']]
     served = sum(p['served'] for p in per)
@@ -560,8 +646,15 @@ def main():
     p.add_argument('--jump-every', type=float, default=12.0)
     p.add_argument('--jump-chunks', type=int, default=600)
     p.add_argument('--speed', type=float, default=60.0)
+    p.add_argument('--restart', action='store_true', help='one server per run, three passes of the bots: cold, warm in '
+                   'memory (new bots, same server) and warm on disk (the server stopped and started again on the same '
+                   'folder), each a result with `pass` set (see restarts())')
+    p.add_argument('--keep', action='store_true', help='with --restart: keep a copy of the far terrain folders each '
+                   'pass left in the world, in --out')
     p.add_argument('--link', help='RATE,DELAY: the bots reach the server over a link of RATE bytes a second towards '
                    'them and DELAY milliseconds each way (far_link.py), e.g. 1250000,50 for 10 Mbit/s and a 100 ms ping')
+    p.add_argument('--prop', action='append', default=[], metavar='KEY=VALUE',
+                   help='another server.properties line for every server, e.g. horizon-lod-memory-mb=128')
     p.add_argument('--out', default='far-bench')
     p.add_argument('--resources', default=str(lab.RESOURCES), help='prepared resources for the servers')
     a = p.parse_args()
@@ -569,6 +662,7 @@ def main():
         p.error('--link needs RATE,DELAY')
     global RESOURCES
     RESOURCES = Path(a.resources).resolve()
+    EXTRA_PROPERTIES.update(kv.split('=', 1) for kv in a.prop)
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     bins = [(label, Path(folder).resolve()) for label, folder in (b.split('=') for b in a.bins.split(','))]
@@ -614,6 +708,13 @@ def main():
                     if bots == 1 and layout == 'apart':
                         continue
                     for label, binary in bins:
+                        if a.restart:
+                            for r in restarts(binary, label, bots, layout, a.distance, world, scratch, out, a.dump,
+                                              a.bots_bin, a.seconds, shlex.split(a.bot_args), a.keep, link):
+                                r['run'] = i
+                                results.append(r)
+                            (out / 'results.json').write_text(json.dumps(results, indent=1))
+                            continue
                         r = run(binary, label, bots, layout, a.distance, world, scratch, out, a.dump,
                                 a.bots_bin, a.seconds, a.baseline, shlex.split(a.bot_args), link)
                         r['run'] = i

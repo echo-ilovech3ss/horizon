@@ -184,9 +184,9 @@ fn check_love_feed(
     assert_eq!(game.mobs[0].extra.in_love, 600, "{case}");
     assert!(game.mobs[0].extra.love_player, "{case}");
     assert_eq!(game.love_cause.get(&id), Some(&Some(12)), "{case}");
-    if kind == "minecraft:cow" {
-        assert_eq!(game.mobs[0].extra.love_cause, Some(uuid_ints(12)), "{case}");
-    }
+    // Animal.setInLove stores the feeder on the animal itself (saved as
+    // LoveCause), on every manual love path too.
+    assert_eq!(game.mobs[0].extra.love_cause, Some(uuid_ints(12)), "{case}");
     let hearts = game
         .lan_entity_events
         .iter()

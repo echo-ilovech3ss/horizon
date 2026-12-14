@@ -44,14 +44,24 @@ fn a_neutral_mobs_anger_survives_the_save() {
     }
     let back = mob_from_nbt(&raw, &types, 5, None).unwrap();
     assert_eq!(back.extra.angry_at, Some(crate::mobs::Who::Mob(0)));
+    // The loaded UUID is kept beside the sentinel until the level resolves
+    // it, and a save writes it back with or without the loaded compound.
+    assert_eq!(back.extra.angry_at_ref, Some([9, 8, 7, 6]));
     let again = mob_to_nbt(&back, [1, 2, 3, 6], Some(&raw), None, |_| None);
     assert_eq!(
         crate::save::uuid_from_tag(again.get("angry_at")),
         Some([9, 8, 7, 6])
     );
+    let again = mob_to_nbt(&back, [1, 2, 3, 6], None, None, |_| None);
+    assert_eq!(
+        crate::save::uuid_from_tag(again.get("angry_at")),
+        Some([9, 8, 7, 6]),
+        "the unresolved reference alone writes the target"
+    );
     // Once the anger is over (`stopBeingAngry`), the loaded target goes.
     let mut calm = back.clone();
     calm.extra.angry_at = None;
+    calm.extra.angry_at_ref = None;
     let again = mob_to_nbt(&calm, [1, 2, 3, 6], Some(&raw), None, |_| None);
     assert!(again.get("angry_at").is_none());
     // A mob that is no NeutralMob writes no anger.

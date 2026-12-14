@@ -9,6 +9,7 @@
     "/crates/horizon-hooks/**",
     "/crates/horizon-perf-format/**",
     "/crates/horizon-platform/**",
+    "/crates/horizon-simd/**",
     "/crates/horizon-system/**",
     "/crates/horizon-telemetry-server/**",
     "/crates/horizon-threads/**",

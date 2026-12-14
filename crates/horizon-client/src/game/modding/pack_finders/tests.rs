@@ -222,7 +222,11 @@ fn contributed_packs_are_discoverable_and_only_selected_resources_apply() {
             let world = fixture.root.join("world");
             fs::create_dir(&world).unwrap();
             let repository = data_repository(&world, &fixture.root, &data);
-            assert!(horizon_client::datapack::enabled_ids(&world, &repository, &[]).is_empty());
+            assert!(horizon_client::datapack::enabled_ids(
+                horizon_client::save::data_pack_selection(&world).as_ref(),
+                &repository,
+                &[],
+            ).is_empty());
             fs::write(
                 world.join("datapacks.json"),
                 serde_json::json!({
@@ -382,7 +386,11 @@ fn required_packs_keep_their_priority_and_cannot_be_cleared() {
         let world = fixture.root.join("world");
         let repository = data_repository(&world, &fixture.root, &data);
         assert!(
-            horizon_client::datapack::enabled_ids(&world, &repository, &[])
+            horizon_client::datapack::enabled_ids(
+                horizon_client::save::data_pack_selection(&world).as_ref(),
+                &repository,
+                &[],
+            )
                 .contains(&fixture.data_id())
         );
     });
@@ -620,7 +628,11 @@ fn hidden_optional_data_pack_is_command_selectable_and_loads_its_function() {
                 .iter()
                 .any(|p| p.id == "mod/packmod:data/packmod/datapacks/optional")
         );
-        assert!(horizon_client::datapack::enabled_ids(&world, &repository, &[]).is_empty());
+        assert!(horizon_client::datapack::enabled_ids(
+                horizon_client::save::data_pack_selection(&world).as_ref(),
+                &repository,
+                &[],
+            ).is_empty());
         fs::write(
             world.join("datapacks.json"),
             r#"{"enabled":["mod/packmod:data/packmod/datapacks/optional"],"disabled":[]}"#,

@@ -114,7 +114,7 @@ fn authored_material_programs_render_and_legacy_draws_stay_unsplit() {
                 &color,
                 &depth,
                 &fixture_frame(&hud),
-                &mut |_, _, _, _| {},
+                &mut |_, _, _, _, _| {},
             );
             // Early opaque draws are halved by deferred. Late variants blend alpha 1/2
             // over world clear 1/16 halved by deferred, giving 1/64 + color/2.

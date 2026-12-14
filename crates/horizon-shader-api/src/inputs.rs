@@ -303,6 +303,13 @@ uniform! {
         /// How tall the dimension is for portals and chorus fruit (vanilla's `logical_height`).
         logical_height: i32,
         @pad world_padding: [u32; 1],
+        /// Unit world-space direction toward the End flash, or zero while there is no flash.
+        end_flash_direction: [f32; 3],
+        /// The End flash's strength, from 0 to 1. Zero while there is no flash.
+        end_flash: f32,
+        /// The nearest active lightning bolt's foot relative to the camera, in world axes.
+        /// `w` is 1 while a bolt is present. All four components are zero without a bolt.
+        lightning: [f32; 4],
     }
 }
 
@@ -331,10 +338,16 @@ impl Frame {
     /// bytes of their own after `previous_jitter`, so no earlier field moves.
     pub const WORLD_FIELDS: std::ops::Range<usize> = 67..74;
 
+    /// End flash direction and strength share one 16-byte slot after the world fields.
+    pub const END_FLASH_FIELDS: std::ops::Range<usize> = 74..76;
+
+    /// The lightning vector occupies the next 16-byte slot.
+    pub const LIGHTNING_FIELDS: std::ops::Range<usize> = 76..77;
+
     /// The fields the prelude declares, by index, for a pack that asks for the scene
     /// (`[ray_tracing]`) or not, keeps resources (`[[resource]]`) or not, and whose files name
     /// `moon_phase` or not, `full_lightmap`/`darkness_factor` or not, the jitter's
-    /// (`JITTER_FIELDS`) or not, and the world's (`WORLD_FIELDS`) or not.
+    /// (`JITTER_FIELDS`) or not, the world's (`WORLD_FIELDS`) or not, and the sky effects or not.
     fn declared_at(
         ray_tracing: bool,
         kept: bool,
@@ -342,6 +355,7 @@ impl Frame {
         full_lightmap: bool,
         jitter: bool,
         world: bool,
+        [end_flash, lightning]: [bool; 2],
     ) -> Vec<usize> {
         let skipped = |i: usize| {
             (!ray_tracing && Self::RAY_FIELDS.contains(&i))
@@ -350,6 +364,8 @@ impl Frame {
                 || (!full_lightmap && Self::FULL_LIGHTMAP_FIELDS.contains(&i))
                 || (!jitter && Self::JITTER_FIELDS.contains(&i))
                 || (!world && Self::WORLD_FIELDS.contains(&i))
+                || (!end_flash && Self::END_FLASH_FIELDS.contains(&i))
+                || (!lightning && Self::LIGHTNING_FIELDS.contains(&i))
         };
         (0..Self::WGSL.fields.len())
             .filter(|&i| !skipped(i))
@@ -365,15 +381,23 @@ impl Frame {
         jitter: bool,
         world: bool,
     ) -> Vec<Field> {
-        let at = Self::declared_at(ray_tracing, kept, moon_phase, full_lightmap, jitter, world);
+        let at = Self::declared_at(
+            ray_tracing,
+            kept,
+            moon_phase,
+            full_lightmap,
+            jitter,
+            world,
+            [false; 2],
+        );
         let at = at.into_iter();
         at.map(|i| Self::WGSL.fields[i]).collect()
     }
 
     /// `declared` as WGSL, each field at the offset the uploaded struct has it: a field followed
     /// by bytes WGSL's layout wouldn't leave (a removed field's, or the epochs' without
-    /// `[[resource]]`, or `full_lightmap`'s without it) keeps them (`@size`). Without the world's
-    /// fields the struct ends where it did before them, 48 bytes short of the uploaded one.
+    /// `[[resource]]`, or `full_lightmap`'s without it) keeps them (`@size`). Trailing fields that a pack
+    /// does not name leave the declared struct shorter than the uploaded one.
     pub fn declared_wgsl(
         ray_tracing: bool,
         kept: bool,
@@ -382,8 +406,37 @@ impl Frame {
         jitter: bool,
         world: bool,
     ) -> String {
+        Self::declared_pack_wgsl(
+            ray_tracing,
+            kept,
+            moon_phase,
+            full_lightmap,
+            jitter,
+            world,
+            [false; 2],
+        )
+    }
+
+    /// The frame layout with optional sky effects, in End flash and lightning order.
+    pub fn declared_pack_wgsl(
+        ray_tracing: bool,
+        kept: bool,
+        moon_phase: bool,
+        full_lightmap: bool,
+        jitter: bool,
+        world: bool,
+        sky_effects: [bool; 2],
+    ) -> String {
         let mut out = format!("struct {} {{\n", Self::WGSL.name);
-        let at = Self::declared_at(ray_tracing, kept, moon_phase, full_lightmap, jitter, world);
+        let at = Self::declared_at(
+            ray_tracing,
+            kept,
+            moon_phase,
+            full_lightmap,
+            jitter,
+            world,
+            sky_effects,
+        );
         for (n, &i) in at.iter().enumerate() {
             let f = Self::WGSL.fields[i];
             out += "    ";
@@ -720,19 +773,19 @@ mod tests {
     #[test]
     fn frame_fields_carry_their_docs() {
         let wgsl = Frame::WGSL;
-        assert_eq!(wgsl.fields.len(), 74);
+        assert_eq!(wgsl.fields.len(), 77);
         assert!(wgsl.fields.iter().all(|f| !f.doc.trim().is_empty()));
         // `luminance` is a `vec3`, on the next 16 bytes, the epochs after it, then the fog's
         // two pairs and the moon's phase and day count, to the end of the next 16; the full
         // light's colour and `darkness_factor` on the 16 after them, the two jitters on the 16
         // after that, and the world/camera fields on the 48 after that.
         let size = std::mem::size_of::<Frame>();
-        assert_eq!(size, 912);
+        assert_eq!(size, 944);
         assert_eq!(
             Frame::OFFSETS[55..],
             [
                 784, 796, 800, 804, 808, 816, 824, 828, 832, 844, 848, 856, 864, 876, 880, 892,
-                896, 900, 904
+                896, 900, 904, 912, 924, 928
             ]
         );
         // The scene's two fields are only a `[ray_tracing]` pack's, the epochs only a

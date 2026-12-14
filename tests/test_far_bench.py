@@ -89,6 +89,19 @@ class FarTimingTests(unittest.TestCase):
         self.assertEqual(got['dropped_unsampled'], 7)
         self.assertEqual((got['refused_slots_full'], got['refused_other'], got['held_for_backlog']), (2, 3, 1))
 
+    def test_a_pass_on_a_server_that_served_before_counts_only_its_own_lines(self):
+        first = ('[far] 10s: sent 100 (0 cached, 10.0/s) | queue ms avg 1.0 max 2.0 | sample ms avg 5.0 max 9.0 '
+                 '| worker busy 10% | tick wait ms avg 0.0 max 0.0 | queued to sent ms avg 6.0 max 9.0 '
+                 '| refused: 0 slots full, 0 other; 0 ignored; 0 held for backlog\n')
+        second = first.replace('sent 100 (0 cached', 'sent 40 (40 cached').replace('sample ms avg 5.0 max 9.0', 'sample ms -')
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / 'server.log'
+            log.write_text(first)
+            start = log.stat().st_size
+            log.write_text(first + second)
+            got = bench.timing(log, start)
+        self.assertEqual((got['sent'], got['cached'], got['sample_ms']), (40, 40, None))
+
     def test_legacy_summary_lines_without_a_worker_suffix_default_to_one(self):
         # Before the suffix existed, a line said neither workers nor allowed.
         lines = (
@@ -100,6 +113,128 @@ class FarTimingTests(unittest.TestCase):
             log.write_text(lines)
             got = bench.timing(log)
         self.assertEqual((got['workers'], got['allowed_min']), (1, 1))
+
+
+    def test_skipping_the_first_summary_line_leaves_the_pass_its_own(self):
+        # The memory pass of `restarts` shares the cold pass's server: the first summary after
+        # its start can still hold cold counters, so it is skipped.
+        line = ('[far] 10s: sent {sent} (0 cached, 1.0/s) | queue ms avg 1.0 max 2.0 | sample ms avg 1.0 max 2.0 '
+                '| worker busy 10% | tick wait ms avg 1.0 max 2.0 | queued to sent ms avg 1.0 max 2.0 '
+                '| refused: 0 slots full, 0 other; 0 ignored; 0 held for backlog\n')
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / 'server.log'
+            log.write_text(line.format(sent=100) + line.format(sent=30))
+            self.assertEqual(bench.timing(log, skip=1)['sent'], 30)
+            self.assertIsNone(bench.timing(log, skip=2))
+
+
+class FarDiskTests(unittest.TestCase):
+    def test_what_a_server_keeps_of_far_terrain_is_counted_per_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            world = Path(directory)
+            bake = world / 'dimensions' / 'minecraft' / 'overworld' / 'horizon_lod'
+            bake.mkdir(parents=True)
+            (bake / 'a.bin').write_bytes(b'x' * 100)
+            (bake / 'b.bin').write_bytes(b'y' * 20)
+            (world / 'region').mkdir()
+            (world / 'region' / 'r.0.0.mca').write_bytes(b'z' * 5000)
+            got = bench.disk_use(world)
+        self.assertEqual(got, {'dimensions/minecraft/overworld/horizon_lod': {'bytes': 120, 'files': 2}})
+
+
+class FarRestartsTests(unittest.TestCase):
+    def test_a_server_that_never_started_does_not_mask_why(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            out = base / 'out'
+            out.mkdir()
+            with patch.object(bench, 'server', side_effect=RuntimeError('no server')):
+                with self.assertRaisesRegex(RuntimeError, 'no server'):
+                    bench.restarts(None, 'test', 1, 'together', 32, None, base / 'scratch', out, False,
+                                   'horizon-bots', 90)
+
+    def test_kept_folders_of_each_dimension_stay_apart(self):
+        def server(binary, folder, out, name, extra):
+            (out / f'{name}.log').write_text('')
+            for dimension in ('overworld', 'the_nether'):
+                kept = folder / 'world' / 'dimensions' / 'minecraft' / dimension / 'horizon_lod'
+                kept.mkdir(parents=True, exist_ok=True)
+                (kept / 'which.txt').write_text(dimension)
+            return SimpleNamespace(stop=lambda: None), 25565
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            out = base / 'out'
+            out.mkdir()
+            with patch.object(bench, 'server', side_effect=server), \
+                    patch.object(bench, 'ask', return_value={}), \
+                    patch.object(bench, 'disk_use', return_value={}):
+                bench.restarts(None, 'test', 1, 'together', 32, None, base / 'scratch', out, False,
+                               'horizon-bots', 90, keep=True)
+            kept = {p.name: (p / 'which.txt').read_text()
+                    for p in out.glob('*-cold-*horizon_lod') if p.is_dir()}
+        self.assertTrue(kept)
+        self.assertEqual(sorted(kept.values()), ['overworld', 'the_nether'])
+        self.assertEqual(len(kept), 2)
+
+
+    def test_the_cold_pass_starts_without_the_worlds_kept_samples_and_the_link_reaches_every_pass(self):
+        seen = {'cold_had_samples': None, 'links': [], 'skips': []}
+
+        def server(binary, folder, out, name, extra):
+            (out / f'{name}.log').write_text('')
+            if name.endswith('-cold'):
+                seen['cold_had_samples'] = any((folder / 'world').rglob('horizon_lod'))
+            return SimpleNamespace(stop=lambda: None), 25565
+
+        def ask(*args, **kwargs):
+            seen['links'].append(args[13])
+            seen['skips'].append(kwargs.get('timing_skip', 0))
+            return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            out = base / 'out'
+            out.mkdir()
+            world = base / 'template-world'
+            kept = world / 'dimensions' / 'minecraft' / 'overworld' / 'horizon_lod'
+            kept.mkdir(parents=True)
+            (kept / 'a.bin').write_bytes(b'x')
+            link = (1250000.0, 50.0)
+            with patch.object(bench, 'server', side_effect=server), \
+                    patch.object(bench, 'ask', side_effect=ask), \
+                    patch.object(bench, 'disk_use', return_value={}):
+                bench.restarts(None, 'test', 1, 'together', 32, world, base / 'scratch', out, False,
+                               'horizon-bots', 90, link=link)
+            # The source world keeps its samples; only the scratch copy's were removed.
+            self.assertTrue((kept / 'a.bin').exists())
+        self.assertFalse(seen['cold_had_samples'])
+        self.assertEqual(seen['links'], [link, link, link])
+        self.assertEqual(seen['skips'], [0, 1, 0])
+
+
+class FarServerTests(unittest.TestCase):
+    def test_a_property_given_both_ways_merges_instead_of_refusing_to_start(self):
+        # `--prop horizon-lod-distance=128` puts the key in EXTRA_PROPERTIES as well as in the
+        # `extra` every run passes: merging must not raise on the duplicate.
+        class Started:
+            def wait_for(self, done, timeout):
+                pass
+
+        def server_class(command, folder, log, env):
+            return Started()
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            folder = base / 'server'
+            folder.mkdir()
+            with patch.object(bench, 'Server', server_class), \
+                    patch.object(bench, 'EXTRA_PROPERTIES', {'horizon-lod-distance': '128'}):
+                _, port = bench.server(Path('bin'), folder, base, 'test', {'horizon-lod-distance': '256'})
+            props = dict(line.split('=', 1) for line in (folder / 'server.properties').read_text().splitlines())
+        # EXTRA_PROPERTIES wins over the run's own, and the allocated port is written either way.
+        self.assertEqual(props['horizon-lod-distance'], '128')
+        self.assertEqual(int(props['server-port']), port)
 
 
 class FarFollowTests(unittest.TestCase):

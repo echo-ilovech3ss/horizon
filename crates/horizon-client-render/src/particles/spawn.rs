@@ -38,6 +38,11 @@ impl ParticleEngine {
             requests.push((options.clone(), p, v));
             return;
         }
+        // `client_particle_added`: a mod may cancel the particle before it is
+        // made; without a listener this costs one check.
+        if !self.particle_added_allowed(options, p, v) {
+            return;
+        }
         let seed = self.seeds.next_long();
         if let Some(mut particle) = self.make(options, p, v, seed) {
             *self.made.entry(options.ty.name()).or_default() += 1;

@@ -136,7 +136,7 @@ fn translucent_draws_sample_the_color_written_by_deferred() {
                         &color,
                         &depth,
                         &fixture_frame(&hud),
-                        &mut |rp, list, _, _| {
+                        &mut |rp, list, _, _, _| {
                             if list == TerrainList::Translucent {
                                 rp.set_vertex_buffer(0, vertices.slice(..));
                                 rp.draw(0..6, 0..1);

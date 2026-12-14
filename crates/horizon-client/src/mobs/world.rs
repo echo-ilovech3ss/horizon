@@ -32,6 +32,89 @@ pub struct TargetInfo {
 }
 thread_local! {
     static NEAR_BUF_POOL: std::cell::RefCell<Vec<Vec<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static NEARBY_BUF_POOL: std::cell::RefCell<Vec<Vec<(f64, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_near_buf() -> Vec<u32> {
+    let mut buf = NEAR_BUF_POOL.with(|pool| {
+        pool.try_borrow_mut()
+            .ok()
+            .and_then(|mut p| p.pop())
+            .unwrap_or_default()
+    });
+    buf.clear();
+    buf
+}
+
+fn give_near_buf(mut buf: Vec<u32>) {
+    buf.clear();
+    if buf.capacity() > 4096 {
+        return;
+    }
+    NEAR_BUF_POOL.with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < 8
+        {
+            pool.push(buf);
+        }
+    });
+}
+
+fn take_nearby_buf() -> Vec<(f64, u32)> {
+    let mut buf = NEARBY_BUF_POOL.with(|pool| {
+        pool.try_borrow_mut()
+            .ok()
+            .and_then(|mut p| p.pop())
+            .unwrap_or_default()
+    });
+    buf.clear();
+    buf
+}
+
+fn give_nearby_buf(mut buf: Vec<(f64, u32)>) {
+    buf.clear();
+    if buf.capacity() > 4096 {
+        return;
+    }
+    NEARBY_BUF_POOL.with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < 8
+        {
+            pool.push(buf);
+        }
+    });
+}
+
+pub struct NearbyIter<'a> {
+    others: &'a [Seen],
+    entries: Vec<(f64, u32)>,
+    pos: usize,
+}
+
+impl<'a> Iterator for NearbyIter<'a> {
+    type Item = &'a Seen;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let &(_, idx) = self.entries.get(self.pos)?;
+        self.pos += 1;
+        Some(&self.others[idx as usize])
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.entries.len().saturating_sub(self.pos);
+        (rem, Some(rem))
+    }
+}
+
+impl Drop for NearbyIter<'_> {
+    fn drop(&mut self) {
+        let entries = std::mem::take(&mut self.entries);
+        if entries.capacity() > 0 {
+            give_nearby_buf(entries);
+        }
+    }
 }
 
 /// What `push_entities` pushes: who, where, whether it rides a vehicle (`Entity.isPassenger`),
@@ -727,11 +810,11 @@ impl MobWorld<'_> {
         /// More slots than this and the grid's few cells are the cheaper read.
         const MOST_SLOTS: usize = 512;
         let Some(index) = self.species_slots else {
-            return Either::A(self.nearby(from, range, pred));
+            return self.nearby_iter(from, range, pred);
         };
         let total: usize = species.iter().map(|&s| index.of(s).len()).sum();
         if total > MOST_SLOTS {
-            return Either::A(self.nearby(from, range, pred));
+            return self.nearby_iter(from, range, pred);
         }
         let r = range + 1.0;
         let area = Aabb::new(
@@ -742,32 +825,47 @@ impl MobWorld<'_> {
         let columns = self
             .others_grid
             .and_then(|grid| grid.admission(area).map(|c| (grid, c)));
-        let mut slots: Vec<u32> = Vec::with_capacity(total);
-        for &s in species {
-            slots.extend_from_slice(index.of(s));
-        }
-        slots.sort_unstable();
-        slots.dedup();
-        let mut v: Vec<(f64, &Seen)> = slots
-            .into_iter()
-            .filter(|&i| columns.is_none_or(|(grid, c)| grid.in_columns(i, c)))
-            .map(|i| &self.others[i as usize])
-            .filter(|s| {
-                s.alive
-                    && (s.position.x - from.x).abs() <= range
-                    && (s.position.y - from.y).abs() <= range
-                    && (s.position.z - from.z).abs() <= range
-            })
-            .filter(move |s| pred(s))
-            .map(|s| {
+        let mut v = take_nearby_buf();
+        let mut push_slot = |i: u32| {
+            if !columns.is_none_or(|(grid, c)| grid.in_columns(i, c)) {
+                return;
+            }
+            let s = &self.others[i as usize];
+            if s.alive
+                && (s.position.x - from.x).abs() <= range
+                && (s.position.y - from.y).abs() <= range
+                && (s.position.z - from.z).abs() <= range
+                && pred(s)
+            {
                 let d = (s.position.x - from.x).powi(2)
                     + (s.position.y - from.y).powi(2)
                     + (s.position.z - from.z).powi(2);
-                (d, s)
-            })
-            .collect();
+                v.push((d, i));
+            }
+        };
+        if species.len() == 1 {
+            // `index.of(species[0])` is already sorted and deduplicated: zero copy or allocation.
+            for &i in index.of(species[0]) {
+                push_slot(i);
+            }
+        } else if !species.is_empty() {
+            let mut slots = take_near_buf();
+            for &s in species {
+                slots.extend_from_slice(index.of(s));
+            }
+            slots.sort_unstable();
+            slots.dedup();
+            for &i in &slots {
+                push_slot(i);
+            }
+            give_near_buf(slots);
+        }
         v.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Either::B(v.into_iter().map(|(_, s)| s))
+        NearbyIter {
+            others: self.others,
+            entries: v,
+            pos: 0,
+        }
     }
     /// Living mobs of the given species within `range` of `from`, nearest first.
     pub fn nearby<'s>(
@@ -776,6 +874,14 @@ impl MobWorld<'_> {
         range: f64,
         pred: impl Fn(&Seen) -> bool + 's,
     ) -> impl Iterator<Item = &'s Seen> + 's {
+        self.nearby_iter(from, range, pred)
+    }
+    fn nearby_iter<'s>(
+        &'s self,
+        from: Vec3,
+        range: f64,
+        pred: impl Fn(&Seen) -> bool + 's,
+    ) -> NearbyIter<'s> {
         // A position within `range` puts the box's bottom face in this area
         // (one block wider, as the box test is strict).
         let r = range + 1.0;
@@ -783,24 +889,41 @@ impl MobWorld<'_> {
             Vec3::new(from.x - r, from.y - r, from.z - r),
             Vec3::new(from.x + r, from.y + r, from.z + r),
         );
-        let mut v: Vec<(f64, &Seen)> = self
-            .others_near(area)
-            .filter(|s| {
-                s.alive
-                    && (s.position.x - from.x).abs() <= range
-                    && (s.position.y - from.y).abs() <= range
-                    && (s.position.z - from.z).abs() <= range
-            })
-            .filter(move |s| pred(s))
-            .map(|s| {
+        let mut v = take_nearby_buf();
+        let mut push_slot = |i: u32| {
+            let s = &self.others[i as usize];
+            if s.alive
+                && (s.position.x - from.x).abs() <= range
+                && (s.position.y - from.y).abs() <= range
+                && (s.position.z - from.z).abs() <= range
+                && pred(s)
+            {
                 let d = (s.position.x - from.x).powi(2)
                     + (s.position.y - from.y).powi(2)
                     + (s.position.z - from.z).powi(2);
-                (d, s)
-            })
-            .collect();
+                v.push((d, i));
+            }
+        };
+        let mut buf = take_near_buf();
+        let indexed = self
+            .others_grid
+            .is_some_and(|grid| grid.candidates(area, &mut buf));
+        if indexed {
+            for &i in &buf {
+                push_slot(i);
+            }
+        } else {
+            for i in 0..self.others.len() as u32 {
+                push_slot(i);
+            }
+        }
+        give_near_buf(buf);
         v.sort_by(|a, b| a.0.total_cmp(&b.0));
-        v.into_iter().map(|(_, s)| s)
+        NearbyIter {
+            others: self.others,
+            entries: v,
+            pos: 0,
+        }
     }
 }
 
@@ -1095,6 +1218,7 @@ fn run_test_world(
         biomes,
         mob_griefing,
         universal_anger: false,
+        pvp: false,
         mob_drops,
         max_entity_cramming: 24,
         difficulty: super::spawning::LocalDifficulty::new(2, 18000, 0, 0.0),
@@ -1145,6 +1269,7 @@ pub(crate) fn test_player(position: Vec3) -> super::PlayerView {
         gold_armor: false,
         hurt_by: None,
         last_hurt: None,
+        team: None,
         velocity: Vec3::ZERO,
         yaw: 0.0,
         sprinting: false,
@@ -1248,18 +1373,3 @@ mod missing_data_report_tests {
 #[cfg(test)]
 #[path = "visual_sight_tests.rs"]
 mod visual_sight_tests;
-
-/// One of two iterators of the same items.
-pub enum Either<A, B> {
-    A(A),
-    B(B),
-}
-impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Either<A, B> {
-    type Item = T;
-    fn next(&mut self) -> Option<T> {
-        match self {
-            Self::A(a) => a.next(),
-            Self::B(b) => b.next(),
-        }
-    }
-}

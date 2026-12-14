@@ -162,6 +162,11 @@ struct State {
     served: u64,
     refused: u64,
     lost: u64,
+    /// Times a proxy sent the connection back to configuration, and tiles asked again because of it.
+    reconfigured: u64,
+    reasked: u64,
+    /// The connection is in configuration again: nothing is asked until it is over.
+    paused: bool,
     bytes: u64,
     planned: usize,
     /// Round trips in microseconds.
@@ -349,10 +354,42 @@ impl State {
 pub struct Far(Mutex<State>);
 
 impl Far {
-    /// The server's offer, as its payload came in configuration.
+    /// The server's offer, as its payload came in configuration. A pass under way keeps to the new limits
+    /// (after a proxy's reconfiguration, see [`Self::reconfiguring`]).
     pub fn offered(&self, data: &[u8]) {
         if let Some(offer) = Offer::decode(data) {
-            self.0.lock().unwrap().offer = Some(offer);
+            let mut s = self.0.lock().unwrap();
+            s.offer = Some(offer);
+            if s.started.is_some() {
+                s.in_flight = s.in_flight.clamp(1, offer.in_flight);
+                s.per_second = offer.per_second;
+                s.tokens = s.tokens.min(s.per_second);
+            }
+        }
+    }
+
+    /// A proxy sent the connection back to configuration: what the old server was asked will never be
+    /// answered, so those tiles are asked again of the next one (counted in `reasked`, not lost), and
+    /// its offer is not the next server's.
+    pub fn reconfiguring(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.offer = None;
+        s.paused = true;
+        s.reconfigured += 1;
+        if let Some(follow) = s.follow.as_mut() {
+            // The next server has none of the tiles this one served: forget them, so staying where
+            // it is plans and asks again instead of skipping tiles it no longer has. The counters
+            // and measurements already taken stay (they are the report's, not the server's).
+            follow.have.clear();
+            follow.camera = None;
+            follow.near.clear();
+            s.finished = None;
+        }
+        let mut again: Vec<_> = s.waiting.drain().map(|(_, (tile, _))| tile).collect();
+        s.reasked += again.len() as u64;
+        again.sort();
+        for tile in again.into_iter().rev() {
+            s.todo.push_front(tile);
         }
     }
 
@@ -413,6 +450,19 @@ impl Far {
         }
     }
 
+    /// The connection is configured and play goes on: tiles are asked for again.
+    pub fn reconfigured(&self) {
+        let mut s = self.0.lock().unwrap();
+        if s.offer.is_none() && s.started.is_some() {
+            // The next server made no offer (its LOD distance is 0): keep to the fallback limits,
+            // never raising what `--far-inflight` asked for below them.
+            s.in_flight = s.in_flight.clamp(1, FALLBACK_IN_FLIGHT);
+            s.per_second = s.per_second.min(FALLBACK_PER_SECOND);
+            s.tokens = s.tokens.min(s.per_second);
+        }
+        s.paused = false;
+    }
+
     /// Every tile of the plan asked for and answered.
     pub fn is_finished(&self) -> bool {
         self.0.lock().unwrap().finished.is_some()
@@ -422,7 +472,7 @@ impl Far {
     pub fn requests(&self) -> Vec<Vec<u8>> {
         let mut s = self.0.lock().unwrap();
         let now = Instant::now();
-        if s.started.is_none() {
+        if s.started.is_none() || s.paused {
             return Vec::new();
         }
         let elapsed = s.at.map_or(0.0, |at| now.duration_since(at).as_secs_f64());
@@ -513,6 +563,8 @@ impl Far {
             "served": s.served,
             "refused": s.refused,
             "lost": s.lost,
+            "reconfigured": s.reconfigured,
+            "reasked": s.reasked,
             "bytes": s.bytes,
             "seconds": s.first_finished.map(|d| d.as_secs_f64()),
             "latency_ms_p50": p(50),
@@ -761,6 +813,74 @@ mod tests {
         assert!(far.is_finished());
         // The report's seconds stay the first pass's.
         assert_eq!(far.report()["seconds"], seconds);
+    }
+
+    #[test]
+    fn a_following_bot_asks_again_at_the_same_place_after_a_reconfiguration() {
+        let far = Far::default();
+        far.offered(&[1, 64, 4, 0xA0, 0x9C, 0x01]);
+        far.start([8.0, 64.0, 8.0], 4, 64, 4, None);
+        far.follow([8.0, 64.0, 8.0]);
+        let mut waiting = VecDeque::from(asked(far.requests()));
+        let first_served = serve_out(&far, &mut waiting);
+        assert!(!first_served.is_empty());
+        assert!(far.is_finished());
+        // The connection goes back to configuration and returns at the same place: the next
+        // server has none of these tiles, so they are asked for again, not skipped as had.
+        far.reconfiguring();
+        assert!(!far.is_finished());
+        far.offered(&[1, 64, 4, 0xA0, 0x9C, 0x01]);
+        far.reconfigured();
+        far.follow([8.0, 64.0, 8.0]);
+        waiting.extend(asked(far.requests()));
+        let asked_again = serve_out(&far, &mut waiting);
+        assert!(
+            asked_again.contains(&first_served[0]),
+            "the tile served by the old server is asked of the next one again"
+        );
+        assert!(far.is_finished());
+    }
+
+    #[test]
+    fn a_reconfiguration_without_an_offer_keeps_to_the_fallback_limits() {
+        let far = Far::default();
+        // An offer of 32 waiting and 256 a second.
+        far.offered(&[1, 64, 32, 0x80, 0x02]);
+        far.start([8.0, 64.0, 8.0], 4, 64, usize::MAX, None);
+        assert_eq!(asked(far.requests()).len(), 32);
+        far.reconfiguring();
+        // No offer from the next server: the fallback (8 waiting) applies, not the old offer's 32.
+        far.reconfigured();
+        assert_eq!(asked(far.requests()).len(), 8);
+    }
+
+    #[test]
+    fn a_proxys_reconfiguration_asks_the_unanswered_tiles_of_the_next_server_again() {
+        let far = Far::default();
+        far.offered(&[1, 64, 4, 64]);
+        far.start([8.0, 64.0, 8.0], 4, 64, usize::MAX, None);
+        let first = asked(far.requests());
+        assert_eq!(first.len(), 4);
+        // One is answered (refused: a status of 1), three are with the old server.
+        far.reply(&[first[0].0 as u8, 1]);
+        far.reconfiguring();
+        // The next server offers 2 waiting: the three come back before any tile not asked yet, two
+        // at a time, and none is counted lost.
+        // Nothing is asked while the connection is in configuration.
+        assert!(far.requests().is_empty());
+        far.offered(&[1, 64, 2, 64]);
+        far.reconfigured();
+        let again = asked(far.requests());
+        assert_eq!(again.len(), 2);
+        let mut waiting: Vec<Tile> = first[1..].iter().map(|(_, tile)| *tile).collect();
+        waiting.sort();
+        assert!(again.iter().all(|(_, tile)| waiting.contains(tile)));
+        let report = far.report();
+        assert_eq!(
+            (report["reconfigured"].as_u64(), report["reasked"].as_u64()),
+            (Some(1), Some(3))
+        );
+        assert_eq!(report["lost"].as_u64(), Some(0));
     }
 
     #[test]

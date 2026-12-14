@@ -233,14 +233,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `TntBlock.prime` without a source: false on a client or with the
     /// `tnt_explodes` rule off, before anything is emitted. Else it announces
     /// the prime, then the primed sound and `prime_fuse` event, and answers
-    /// true. The push angle is drawn by `new PrimedTnt` when the prime
-    /// succeeds (the client handler, after its own rule check), so a refused
-    /// prime leaves the level random untouched.
+    /// true. Only an accepted prime draws the push angle (`new PrimedTnt`), so
+    /// a refused prime leaves the level random untouched.
     pub fn prime_tnt(&mut self, pos: BlockPos) -> bool {
         if self.level.is_client_side() || !self.level.game_rules().tnt_explodes {
             return false;
         }
-        self.emit(LevelEvent::PrimeTnt { pos });
+        // `new PrimedTnt` draws the push angle as the prime happens, before the primed sound and
+        // whatever else this tick draws, so the draw belongs here and not to whoever handles the
+        // event later.
+        // `level.random.nextDouble() * (float) (Math.PI * 2)`.
+        let rot = horizon_core::random::RandomSource::next_double(self.random())
+            * f64::from(std::f32::consts::TAU);
+        self.emit(LevelEvent::PrimeTnt { pos, rot });
         self.sound(
             pos,
             &std::sync::Arc::from("minecraft:entity.tnt.primed"),

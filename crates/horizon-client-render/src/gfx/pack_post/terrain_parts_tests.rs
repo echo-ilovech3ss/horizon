@@ -166,12 +166,18 @@ fn strips_with_origin(
     let undrawn = (!post.has_terrain()).then(|| post.notes.clone());
     let hud = HudBatch::scratch(SIZE);
     let frame = fixture_frame(&hud);
-    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |rp, list, _, _| {
-        if list == TerrainList::Solid {
-            rp.set_vertex_buffer(0, buffer.slice(..));
-            rp.draw(0..18, 0..1);
-        }
-    });
+    let pixels = gpu.render(
+        &mut post,
+        &color,
+        &depth,
+        &frame,
+        &mut |rp, list, _, _, _| {
+            if list == TerrainList::Solid {
+                rp.set_vertex_buffer(0, buffer.slice(..));
+                rp.draw(0..18, 0..1);
+            }
+        },
+    );
     // Every pixel of each strip (columns 0-4, 6-9 and 11-15; 5 and 10 straddle two strips).
     let colour = |x: usize, y: usize| {
         let [r, g, b, _] = pixels[y * SIZE[0] as usize + x];
