@@ -833,6 +833,11 @@ public final class VanillaMobAiOracle {
                     level.tickBlockEntities();
                 } else if (!heartPositions.isEmpty()) level.tickBlockEntities();
                 managerTick.invoke(manager);
+                // `ChunkMap.tick`'s `ServerEntity.sendChanges` after the entity
+                // ticks: `updateDataBeforeSync` flips the shared invisibility
+                // flag from the effects only now, so goals next tick read it
+                // as of this sync (the probe's post-tick step, as production).
+                for (Entity e : ENTS) if (!e.isRemoved()) e.updateDataBeforeSync();
                 // Villagers the tick spawned (babies), the iron golems they summoned and a heart's
                 // creakings tick from the next one, in the order they were added, with a seeded
                 // random of their own. Other newcomers (animal babies, dropped items) are left out,

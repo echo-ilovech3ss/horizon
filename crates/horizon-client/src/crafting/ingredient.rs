@@ -14,7 +14,7 @@ use horizon_world::native_load_context::LoadContext;
 use mod_api::__private::{WalkedIngredient, dedup_keep_order, resolved_items};
 pub use mod_api::item::crafting::{IngredientRule, Shape};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 /// Where `Ingredient::resolve` leaves the hook's answer inside the occurrence
 /// it resolved. Written and read only here; the loads that own the sources
 /// never send or save it.
@@ -36,8 +36,25 @@ fn is_custom(kind: &str) -> bool {
 /// A set of accepted items (expanded from an item, list or tag), and the
 /// items in its `HolderSet` order, with built-in component and display rules.
 #[derive(Clone, Debug)]
-// exhaustive: the game builds it with a literal; mods only read it
-pub struct Ingredient {
+pub struct Ingredient(Arc<IngredientData>);
+
+impl std::ops::Deref for Ingredient {
+    type Target = IngredientData;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Ingredient {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// Cells, recipe snapshots and displays share one resolved ingredient.
+/// Editing a copy during construction detaches only that occurrence.
+#[derive(Clone, Debug)]
+pub struct IngredientData {
     /// Full candidate set; a non-simple predicate tests each concrete stack.
     pub items: HashSet<String>,
     /// Default-stack display/simple-match order; may be empty for non-simple kinds.
@@ -48,7 +65,7 @@ pub struct Ingredient {
     /// NeoForge's shapes, with their children parsed: matching a concrete
     /// stack asks each child its own `test` (a mod's kind among them),
     /// as on NeoForge — the flat list above only names items.
-    pub children: Option<(Shape, Vec<Self>)>,
+    pub children: Option<(Shape, Vec<Ingredient>)>,
     /// Built-in predicate evaluated against the concrete stack.
     pub rule: Option<IngredientRule>,
     /// Validated decoded component predicate, shared by all candidate checks.
@@ -62,6 +79,10 @@ pub struct Ingredient {
         std::sync::Arc<std::collections::HashMap<String, horizon_core::nbt::Compound>>,
 }
 impl Ingredient {
+    pub fn new(data: IngredientData) -> Self {
+        Self(Arc::new(data))
+    }
+
     /// Reject malformed component patches before any part of a recipe is published.
     pub fn validate_recipe(value: &Value, items: &Items, recipe: &str) -> bool {
         components::validate_recipe(value, items, recipe)
@@ -117,7 +138,7 @@ impl Ingredient {
 
     /// The items of a list, in order.
     pub fn of(items: Vec<String>) -> Self {
-        Self {
+        Self::new(IngredientData {
             items: items.iter().cloned().collect(),
             order: items,
             custom: None,
@@ -127,7 +148,7 @@ impl Ingredient {
             display: None,
             shown: None,
             component_defaults: Default::default(),
-        }
+        })
     }
     /// Asks the `ingredient` hook once for each mod kind in `v`, nested ones
     /// included, and leaves each answer with its occurrence for `parse`: the
@@ -312,7 +333,7 @@ impl Ingredient {
             Some(display) => Some(display_stacks(display, items)?),
             None => None,
         };
-        let mut ingredient = Self {
+        let mut ingredient = Self::new(IngredientData {
             items: walked.set,
             order: walked.order,
             custom: walked.custom,
@@ -322,7 +343,7 @@ impl Ingredient {
             display: walked.display,
             component_defaults: items.component_defaults.clone(),
             children,
-        };
+        });
         ingredient.prepare_components(items)?;
         let order: Vec<String> = match &ingredient.children {
             Some((Shape::Difference, kids)) => ingredient

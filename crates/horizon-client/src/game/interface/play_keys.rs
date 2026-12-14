@@ -1,6 +1,7 @@
 //! A key press while a world is open (`KeyboardHandler.keyPress` and the gameplay mappings).
 use super::inventory_input::drop_whole_stack;
 use super::*;
+use winit::event::MouseButton;
 
 impl Game<'_> {
     /// A key press while a world is open (keyboard or control socket). `key`
@@ -9,10 +10,15 @@ impl Game<'_> {
     /// `Screen.keyPressed` hears the raw one, and only a raw key settles what
     /// the container's hotbar keys are now (`checkHotbarKeyPressed`).
     pub(super) fn key_pressed(&mut self, key: KeyCode, raw: KeyCode) -> Result<()> {
+        self.dispatch_key_press(key, raw).map(|_| ())
+    }
+
+    /// Reports whether the container used the press, ending physical-key dispatch.
+    pub(super) fn dispatch_key_press(&mut self, key: KeyCode, raw: KeyCode) -> Result<bool> {
         self.direct_craft_stop();
         if self.screen == Screen::Playing && self.replay.playing() {
             self.studio_key(key);
-            return Ok(());
+            return Ok(false);
         }
         // `CreativeModeInventoryScreen.keyPressed` clears `ignoreTextInput` on
         // every key, before it decides anything.
@@ -27,19 +33,19 @@ impl Game<'_> {
             if matches!(key, KeyCode::Escape | KeyCode::ShiftLeft) {
                 self.wake_up(false, true);
             }
-            return Ok(());
+            return Ok(false);
         }
         if self.sort_key_press(key)
             || horizon_client::keybinds::key_name(key)
                 .is_some_and(|name| self.hud_editor_key_press(name))
         {
-            return Ok(());
+            return Ok(false);
         }
         if key == KeyCode::Escape && self.mod_browser_back() {
-            return Ok(());
+            return Ok(false);
         }
         if self.remote.is_some() && self.remote_key(key)? {
-            return Ok(());
+            return Ok(false);
         }
         match key {
             KeyCode::Escape => match self.screen {
@@ -48,7 +54,7 @@ impl Game<'_> {
                 Screen::Playing => {
                     if self.replay.playing() && self.captured {
                         self.capture(false);
-                        return Ok(());
+                        return Ok(false);
                     }
                     self.pause_focus = None;
                     self.set_screen(Screen::Paused);
@@ -66,7 +72,7 @@ impl Game<'_> {
                     // RecipeBookComponent.keyPressed: a narrow window's open
                     // book takes Escape to close itself, not the screen.
                     if self.screen == Screen::Inventory && self.recipe_book_escape() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     self.close_container();
                     self.pause_focus = None;
@@ -112,7 +118,10 @@ impl Game<'_> {
                     .settings
                     .keys
                     .container_hotbar_key(raw)
-                    .is_some_and(|key| self.inventory_hotkey(key)) => {}
+                    .is_some_and(|key| self.inventory_hotkey(key)) =>
+            {
+                return Ok(true);
+            }
             KeyCode::Digit1
             | KeyCode::Digit2
             | KeyCode::Digit3
@@ -126,7 +135,10 @@ impl Game<'_> {
             | KeyCode::KeyQ
                 if (self.screen == Screen::Inventory
                     || (self.screen == Screen::Creative && !self.creative_screen.tab().search))
-                    && self.inventory_hotkey(key) => {}
+                    && self.inventory_hotkey(key) =>
+            {
+                return Ok(true);
+            }
             // The search tab's number keys (scripted presses; the window's
             // keys reach search_tab_hotbar_key before the search box).
             _ if self.screen == Screen::Creative
@@ -311,7 +323,31 @@ impl Game<'_> {
             _ if self.screen == Screen::Stats => self.stats_key(raw),
             _ => {}
         }
-        Ok(())
+        Ok(false)
+    }
+    /// `MouseHandler.onButton`'s global key: a pressed button bound to
+    /// `key.fullscreen` or `key.screenshot` (`Minecraft.handleGlobalKeyPress`,
+    /// in that order) takes the press before any screen, grab or mapping
+    /// sees it, as the keyboard's do. The debug modifier suppresses both,
+    /// as it does on the keyboard. The capture guard mirrors the keyboard
+    /// arms too: fullscreen yields while the Options screen waits for the
+    /// very binding a press would set, screenshot does not.
+    /// Returns whether the press was taken.
+    pub(super) fn global_mouse_press(&mut self, button: MouseButton) -> bool {
+        if self.debug_keys.modifier_down {
+            return false;
+        }
+        let name = horizon_client::keybinds::mouse_name(button);
+        if name == self.settings.keys.get("key.fullscreen")
+            && !(self.screen == Screen::Options && self.options_waiting_for_key())
+        {
+            self.toggle_fullscreen();
+            return true;
+        }
+        if name == self.settings.keys.get("key.screenshot") {
+            return self.screenshot_action();
+        }
+        false
     }
     /// handlePlayerAction SWAP_ITEM_WITH_OFFHAND for the window's own player
     /// with no server: the mods hear it as a server's players
@@ -503,6 +539,137 @@ mod swap_hands_tests {
             assert_eq!(
                 g.offhand.as_ref().map(|s| &*s.item),
                 Some("minecraft:torch")
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod global_mouse_tests {
+    use crate::game::{Game, Screen, game_tests::tests::server_game};
+    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+    use winit::event_loop::ControlFlow;
+    use winit::keyboard::KeyCode;
+
+    struct Loop;
+    impl crate::game::event_loop::EventLoopCtl for Loop {
+        fn exit(&self) {}
+        fn set_control_flow(&self, _: ControlFlow) {}
+    }
+
+    fn mouse(state: ElementState, button: MouseButton) -> WindowEvent {
+        WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button,
+        }
+    }
+
+    /// A playing game whose options (and screenshots) save into a scratch
+    /// player folder, as the fullbright key tests' does.
+    fn with_scratch_game(test: impl FnOnce(&mut Game<'_>, &std::path::Path)) {
+        let scratch =
+            std::env::temp_dir().join(format!("horizon-global-mouse-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        if horizon_client::logging::player_dir_override().is_none() {
+            horizon_client::logging::set_player_dir(scratch.clone());
+        }
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.screen = Screen::Playing;
+        game.captured = true;
+        test(&mut game, &horizon_client::logging::player_dir());
+        // The scratch folder is left: the player folder is set once for the
+        // process, and removing it here could take it from a parallel test.
+    }
+
+    /// `MouseHandler.onButton`: a press of a button bound to
+    /// `key.fullscreen` toggles fullscreen before the screen, the grab or
+    /// any mapping sees it, on any screen; the release toggles nothing.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mouse_bound_fullscreen_press_toggles_and_takes_the_press() {
+        with_scratch_game(|game, _dir| {
+            game.settings.keys.set("key.fullscreen", "key.mouse.7");
+            // The same button drives a vanilla mapping too: a taken press
+            // is the global key's, not the mapping's.
+            game.settings.keys.set("key.forward", "key.mouse.7");
+            let was = game.settings.fullscreen;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_ne!(game.settings.fullscreen, was, "the press toggles");
+            assert!(
+                !game.keys.raw(&KeyCode::KeyW),
+                "a taken press sets no mapping"
+            );
+            assert_eq!(
+                game.drag_button,
+                Some(MouseButton::Other(6)),
+                "a taken press is still the drag button, as in vanilla"
+            );
+
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Released, MouseButton::Other(6)),
+            );
+            assert_ne!(game.settings.fullscreen, was, "a release toggles nothing");
+
+            // With a screen open the press is still the global key's.
+            game.screen = Screen::Paused;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_eq!(game.settings.fullscreen, was, "the press toggles it back");
+        });
+    }
+
+    /// The screenshot branch of the same handler: a mouse-bound
+    /// `key.screenshot` press is taken (the handler reports it, as the
+    /// keyboard shortcut does), the debug modifier suppresses both global
+    /// keys, and an unbound button is no global key.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mouse_bound_screenshot_press_is_taken_unless_the_debug_modifier_is_down() {
+        with_scratch_game(|game, _dir| {
+            game.settings.keys.set("key.screenshot", "key.mouse.8");
+            game.settings.keys.set("key.fullscreen", "key.mouse.7");
+            assert!(
+                game.global_mouse_press(MouseButton::Other(7)),
+                "a mouse-bound screenshot press is taken"
+            );
+            game.debug_keys.modifier_down = true;
+            assert!(
+                !game.global_mouse_press(MouseButton::Other(7)),
+                "the debug modifier suppresses the screenshot"
+            );
+            let was = game.settings.fullscreen;
+            assert!(
+                !game.global_mouse_press(MouseButton::Other(6)),
+                "the debug modifier suppresses fullscreen too"
+            );
+            assert_eq!(game.settings.fullscreen, was);
+            game.debug_keys.modifier_down = false;
+            assert!(
+                !game.global_mouse_press(MouseButton::Other(5)),
+                "an unbound button is no global key"
+            );
+            // While Options waits for a binding, fullscreen is the capture's
+            // (as on the keyboard) but screenshot still fires (as on the
+            // keyboard, whose screenshot arm has no capture guard).
+            game.screen = Screen::Options;
+            game.ui.options.selected_key = Some("key.forward");
+            let was = game.settings.fullscreen;
+            assert!(
+                !game.global_mouse_press(MouseButton::Other(6)),
+                "fullscreen yields to the Options capture"
+            );
+            assert_eq!(game.settings.fullscreen, was);
+            assert!(
+                game.global_mouse_press(MouseButton::Other(7)),
+                "screenshot is taken while Options waits for a binding"
             );
         });
     }

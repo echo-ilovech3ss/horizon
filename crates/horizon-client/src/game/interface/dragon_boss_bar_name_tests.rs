@@ -6,41 +6,16 @@ use horizon_client::chunk::Chunk;
 use horizon_core::geometry::Vec3;
 use horizon_core::nbt::Tag;
 
-fn end_game() -> Game<'static> {
+fn end_game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
     );
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        resources,
+        root.clone(),
         crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
-    let mut game = Game::new(
-        res,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.to_path_buf(),
-        )),
-        None,
-    )
-    .unwrap();
+    );
     game.build_registries();
     game.set_allow_commands(true);
     assert_eq!(game.enter_command_level(Dim::End), Some(Dim::Overworld));
@@ -51,7 +26,8 @@ fn end_game() -> Game<'static> {
 #[test]
 #[ignore = "daily"]
 fn the_dragon_boss_bar_takes_the_dragons_custom_name() {
-    let mut game = end_game();
+    let mut resources = None;
+    let mut game = end_game(&mut resources);
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 128.0, 0.5)).unwrap());
     // The chunks `EnderDragonFight.isArenaLoaded` waits for, lit as received
     // chunks are, so the fight's next player scan adopts or makes its dragon.
@@ -108,4 +84,62 @@ fn the_dragon_boss_bar_takes_the_dragons_custom_name() {
         .pop()
         .expect("the dragon's bar");
     assert_eq!(still.name.plain(), "Bob");
+}
+
+/// `EnderDragonFight.updateDragon`: the bar's progress is
+/// `dragon.getHealth() / dragon.getMaxHealth()`, the live max-health
+/// attribute value — a raised base (as a saved `attributes` entry or a
+/// modifier carries) moves the bar, not the type's 200.
+#[test]
+#[ignore = "daily"]
+fn the_dragon_boss_bar_divides_by_the_live_max_health() {
+    let mut resources = None;
+    let mut game = end_game(&mut resources);
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 128.0, 0.5)).unwrap());
+    {
+        let streaming = &mut game.streaming;
+        let world = &mut game.world;
+        for z in -2..=1 {
+            for x in -2..=1 {
+                streaming.insert_remote(world, Chunk::empty(x, z));
+            }
+        }
+    }
+    for _ in 0..20 {
+        game.tick_fight();
+    }
+    let catalog = game.motion.attributes.clone();
+    // The unbuilt fast path reads the catalog's (a mod's
+    // `modify_entity_attributes`) dragon supplier base, not the constant.
+    {
+        let dragon = game.dragon.as_mut().expect("the fight's dragon");
+        dragon.health = 100.0;
+        dragon.live.invalidate();
+        let raised_catalog = std::sync::Arc::new(
+            catalog
+                .with_entity_additions(
+                    "minecraft:ender_dragon",
+                    &[("minecraft:max_health".into(), Some(400.0))],
+                )
+                .expect("the dragon row"),
+        );
+        assert_eq!(dragon.max_health(&raised_catalog), 400.0);
+    }
+    {
+        let dragon = game.dragon.as_mut().expect("the fight's dragon");
+        dragon.health = 100.0;
+        let raised = dragon.live.edit(
+            &catalog,
+            "minecraft:ender_dragon",
+            "minecraft:max_health",
+            true,
+            Vec::new,
+            |value, observer| value.set_base_value(400.0, observer),
+        );
+        assert_eq!(raised, Some(()));
+    }
+    assert_eq!(
+        game.dragon_boss_progress([0.0, 128.0, 0.0], true),
+        Some(0.25)
+    );
 }

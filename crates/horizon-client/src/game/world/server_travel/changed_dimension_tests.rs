@@ -38,12 +38,11 @@ impl Hooks for Recorder {
     }
 }
 
-/// A server of `role` with one survival player at (3.5, 64, 5.5) in the Overworld, its options as
-/// `integrated.rs`'s server Game and a dedicated server set them.
+/// A server of `role` with one survival player at (3.5, 64, 5.5) in the Overworld. No dedicated
+/// launch arguments: portal progression and pending arrivals run on the lan host alone.
 fn with_server(role: ExecutionRole, test: impl FnOnce(&mut Game<'_>)) {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     with_game_role(root, role, |game| {
-        game.options.dedicated = Some(Vec::new());
         let config = HubConfig {
             default_game_mode: 0,
             guest_commands: true,

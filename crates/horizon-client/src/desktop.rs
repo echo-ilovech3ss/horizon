@@ -55,7 +55,18 @@ pub fn open_path(path: &Path) -> io::Result<()> {
 /// `Blaze3D.openUri`: the desktop's handler for a link, which is handed over as it is (no path
 /// is resolved). On Windows ShellExecute keeps it one Unicode value, without passing its query
 /// string through a command interpreter.
+///
+/// Defense in depth at this layer, whatever a caller checked: only `http`/`https` URIs (the
+/// schemes every existing caller legitimately passes) reach the opener, as one argv value.
+/// A value outside the allowlist — a `file:` or custom scheme, or a leading `-` that
+/// `xdg-open`/`open` would read as one of its own options — is refused here instead.
 pub fn open_uri(uri: &str) -> io::Result<()> {
+    if !valid_open_uri(uri) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only http and https URIs can be opened",
+        ));
+    }
     #[cfg(windows)]
     return open::that_detached(uri);
     #[cfg(not(windows))]
@@ -67,6 +78,26 @@ pub fn open_uri(uri: &str) -> io::Result<()> {
         },
         std::ffi::OsStr::new(uri),
     )
+}
+
+/// `Util.parseAndValidateUntrustedUri`'s shape: a syntactically valid scheme, allowlisted to
+/// `http`/`https` (case-insensitive), and no whitespace or control characters. A leading `-`
+/// can never pass: it is neither a valid scheme start nor in the allowlist.
+fn valid_open_uri(uri: &str) -> bool {
+    let Some(colon) = uri.find(':') else {
+        return false;
+    };
+    let scheme = &uri[..colon];
+    let mut chars = scheme.chars();
+    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return false;
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    !uri.chars().any(|c| c.is_control() || c == ' ')
 }
 
 /// Starts the desktop opener on `arg` and reaps it without blocking the UI thread.
@@ -203,6 +234,36 @@ mod tests {
         let logical = folder.join("..").join("packs");
         let Opener::Program(_, path) = opener(&logical).unwrap();
         assert_eq!(path, fs::canonicalize(&folder).unwrap());
+    }
+
+    /// The layer refuses everything but `http`/`https`, so a leading-dash value can never
+    /// reach `xdg-open`/`open` as an option and no other scheme reaches ShellExecute.
+    /// The validation helper only: no real opener is invoked.
+    #[test]
+    fn open_uri_allows_only_http_and_https_schemes() {
+        for ok in [
+            "https://example.com/path?q=1",
+            "http://example.com",
+            "HTTPS://EXAMPLE.COM",
+        ] {
+            assert!(valid_open_uri(ok), "{ok}");
+        }
+        for bad in [
+            "-a",
+            "--help",
+            "-oProxyCommand=x",
+            "file:///etc/passwd",
+            "ftp://example.com",
+            "javascript:alert(1)",
+            "example.com/no-scheme",
+            "https://exa mple.com",
+            "https://example.com/\u{1}",
+            "//example.com/path",
+            "://example.com",
+            "",
+        ] {
+            assert!(!valid_open_uri(bad), "{bad}");
+        }
     }
 
     #[test]

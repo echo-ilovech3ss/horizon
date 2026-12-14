@@ -33,6 +33,11 @@ pub struct Bee {
     pub anger_end: i64,
     /// `persistentAngerTarget`.
     pub angry_at: Option<Who>,
+    /// The `angry_at` UUID read from a save naming a mob the level has not
+    /// resolved yet (`EntityReference`): `angry_at` is `Who::Mob(0)` while
+    /// this is set, and the UUID is what a save writes back until the mob
+    /// enters the level.
+    pub angry_at_ref: Option<[i32; 4]>,
     pub roll: f32,
     pub roll_o: f32,
     pub time_since_sting: i32,
@@ -63,6 +68,7 @@ struct StungUndo {
     flags: u8,
     anger_end: i64,
     angry_at: Option<Who>,
+    angry_at_ref: Option<[i32; 4]>,
     last_hurt_by: Option<Who>,
     last_hurt_by_ref: Option<[i32; 4]>,
     last_hurt_by_time: i32,
@@ -74,6 +80,7 @@ impl Default for Bee {
             flags: 0,
             anger_end: -1,
             angry_at: None,
+            angry_at_ref: None,
             roll: 0.0,
             roll_o: 0.0,
             time_since_sting: 0,
@@ -99,6 +106,17 @@ fn st(m: &mut Mob) -> &mut Bee {
 }
 pub fn get(m: &Mob) -> Option<&Bee> {
     m.extra.bee.as_deref()
+}
+/// The `angry_at` UUID a loaded bee has not resolved to a mob yet, if any.
+pub fn angry_at_ref(m: &Mob) -> Option<[i32; 4]> {
+    get(m).and_then(|b| b.angry_at_ref)
+}
+/// `NeutralMob.readPersistentAngerSaveData`'s resolution for a bee: the
+/// saved UUID names `who` in the level now.
+pub fn set_angry_at_resolved(m: &mut Mob, who: Who) {
+    let b = st(m);
+    b.angry_at = Some(who);
+    b.angry_at_ref = None;
 }
 fn flag(m: &Mob, f: u8) -> bool {
     get(m).is_some_and(|b| b.flags & f != 0)
@@ -232,6 +250,7 @@ fn stop_being_angry_with_world(m: &mut Mob, world: Option<&MobWorld>) {
     }
     let b = st(m);
     b.angry_at = None;
+    b.angry_at_ref = None;
     b.anger_end = -1;
 }
 /// `NeutralMob.playerDied`: the anger at the player who died ends.
@@ -270,7 +289,9 @@ fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     if let Some(target) = m.ai.target
         && angry_at != Some(target)
     {
-        st(m).angry_at = Some(target);
+        let b = st(m);
+        b.angry_at = Some(target);
+        b.angry_at_ref = None;
         start_anger_timer(m, w);
     }
     if angry_at.is_some() && !angry(m, w) {
@@ -379,6 +400,8 @@ pub fn sting(m: &mut Mob, who: Who, cx: &mut Cx) {
         attacker: Some(Who::Mob(m.id)),
         from: Some(from),
         attacker_species: Some(Species::Bee),
+        direct: true,
+        direct_on_fire: false,
     };
     cx.events.push(cx.w.route_player_event(MobEvent::Sting {
         target: who,
@@ -393,6 +416,7 @@ pub fn sting(m: &mut Mob, who: Who, cx: &mut Cx) {
         flags: get(m).map_or(0, |b| b.flags),
         anger_end: get(m).map_or(-1, |b| b.anger_end),
         angry_at: get(m).and_then(|b| b.angry_at),
+        angry_at_ref: get(m).and_then(|b| b.angry_at_ref),
         last_hurt_by: m.ai.last_hurt_by,
         last_hurt_by_ref: m.ai.last_hurt_by_ref,
         last_hurt_by_time: m.ai.last_hurt_by_time,
@@ -423,6 +447,7 @@ pub fn sting_refused(m: &mut Mob) {
     b.flags = undo.flags;
     b.anger_end = undo.anger_end;
     b.angry_at = undo.angry_at;
+    b.angry_at_ref = undo.angry_at_ref;
 }
 
 // --- places -------------------------------------------------------------------
@@ -470,9 +495,19 @@ fn hive_near_fire(m: &Mob, w: &MobWorld) -> bool {
 }
 /// `EnvironmentAttributes.BEES_STAY_IN_HIVE`: the overworld's night, or rain.
 pub fn bees_stay_in_hive(w: &MobWorld) -> bool {
-    let night = w.dimension_type.has_timeline("minecraft:day")
-        && (12542..23460).contains(&w.day_time.rem_euclid(24000));
-    night || w.raining
+    bees_stay_in(w.dimension_type, w.day_time, w.raining)
+}
+/// [`bees_stay_in_hive`] from the three things it reads, for a hive's tick,
+/// which has no [`MobWorld`] to build: the level's dimension type, its day
+/// time and whether it rains there (a level with weather, rain level over 0.2).
+pub fn bees_stay_in(
+    dimension_type: &horizon_world::dimension_type::DimensionFacts,
+    day_time: i64,
+    raining: bool,
+) -> bool {
+    let night = dimension_type.has_timeline("minecraft:day")
+        && (12542..23460).contains(&day_time.rem_euclid(24000));
+    night || raining
 }
 fn tired_of_looking_for_nectar(m: &Mob) -> bool {
     get(m).is_some_and(|b| b.ticks_without_nectar > 3600)
@@ -1287,8 +1322,12 @@ pub fn to_nbt(
     map.insert("CropsGrownSincePollination".into(), Tag::Int(b.crops_grown));
     map.insert("anger_end_time".into(), Tag::Long(b.anger_end));
     // `NeutralMob.addPersistentAngerSaveData`: `storeNullable`, nothing when
-    // the bee has no target. A mob target read from the save but not in the
-    // level (`Who::Mob(0)`) keeps the loaded UUID.
+    // the bee has no target. A mob target read from the save but not yet
+    // resolved in the level keeps the loaded UUID.
+    if let Some(uuid) = b.angry_at_ref {
+        map.insert("angry_at".into(), Tag::IntArray(uuid.to_vec()));
+        return;
+    }
     match b.angry_at {
         Some(Who::Mob(0)) => {}
         target => match target.and_then(|who| crate::entity_nbt::who_uuid(who, uuid_of)) {
@@ -1320,8 +1359,14 @@ pub fn from_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
         _ => -1,
     };
     // `EntityReference.read`: the player's UUID is the player, any other one a
-    // mob the level may not have loaded (`Who::Mob(0)`).
-    let angry_at = match crate::save::uuid_from_tag(tag.get("angry_at")) {
+    // mob the level may not have resolved yet (kept as its UUID beside the
+    // `Who::Mob(0)` sentinel until the level answers for it).
+    let angry_at_uuid = crate::save::uuid_from_tag(tag.get("angry_at"));
+    let angry_at_ref = match angry_at_uuid {
+        Some(uuid) if uuid != crate::entity_nbt::player_uuid() => Some(uuid),
+        _ => None,
+    };
+    let angry_at = match angry_at_uuid {
         Some(uuid) if uuid == crate::entity_nbt::player_uuid() => Some(Who::Player),
         Some(_) => Some(Who::Mob(0)),
         None => None,
@@ -1334,6 +1379,7 @@ pub fn from_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
     b.flower = pos("flower_pos");
     b.anger_end = anger_end;
     b.angry_at = angry_at;
+    b.angry_at_ref = angry_at_ref;
 }
 
 #[cfg(test)]
@@ -1530,6 +1576,23 @@ mod tests {
         let calm = bee();
         let saved = mob_to_nbt(&calm, [1, 2, 3, 4], Some(&saved), None, |_| None);
         assert_eq!(saved.get("angry_at"), None, "no target, no key");
+        // Anger at a mob: the loaded UUID is kept beside the sentinel until
+        // the level resolves it, and a save writes it back as it was read.
+        let mut raw = mob_to_nbt(&bee(), [1, 2, 3, 4], None, None, |_| None);
+        if let Tag::Compound(map) = &mut raw {
+            map.insert("angry_at".into(), Tag::IntArray(vec![9, 8, 7, 6]));
+            map.insert("anger_end_time".into(), Tag::Long(500));
+        }
+        let back = mob_from_nbt(&raw, &types, 3, None).unwrap();
+        let b = super::get(&back).unwrap();
+        assert_eq!(b.angry_at, Some(Who::Mob(0)), "unresolved sentinel");
+        assert_eq!(b.angry_at_ref, Some([9, 8, 7, 6]), "the loaded UUID");
+        let again = mob_to_nbt(&back, [1, 2, 3, 4], None, None, |_| None);
+        assert_eq!(
+            again.get("angry_at"),
+            Some(&Tag::IntArray(vec![9, 8, 7, 6])),
+            "written back as read"
+        );
     }
 }
 

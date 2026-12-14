@@ -343,6 +343,9 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         swimming,
         is_passenger,
         fire_ticks,
+        silent: _,
+        glowing: _,
+        no_gravity: _,
         air,
         respiration,
         position,
@@ -433,6 +436,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         border,
         collision_exclusions,
         collision_reads: _,
+        inside_quiet: _,
     } = body;
     for v in [
         *swimming,

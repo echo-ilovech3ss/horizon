@@ -75,6 +75,7 @@ impl Game<'_> {
             self.open_options_at(false, horizon_client::options_ui::Page::Pvp);
         } else {
             self.screen = Screen::Playing;
+            self.audio.resume();
             self.capture(true);
         }
     }

@@ -88,9 +88,6 @@ pub struct Settings {
     /// How many of the newest release versions pruning keeps. Unset means [`KEEP_NEWEST`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_versions: Option<usize>,
-    /// Off by default, so the opening animation shows unless the player turns it off.
-    #[serde(default)]
-    pub skip_opening: bool,
     /// Linux: whether the launcher keeps its entry in the applications menu (`desktop`). Unset
     /// means yes; removing the entry stores `false`, so it doesn't come back on the next start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +189,25 @@ pub struct Settings {
     /// move even when the system asks for less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduce_motion: Option<bool>,
+}
+
+/// Writes `bytes` to `path`, owner-only on Unix (`0600`): `settings.json` can hold a proxy's
+/// user name and password, and it reaches its name by a rename of this file. The mode is set
+/// before the bytes are written (and again on a file a crashed save left behind, whose mode
+/// creation alone would not tighten), so the bytes never sit in a wider file. On Windows the
+/// file inherits the data folder's ACLs, as `fs::write` did.
+fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
 }
 
 impl Settings {
@@ -485,7 +501,7 @@ impl Settings {
         let json =
             serde_json::to_vec_pretty(self).map_err(|e| format!("{}: {e}", path.display()))?;
         let written = fs::create_dir_all(&dir)
-            .and_then(|()| fs::write(&tmp, json))
+            .and_then(|()| write_owner_only(&tmp, &json))
             .and_then(|()| fs::rename(&tmp, &path));
         if let Err(e) = written {
             let _ = fs::remove_file(&tmp);
@@ -565,5 +581,46 @@ mod tests {
         never.grandfather_native_mods(&[("maps".into(), "aaa".into())]);
         assert!(never.native_consents_migrated);
         assert!(!never.native_mod_consented("maps", "aaa"));
+    }
+
+    /// `save` renames its temporary file over `settings.json`: the renamed file, proxy
+    /// credentials included, must be owner-only on Unix, not just the temporary. Re-executes
+    /// itself with a scratch data folder, as the other env-driven tests do, because `save`
+    /// resolves the folder from the environment.
+    #[cfg(unix)]
+    #[test]
+    fn saved_settings_json_is_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        const HERE: &str = "backend::settings::tests::saved_settings_json_is_owner_only_on_unix";
+        let Some(_root) = std::env::var_os("HORIZON_TEST_SETTINGS_OWNER_ONLY") else {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--include-ignored", "--exact", HERE])
+                .env("HORIZON_TEST_SETTINGS_OWNER_ONLY", root.path())
+                .env("HORIZON_LAUNCHER_HOME", root.path().join("launcher"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let settings = Settings {
+            proxy: Some("http://user:pass@127.0.0.1:7890".into()),
+            ..Settings::default()
+        };
+        settings.save().unwrap();
+        let path = crate::backend::data_dir().join("settings.json");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0,
+            "{}",
+            path.display()
+        );
     }
 }

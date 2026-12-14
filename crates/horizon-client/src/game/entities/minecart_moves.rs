@@ -5,9 +5,29 @@ use super::minecarts::{CartKind, Minecart};
 use horizon_client::collisions::SceneCollisions;
 use horizon_core::geometry::Vec3;
 impl Game<'_> {
-    /// Entity.move for a cart: collisions zero the blocked components, the world border's walls
-    /// among them (`CollisionGetter.borderCollision`, asked for every entity).
-    pub(super) fn move_cart(&self, c: &mut Minecart, delta: Vec3) {
+    /// `AbstractMinecart.move`: the experimental movement rides on
+    /// `NewMinecartBehavior.pushAndPickupEntities` after the move, and
+    /// when that picks a rider up without pushing anything the remainder
+    /// of the move runs again; the old movement instead applies the
+    /// block effects here, as its `move` does.
+    pub(super) fn move_cart(&mut self, c: &mut Minecart, delta: Vec3) {
+        let to = c.position.add_vector(delta);
+        let (horizontal, vertical) = self.move_cart_once(c, delta);
+        if self.minecart_improvements() {
+            if self.new_cart_push_and_pickup(c, horizontal, vertical) {
+                let rest = to.subtract(c.position);
+                self.move_cart_once(c, rest);
+            }
+        } else {
+            self.cart_block_effects(c);
+        }
+    }
+    /// One `Entity.move` for a cart: collisions zero the blocked
+    /// components, the world border's walls among them
+    /// (`CollisionGetter.borderCollision`, asked for every entity).
+    /// Returns the horizontal and vertical collision flags the move
+    /// ended with.
+    fn move_cart_once(&self, c: &mut Minecart, delta: Vec3) -> (bool, bool) {
         // The cart's own move is a self move (arismoko/horizon#2414: vanilla's
         // `AbstractMinecart.move` passes SELF for its own tick); PR 1a
         // records the movement unchanged.
@@ -43,6 +63,7 @@ impl Game<'_> {
             entities: &entities,
             border: Some((self.border.geometry(), [c.position.x, c.position.z])),
         };
+        let mut vertical = false;
         if let Ok(moved) = horizon_client::move_gate::entities_resolve(
             &mut gate,
             &mut scene,
@@ -73,7 +94,8 @@ impl Game<'_> {
             if (moved.z - delta.z).abs() >= 1.0e-5 {
                 c.velocity.z = 0.0;
             }
-            if moved.y != delta.y {
+            vertical = moved.y != delta.y;
+            if vertical {
                 c.velocity.y = 0.0;
             }
             // Entity.checkFallDamage: the move's drop counts (not in water, as of
@@ -92,10 +114,6 @@ impl Game<'_> {
                 c.fall_distance = 0.0;
             }
         }
-        // OldMinecartBehavior applies block effects here and at tick end.
-        // NewMinecartBehavior applies them after recording each track step.
-        if !self.minecart_improvements() {
-            self.cart_block_effects(c);
-        }
+        (c.horizontal_collision, vertical)
     }
 }

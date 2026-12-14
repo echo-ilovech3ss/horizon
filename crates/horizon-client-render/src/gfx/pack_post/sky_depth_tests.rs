@@ -89,7 +89,7 @@ fn picture(
     frame.skybox = true;
     frame.celestial = celestial;
     let format = post.formats[1];
-    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {});
+    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {});
     (pixels, format)
 }
 

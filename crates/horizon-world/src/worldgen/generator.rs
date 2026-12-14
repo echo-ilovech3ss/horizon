@@ -17,9 +17,7 @@ use super::{
     biome::BiomeId,
     biome_chunk::{BiomeChunk, BiomeRegionError},
     biome_chunks::BiomeChunks,
-    biome_source::{
-        BiomeSourceCatalog, BiomeSourceDefinition, ResolvedBiomeSource, regions::RegionLayout,
-    },
+    biome_source::{BiomeSourceCatalog, ResolvedBiomeSource, regions::RegionLayout},
     biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
     carver::{CarverCatalog, WorldCarver, generate_carving_mask},
     carving::{CarvingBlocks, apply_carving_mask_shared},
@@ -33,7 +31,7 @@ use super::{
     },
     material_extensions::{ExtensionBlocks, ExtensionNoises, MaterialExtensions},
     material_stage::{SurfaceInputs, TopMaterialInputs, build_surface_shared},
-    material_surface::{ClayBandBlocks, MaterialSurface},
+    material_surface::{ClayBandBlocks, MaterialSurface, SurfaceGrid},
     overrides::{self, WorldgenOverrides},
     router::{NoiseRouter, RouterField, RouterSamplers},
     settings::NoiseSettings,
@@ -706,7 +704,7 @@ where
             .resolve(&data.presets, seed)
             .map_err(|e| resource(format!("biome source: {e}")))?;
         // Only the multi-noise presets (Overworld, Nether) take regions, not inline point lists.
-        let source = if matches!(definition, BiomeSourceDefinition::Preset { .. }) {
+        let source = if definition.uses_regions() {
             source
                 .with_regions(regions, &root)
                 .map_err(|e| resource(format!("biome regions: {e}")))?
@@ -1280,7 +1278,8 @@ where
                     volume,
                     context,
                 )
-                .map_err(stage("aquifer"))?,
+                .map_err(stage("aquifer"))?
+                .for_terrain(),
             ),
             None => Box::new(DisabledAquifer::new(
                 self.picker,
@@ -1349,6 +1348,7 @@ where
                         temperatures: &mut worker.temperatures,
                         biome: Biomes::Region(&biomes),
                         uniform_biomes: Some(&mut worker.uniform_biomes),
+                        grid: Some(&mut SurfaceGrid::new(&self.surface, pos)),
                         possible_ids: Some(possible_ids),
                     },
                     preliminary_surface: self.preliminary.clone(),
@@ -1391,6 +1391,7 @@ where
                         temperatures: &mut worker.temperatures,
                         biome: Biomes::Resolver(&mut resolver, &mut biome_context),
                         uniform_biomes: None,
+                        grid: None,
                         possible_ids: None,
                     },
                     preliminary_surface: self.preliminary.clone(),
@@ -1983,6 +1984,7 @@ struct SurfaceQueries<'a, 'b, R: RandomSource> {
     pipeline: &'a Pipeline<R>,
     temperatures: &'a mut [BiomeTemperature],
     biome: Biomes<'a, 'b>,
+    grid: Option<&'a mut SurfaceGrid>,
     possible_ids: Option<&'a [u64]>,
     uniform_biomes: Option<&'a mut UniformSurfaceBiomes>,
 }
@@ -1998,10 +2000,16 @@ impl<R: RandomSource> SurfaceQueries<'_, '_, R> {
 }
 impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
     fn surface_depth(&mut self, x: i32, z: i32) -> i32 {
-        self.pipeline.surface.surface_depth(x, z)
+        match &self.grid {
+            Some(grid) => grid.depth(&self.pipeline.surface, x, z),
+            None => self.pipeline.surface.surface_depth(x, z),
+        }
     }
     fn surface_secondary(&mut self, x: i32, z: i32) -> f64 {
-        self.pipeline.surface.surface_secondary(x, z)
+        match &mut self.grid {
+            Some(grid) => grid.secondary(&self.pipeline.surface, x, z),
+            None => self.pipeline.surface.surface_secondary(x, z),
+        }
     }
     fn band(&mut self, p: BlockPos) -> Result<BlockStateId, MaterialRuleError> {
         self.pipeline
@@ -2198,6 +2206,9 @@ trait SeededPipeline: Send + Sync {
     /// `NoiseGeneratorSettings.disableMobGeneration`, which
     /// `NoiseBasedChunkGenerator.spawnOriginalMobs` reads.
     fn disable_mob_generation(&self) -> bool;
+    /// Whether the level is superflat (`FlatLevelSource`), whose `spawnOriginalMobs` places
+    /// nothing.
+    fn flat(&self) -> bool;
     /// The level's build range (minimum Y, height).
     fn level(&self) -> (i32, i32);
     fn surface_sample(
@@ -2397,6 +2408,9 @@ where
     }
     fn disable_mob_generation(&self) -> bool {
         self.settings.disable_mob_generation
+    }
+    fn flat(&self) -> bool {
+        self.flat.is_some()
     }
     fn level(&self) -> (i32, i32) {
         (self.settings.level_min_y, self.settings.level_height)
@@ -2690,6 +2704,7 @@ where
             temperatures: &mut worker.temperatures,
             biome: Biomes::Resolver(&mut resolver, &mut biome_context),
             uniform_biomes: None,
+            grid: None,
             possible_ids: None,
         };
         let sources = MaterialDensitySources::new(
@@ -2863,6 +2878,49 @@ where
                 rz - iz as f32,
             )
         };
+        // Columns between lattice points whose corners stand far apart in height are sampled on
+        // their own: the chunk generator evaluates the parts of the graph outside `interpolated`
+        // at each block, so a step there (a cliff, a mod's wall) blended across a lattice 4 blocks
+        // wide drew up to 3 columns of terrain that chunks don't have, or left out ones they do.
+        // Sampling every column instead cost a hundred times as much (`lod_grid_bench`, level 0:
+        // 2.6 ms a tile against 261); this costs only where the corners differ, and only in the
+        // layers between the lowest and highest corner's surface, where the step can be.
+        let lattice_top = |ix: usize, iz: usize| {
+            (0..ny as usize)
+                .rev()
+                .find(|&iy| densities[volume.index([ix, iy, iz]).unwrap()] > 0.)
+                .map_or(i32::MIN, |iy| iy as i32 * step_y)
+        };
+        let tops: Vec<i32> = (0..nz as usize)
+            .flat_map(|iz| (0..nx as usize).map(move |ix| (ix, iz)))
+            .map(|(ix, iz)| lattice_top(ix, iz))
+            .collect();
+        // The lattice layers to sample on their own, if any.
+        let steep = |wx: i32, wz: i32| -> Option<(usize, usize)> {
+            if (wx - ox) % step_xz == 0 && (wz - oz) % step_xz == 0 {
+                return None;
+            }
+            let ix = ((wx - ox) / step_xz) as usize;
+            let iz = ((wz - oz) / step_xz) as usize;
+            let corner = |dx: usize, dz: usize| {
+                tops[(iz + dz).min(nz as usize - 1) * nx as usize + (ix + dx).min(nx as usize - 1)]
+            };
+            let corners = [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)];
+            let (low, high) = (
+                *corners.iter().min().unwrap(),
+                *corners.iter().max().unwrap(),
+            );
+            // Tops sit on the lattice, so a step of two layers (16 blocks) already shows.
+            if i64::from(high) - i64::from(low) < i64::from(2 * step_y) {
+                return None;
+            }
+            // The column's surface lies between the lowest corner's top layer and the layer above
+            // the highest one's: the layers whose values place it.
+            let layer = |top: i32| (top.max(0) / step_y) as usize;
+            let last = ny as usize - 1;
+            Some((layer(low), (layer(high) + 1).min(last)))
+        };
+        let mut own = vec![0.; ny as usize];
         let mut profile = vec![0.; ny as usize];
         let mut resolver = self.source.resolver(
             &self.climate,
@@ -2889,6 +2947,19 @@ where
                 let mut spans: Vec<(i32, i32, BlockStateId)> = Vec::new();
                 for (iy, density) in profile.iter_mut().enumerate() {
                     *density = value(wx, iy, wz);
+                }
+                if let Some((lo, hi)) = steep(wx, wz) {
+                    let layers = hi - lo + 1;
+                    let column = DensityVolume::new(
+                        [1, layers as i32, 1],
+                        [wx, band_min + lo as i32 * step_y, wz],
+                        [1, step_y, 1],
+                    )
+                    .map_err(stage("far density"))?;
+                    final_density
+                        .sample_volume(&mut context, &mut own[..layers], column)
+                        .map_err(stage("far density"))?;
+                    profile[lo..=hi].copy_from_slice(&own[..layers]);
                 }
                 for y in (band_min..band_max).rev() {
                     let iy = ((y - band_min) / step_y) as usize;
@@ -2963,6 +3034,7 @@ where
             temperatures: &mut worker.temperatures,
             biome: Biomes::Memo(&mut resolver, &mut biome_context, &mut biome_memo),
             uniform_biomes: None,
+            grid: None,
             possible_ids: None,
         };
         let sources = MaterialDensitySources::new(
@@ -3286,8 +3358,19 @@ impl OverworldGenerator {
             )?;
             preset_json["dimensions"][dimension].clone()
         };
-        if stem["generator"]["type"].as_str() != Some("minecraft:noise") {
-            return Err(resource(format!("{dimension} is not a noise generator")));
+        match stem["generator"]["type"].as_str() {
+            Some("minecraft:noise") => {}
+            // `FlatLevelSource`: a data pack's level stem may be superflat too.
+            Some("minecraft:flat") => {
+                let flat = Self::flat_settings_of(&stem["generator"]["settings"])?;
+                return Self::flat_of_type(data, seed, &flat, with_structures, &stem["type"]);
+            }
+            other => {
+                return Err(resource(format!(
+                    "{dimension}'s generator {} is neither minecraft:noise nor minecraft:flat",
+                    other.unwrap_or("(none)")
+                )));
+            }
         }
         Ok(Self::from_stem(
             data,
@@ -3414,6 +3497,11 @@ impl OverworldGenerator {
     /// every other level.
     pub fn mod_mobs_at(&self, pos: ChunkPos) -> Option<bool> {
         self.pipeline.mod_mobs_at(pos)
+    }
+    /// Whether the level is superflat (`FlatLevelSource`): a superflat preset's or a level
+    /// stem's `minecraft:flat` generator.
+    pub fn is_flat(&self) -> bool {
+        self.pipeline.flat()
     }
     /// The noise range the noise settings asked for and the part of it
     /// inside the dimension's build height, when the settings reach past it.
@@ -3780,19 +3868,309 @@ mod tests {
         let none = WorldgenOverrides::default();
         assert!(build_tags(&broken, &none, "biome_tags", &mut dropped, known).is_err());
     }
+    #[test]
+    fn malformed_pack_block_tag_layers_are_skipped_without_clearing_valid_ones() {
+        let raw = BTreeMap::from([
+            (
+                "minecraft:valid".to_owned(),
+                r#"{"values":["minecraft:a"]}"#.to_owned(),
+            ),
+            (
+                "minecraft:target".to_owned(),
+                r#"{"values":["minecraft:x"]}"#.to_owned(),
+            ),
+        ]);
+        let known = |id: &str| id != "minecraft:gone";
+        let mut ov = WorldgenOverrides::default();
+        ov.add_tag(
+            "block_tags",
+            "minecraft:valid",
+            "file/p",
+            r#"{"values":["minecraft:b"]}"#.into(),
+        );
+        ov.add_tag(
+            "block_tags",
+            "minecraft:target",
+            "file/p",
+            r#"{"replace":true,"values":[false]}"#.into(),
+        );
+        ov.add_tag(
+            "block_tags",
+            "p:broken",
+            "file/p",
+            r#"{"values":["minecraft:gone"]}"#.into(),
+        );
+        let mut dropped = Vec::new();
+        let tags = build_tags(&raw, &ov, "block_tags", &mut dropped, known).unwrap();
+        assert_eq!(tags["minecraft:valid"], ["minecraft:a", "minecraft:b"]);
+        // The skipped replace layer cleared nothing.
+        assert_eq!(tags["minecraft:target"], ["minecraft:x"]);
+        // The unresolved tag is omitted on its own; its siblings built.
+        assert!(!tags.contains_key("p:broken"));
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        assert!(
+            dropped
+                .iter()
+                .any(|w| w.contains("file/p") && w.contains("minecraft:target")),
+            "{dropped:?}"
+        );
+        assert!(
+            dropped.iter().any(|w| w.contains("p:broken")),
+            "{dropped:?}"
+        );
+    }
+    #[test]
+    fn malformed_prepared_biome_tags_are_skipped_and_valid_ones_still_load() {
+        let raw = BTreeMap::from([
+            (
+                "minecraft:valid".to_owned(),
+                r#"{"values":["minecraft:a"]}"#.to_owned(),
+            ),
+            // Not JSON at all: skipped, and no tag is left behind.
+            ("minecraft:broken_json".to_owned(), "{".to_owned()),
+            // Valid JSON whose file codec rejects it: skipped, leaving the
+            // empty tag the loader created before decoding.
+            (
+                "minecraft:broken_codec".to_owned(),
+                r#"{"values":[false]}"#.to_owned(),
+            ),
+        ]);
+        let none = WorldgenOverrides::default();
+        let mut dropped = Vec::new();
+        let tags = build_tags(&raw, &none, "biome_tags", &mut dropped, |_| true).unwrap();
+        assert_eq!(tags["minecraft:valid"], ["minecraft:a"]);
+        assert!(!tags.contains_key("minecraft:broken_json"), "{tags:?}");
+        assert!(tags["minecraft:broken_codec"].is_empty(), "{tags:?}");
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        for id in ["minecraft:broken_json", "minecraft:broken_codec"] {
+            assert!(
+                dropped
+                    .iter()
+                    .any(|w| w.contains(id) && w.contains("vanilla")),
+                "{dropped:?}"
+            );
+        }
+        // A skipped file a sibling tag requires still trips the no-packs
+        // unresolved check, naming the tag that cannot resolve.
+        let referencing = BTreeMap::from([
+            (
+                "minecraft:uses".to_owned(),
+                r##"{"values":["#minecraft:broken_json"]}"##.to_owned(),
+            ),
+            ("minecraft:broken_json".to_owned(), "{".to_owned()),
+        ]);
+        let error = build_tags(&referencing, &none, "biome_tags", &mut Vec::new(), |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unresolved tag entries"), "{error}");
+        assert!(error.contains("minecraft:uses"), "{error}");
+    }
+    #[test]
+    fn malformed_pack_biome_tag_layers_are_skipped_without_clearing_valid_ones() {
+        let raw = BTreeMap::from([
+            (
+                "minecraft:valid".to_owned(),
+                r#"{"values":["minecraft:a"]}"#.to_owned(),
+            ),
+            (
+                "minecraft:target".to_owned(),
+                r#"{"values":["minecraft:x"]}"#.to_owned(),
+            ),
+        ]);
+        let mut ov = WorldgenOverrides::default();
+        ov.add_tag(
+            "biome_tags",
+            "minecraft:valid",
+            "file/p",
+            r#"{"values":["minecraft:b"]}"#.into(),
+        );
+        ov.add_tag(
+            "biome_tags",
+            "minecraft:target",
+            "file/p",
+            r#"{"replace":true,"values":[false]}"#.into(),
+        );
+        ov.add_tag("biome_tags", "p:broken_json", "file/p", "{".into());
+        let mut dropped = Vec::new();
+        let tags = build_tags(&raw, &ov, "biome_tags", &mut dropped, |_| true).unwrap();
+        assert_eq!(tags["minecraft:valid"], ["minecraft:a", "minecraft:b"]);
+        // The skipped replace layer cleared nothing.
+        assert_eq!(tags["minecraft:target"], ["minecraft:x"]);
+        assert!(!tags.contains_key("p:broken_json"), "{tags:?}");
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        for id in ["minecraft:target", "p:broken_json"] {
+            assert!(
+                dropped
+                    .iter()
+                    .any(|w| w.contains(id) && w.contains("file/p")),
+                "{dropped:?}"
+            );
+        }
+    }
+
+    /// A worldgen fluid tag binds against every registered fluid, not the five
+    /// vanilla ids: a registered mod fluid (source and flowing) survives
+    /// `GeneratorData` loading intact, an unregistered id is dropped with the
+    /// tag builder's warning, and vanilla fluids still resolve.
+    #[test]
+    fn a_worldgen_fluid_tag_binds_against_registered_fluids() {
+        crate::fluid::register_mod_fluid(crate::fluid::ModFluidType {
+            id: "fluidtag:oil".into(),
+            flowing_id: "fluidtag:flowing_oil".into(),
+            bucket: None,
+            rules: crate::fluid::ModFluidRules {
+                tick_delay: 5,
+                drop_off: 1,
+                slope_find_distance: 4,
+                converts_to_source: true,
+            },
+        })
+        .expect("register test mod fluid");
+
+        let dir = TempDirGuard::create("horizon-wg-fluid-tags");
+        let block_specs: [(&str, bool, bool); 6] = [
+            ("minecraft:air", true, false),
+            ("minecraft:stone", false, false),
+            ("minecraft:grass_block", false, false),
+            ("minecraft:mycelium", false, false),
+            ("minecraft:dirt", false, false),
+            ("minecraft:bedrock", false, false),
+        ];
+        let states_json: Vec<Value> = block_specs
+            .iter()
+            .map(|&(name, air, fluid)| serde_json::json!([name, air, fluid, "x", name]))
+            .collect();
+        let defaults_json: serde_json::Map<String, Value> = block_specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, _, _))| (name.to_owned(), Value::from(i)))
+            .collect();
+        let facts_bytes = serde_json::to_vec(&serde_json::json!({
+            "states": states_json,
+            "defaults": defaults_json,
+        }))
+        .expect("serialize synthetic block facts");
+        let (registry, _) =
+            BlockRegistry::from_facts_json_bytes(&facts_bytes).expect("build block registry");
+        let registry: &'static BlockRegistry = Box::leak(Box::new(registry));
+
+        let write_json = |rel: &str, value: &Value| {
+            fs::write(
+                dir.path().join(rel),
+                serde_json::to_vec(value).expect("serialize bundle file"),
+            )
+            .expect("write bundle file");
+        };
+        let write_bundle = |rel: &str, entries: &[(&str, Value)]| {
+            let map: serde_json::Map<String, Value> = entries
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        (*k).to_owned(),
+                        Value::String(serde_json::to_string(v).expect("serialize bundle entry")),
+                    )
+                })
+                .collect();
+            write_json(rel, &Value::Object(map));
+        };
+
+        let flags: Vec<(bool, bool)> = block_specs
+            .iter()
+            .map(|&(_, air, fluid)| (air, fluid))
+            .collect();
+        write_json("block_flags.json", &serde_json::json!(flags));
+        write_bundle(
+            "block_tags.json",
+            &[
+                (
+                    "minecraft:blocks_motion_in_heightmap",
+                    serde_json::json!({"values": ["minecraft:stone"]}),
+                ),
+                (
+                    "minecraft:blocks_motion_in_heightmap_no_leaves",
+                    serde_json::json!({"values": ["minecraft:stone"]}),
+                ),
+                (
+                    "minecraft:uncarvable",
+                    serde_json::json!({"values": ["minecraft:bedrock"]}),
+                ),
+            ],
+        );
+        write_bundle("biome_tags.json", &[]);
+        write_bundle("conditions.json", &[]);
+        write_bundle("carvers.json", &[]);
+        write_bundle("noises.json", &[]);
+        write_bundle("densities.json", &[]);
+        write_bundle("rules.json", &[]);
+        write_bundle("settings.json", &[]);
+        write_bundle("world_presets.json", &[]);
+        write_bundle("features.json", &[]);
+        write_bundle("placed_features.json", &[]);
+        write_bundle(
+            "biomes.json",
+            &[(
+                "test:one",
+                serde_json::json!({
+                    "temperature": 0.5,
+                    "downfall": 0.5,
+                    "has_precipitation": true,
+                    "carvers": []
+                }),
+            )],
+        );
+        write_bundle(
+            "fluid_tags.json",
+            &[
+                (
+                    "test:all_fluids",
+                    serde_json::json!({
+                        "values": [
+                            "minecraft:water",
+                            "fluidtag:oil",
+                            "fluidtag:flowing_oil"
+                        ]
+                    }),
+                ),
+                (
+                    "test:gone_fluids",
+                    serde_json::json!({"values": ["fluidtag:gone"]}),
+                ),
+            ],
+        );
+
+        // A pack fluid tag makes the builder drop (not fail on) the
+        // unregistered entry, leaving the warning this load reports.
+        let mut ov = WorldgenOverrides::default();
+        ov.add_tag(
+            "fluid_tags",
+            "test:extra",
+            "file/p",
+            r#"{"values":["minecraft:lava"]}"#.into(),
+        );
+        let data =
+            GeneratorData::load_with(dir.path(), registry, &ov).expect("load synthetic data");
+
+        let resources = data.feature_resources.as_ref().expect("feature resources");
+        assert_eq!(
+            resources.fluid_tags["test:all_fluids"],
+            ["minecraft:water", "fluidtag:oil", "fluidtag:flowing_oil"]
+        );
+        assert_eq!(resources.fluid_tags["test:extra"], ["minecraft:lava"]);
+        assert!(!resources.fluid_tags.contains_key("test:gone_fluids"));
+        assert!(
+            data.warnings()
+                .iter()
+                .any(|w| w.contains("fluid_tags") && w.contains("fluidtag:gone")),
+            "{:?}",
+            data.warnings()
+        );
+    }
     /// A pack's level on a generator nobody registered: opening it is an
     /// error for the caller to report, and the noise levels still build.
     #[test]
+    #[ignore = "daily"]
     fn a_level_stem_naming_an_unknown_generator_is_an_error() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
         let mut ov = WorldgenOverrides::default();
         ov.set(
@@ -3808,21 +4186,14 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("test:gone is not a noise generator")
+                .contains("test:gone's generator test:gone is neither")
         );
         assert!(open("minecraft:overworld").is_ok());
     }
     #[test]
+    #[ignore = "daily"]
     fn a_pack_level_stem_names_taller_noise_which_clamps_to_the_build_height() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
         let dir = root.join("worldgen");
         let vanilla = GeneratorData::load(&dir, registry).unwrap();
@@ -3855,16 +4226,9 @@ mod tests {
     /// floating islands' noise (from Y 0) in the Overworld's range (from Y -64), with a density
     /// that leaves every column air, answers -64 (#20696).
     #[test]
+    #[ignore = "daily"]
     fn an_empty_noise_column_above_the_level_floor_has_the_level_min_y_as_base_height() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
         let data = GeneratorData::load(&root.join("worldgen"), registry).unwrap();
         let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
@@ -3896,16 +4260,9 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "daily"]
     fn end_identity_surface_matches_normal_surface_and_rejects_custom_rules() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
         let data = GeneratorData::load(&root.join("worldgen"), registry).unwrap();
         let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
@@ -4187,17 +4544,9 @@ mod tests {
     /// the default block. The second half of this test samples the same tile at
     /// Full detail to prove the first half is discriminating, not vacuous.
     #[test]
+    #[ignore = "daily"]
     fn reduced_far_detail_paints_only_the_top_of_a_wide_column() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .or_else(|| std::env::var_os("HORIZON_RESOURCES"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry: &'static BlockRegistry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -4244,17 +4593,9 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "daily"]
     fn far_surface_matches_undecorated_land_and_keeps_end_void() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .or_else(|| std::env::var_os("HORIZON_RESOURCES"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry: &'static BlockRegistry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -4349,16 +4690,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn local_carver_cache_is_worker_owned_and_eviction_preserves_terrain() {
-        let root = std::env::var_os("HORIZON_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -4399,21 +4733,14 @@ mod tests {
         assert_eq!(second.state.carver_biomes, expected);
     }
 
-    /// The prepared worldgen data, if this checkout has it.
-    fn prepared_data() -> Option<Arc<GeneratorData>> {
-        let root = std::env::var_os("HORIZON_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return None;
-        }
+    /// The prepared worldgen data. Panics naming the missing bundle when this
+    /// checkout has none: its callers are `#[ignore = "daily"]` tests.
+    fn prepared_data() -> Arc<GeneratorData> {
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry: &'static BlockRegistry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
-        Some(GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data"))
+        GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data")
     }
 
     /// A superflat world decorates with what `adjustGenerationSettings` keeps of its biome
@@ -4422,10 +4749,9 @@ mod tests {
     /// structure steps (plains' monster rooms are underground structures); nothing of the
     /// biome when every layer is air, unless the biome is the_void.
     #[test]
+    #[ignore = "daily"]
     fn a_superflat_world_keeps_what_adjust_generation_settings_keeps() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         use super::super::generator_decoration::{Decoration, FlatDecoration};
         let plains = ResolvedBiomeSource::Fixed(super::super::biome_source::FixedBiomeSource {
             biome: "minecraft:plains".into(),
@@ -4485,6 +4811,105 @@ mod tests {
         );
     }
 
+    /// A data pack's level stem with a `minecraft:flat` generator opens as `FlatLevelSource`:
+    /// superflat (so `spawnOriginalMobs` places nothing), over its own dimension type's build
+    /// range, with no layers (a void) and over a type wholly above the Overworld's noise range.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pack_level_stem_with_a_flat_generator_opens_over_its_dimension_type() {
+        let root = test_root();
+        let registry: &'static BlockRegistry = Box::leak(Box::new(
+            crate::level::data::load_registry(&root).expect("registry"),
+        ));
+        let mut ov = WorldgenOverrides::default();
+        ov.set(
+            overrides::DIMENSION_TYPES,
+            "test:deep",
+            r#"{"min_y":-128,"height":384,"logical_height":384}"#.to_owned(),
+        );
+        ov.set(
+            overrides::DIMENSION_TYPES,
+            "test:high",
+            r#"{"min_y":512,"height":256,"logical_height":256}"#.to_owned(),
+        );
+        let flat = |ty: &str, layers: &str| {
+            format!(
+                r#"{{"type":"{ty}","generator":{{"type":"minecraft:flat","settings":{{"biome":"plains","layers":[{layers}]}}}}}}"#
+            )
+        };
+        let stone = r#"{"block":"stone","height":1}"#;
+        ov.set(
+            overrides::DIMENSIONS,
+            "test:floor",
+            flat("test:deep", stone),
+        );
+        ov.set(overrides::DIMENSIONS, "test:void", flat("test:deep", ""));
+        ov.set(overrides::DIMENSIONS, "test:high", flat("test:high", stone));
+        let data = GeneratorData::load_with(&root.join("worldgen"), registry, &ov).unwrap();
+        let open = |dimension| {
+            OverworldGenerator::for_world(data.clone(), 0, "minecraft:normal", dimension, false)
+        };
+        let floor = open("test:floor").expect("a flat level stem opens");
+        assert!(floor.is_flat(), "a flat stem's level is superflat");
+        assert_eq!(
+            floor.pipeline.level(),
+            (-128, 384),
+            "the stem's own build range"
+        );
+        assert!(
+            open("test:void").is_ok(),
+            "a flat stem with no layers opens"
+        );
+        let high = open("test:high").expect("a flat stem above the noise range opens");
+        assert_eq!(high.pipeline.level(), (512, 256));
+        assert!(
+            !open("minecraft:overworld").unwrap().is_flat(),
+            "the noise Overworld is not superflat"
+        );
+    }
+
+    /// `FlatLevelGeneratorSettings.CODEC` over a level stem's settings: ids may leave out
+    /// `minecraft:`, `lakes`/`features` default to false and the biome to Plains; `layers` is
+    /// required, a layer's height is in `0..=4064` and their sum is at most 4064.
+    #[test]
+    fn flat_stem_settings_read_as_the_codec_reads_them() {
+        let read =
+            |json: &str| OverworldGenerator::flat_settings_of(&serde_json::from_str(json).unwrap());
+        let s = read(
+            r#"{"layers":[{"block":"bedrock","height":1},{"block":"minecraft:dirt","height":2}],
+                "structure_overrides":"villages"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.layers,
+            [
+                ("minecraft:bedrock".into(), 1),
+                ("minecraft:dirt".into(), 2)
+            ]
+        );
+        assert_eq!(s.biome, "minecraft:plains");
+        assert_eq!(
+            s.structure_overrides,
+            Some(vec!["minecraft:villages".into()])
+        );
+        assert!(!s.lakes && !s.features);
+        assert_eq!(
+            read(r#"{"layers":[],"biome":"the_void"}"#).unwrap().biome,
+            "minecraft:the_void"
+        );
+        for refused in [
+            r#"{}"#,
+            r#"{"layers":[{"height":1}]}"#,
+            r#"{"layers":[{"block":"stone"}]}"#,
+            r#"{"layers":[{"block":"stone","height":-1}]}"#,
+            r#"{"layers":[{"block":"stone","height":2147483647}]}"#,
+            r#"{"layers":[{"block":"stone","height":4000},{"block":"dirt","height":65}]}"#,
+        ] {
+            assert!(read(refused).is_err(), "{refused}");
+        }
+        assert!(read(r#"{"layers":[{"block":"stone","height":4064}]}"#).is_ok());
+    }
+
     /// A superflat Overworld of 331 layers (`bedrock,329*stone,grass_block`, top at Y 267):
     /// `FlatLevelSource.getBaseHeight` reads layer indices up to `getMaxY()` (319) only, so a
     /// structure's base height is Y 256, inside the stone (26.3 bytecode, #20690).
@@ -4528,10 +4953,9 @@ mod tests {
     /// its quarts through fresh resolvers, which broke climate ties their own
     /// way: three of the 128 were up to 6 chunks off.
     #[test]
+    #[ignore = "daily"]
     fn stronghold_rings_match_vanilla() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         let generator = OverworldGenerator::new(data, 1234).expect("generator");
         let rings = generator
             .worker()
@@ -4552,10 +4976,9 @@ mod tests {
     /// wholly in (-26, 24): its own chunk still holds the start, as vanilla's
     /// getAllStarts does, though no piece reaches it.
     #[test]
+    #[ignore = "daily"]
     fn a_chunk_holds_its_starts_whose_pieces_lie_elsewhere() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         let generator = OverworldGenerator::new(data, 8675309).expect("generator");
         let mut worker = generator.worker();
         let proto = worker
@@ -4571,10 +4994,9 @@ mod tests {
     /// Chunks no ring search can end near are decided without the rings,
     /// which stay unsearched, and get the starts they get with them.
     #[test]
+    #[ignore = "daily"]
     fn chunks_far_from_the_rings_do_not_search_them() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         let generator = OverworldGenerator::new(data.clone(), 4321).expect("generator");
         let mut worker = generator.worker();
         let summary = |worker: &mut GeneratorWorker, c: ChunkPos| -> Vec<(String, i32, i32)> {
@@ -4607,10 +5029,9 @@ mod tests {
     /// set around the camp TiesB2007's map went looking from, a skipped structure is never
     /// one the chunk's full starts hold, and some are skipped.
     #[test]
+    #[ignore = "daily"]
     fn may_start_never_skips_a_start_the_chunk_holds() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         let generator = OverworldGenerator::new(data, -3292718948513116954).expect("generator");
         let mut worker = generator.worker();
         let (mut held, mut skipped) = (0, 0);
@@ -4643,10 +5064,9 @@ mod tests {
     /// Generators of one seed and dimension share their ring positions;
     /// another seed or generator gets its own, and old entries go.
     #[test]
+    #[ignore = "daily"]
     fn ring_positions_are_shared_by_seed_and_dimension() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         let first = OverworldGenerator::new(data.clone(), 1234).expect("generator");
         let again = OverworldGenerator::new(data.clone(), 1234).expect("generator");
         {
@@ -4682,10 +5102,9 @@ mod tests {
     /// Generators of every seed share their biome source's decoration, the
     /// one the world screens' preload built; another dimension gets its own.
     #[test]
+    #[ignore = "daily"]
     fn decoration_is_shared_by_biome_source() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         data.prepare_decoration("minecraft:normal", "minecraft:overworld")
             .expect("decoration");
         let built = |i: usize| {
@@ -4762,16 +5181,9 @@ mod tests {
     /// Emptying the shared caches (every worker idle) changes no chunk: the
     /// chunks generated after it have the same blocks and biomes.
     #[test]
+    #[ignore = "daily"]
     fn released_caches_generate_the_same_chunks() {
-        let root = std::env::var_os("HORIZON_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -4840,16 +5252,9 @@ mod tests {
     /// A chunk shaper's `keeps_piece` trims the structure starts: refused pieces are left out,
     /// and a start whose first piece is refused goes.
     #[test]
+    #[ignore = "daily"]
     fn a_chunk_shaper_keeps_structures_out_of_its_shape() {
-        let root = std::env::var_os("HORIZON_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -5074,16 +5479,9 @@ mod tests {
     /// structure pieces. Exercise cold ring startup before work coordination,
     /// then cache eviction and explicit start invalidation with old Arcs alive.
     #[test]
+    #[ignore = "daily"]
     fn concurrent_neighbours_share_results_and_survive_invalidation() {
-        let root = std::env::var_os("HORIZON_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -5348,12 +5746,9 @@ mod tests {
     /// those settings describe: the amplified and large-biome presets are not
     /// the overworld's terrain under another name.
     #[test]
+    #[ignore = "daily"]
     fn world_presets_use_their_own_noise_settings() {
-        let root = test_root();
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let data =
             GeneratorData::load(&root.join("worldgen"), &TEST_REGISTRY).expect("worldgen data");
         let surface = |preset: &str| {
@@ -6751,16 +7146,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn worker_reuse_matches_fresh_workers_on_overworld_bundle() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
         let data = GeneratorData::load(&root.join("worldgen"), registry).unwrap();
         let generator = OverworldGenerator::new(data, 12345).unwrap();

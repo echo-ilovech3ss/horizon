@@ -431,17 +431,50 @@ impl Game<'_> {
     pub(super) fn tick_local_hand(&mut self) -> Result<()> {
         if self.screen == Screen::Playing && self.title.is_none() && self.sleeping.is_none() {
             // Up to each queue's bound; the rest act on the next ticks.
-            let attack_clicks = self.attack_clicks.take_tick();
-            let use_clicks = self.use_clicks.take_tick();
             let mut clicks = std::mem::take(&mut self.clicks);
             // keyAttack.isDown(); playing implies the grabbed mouse here
             // (scripts under --control hold buttons without grabbing it).
-            let down = self.left;
+            let mut down = self.left;
             let ticks = self.clicks.destroying.ticks;
             // Minecraft.hitResult is picked once per tick, before the number
             // keys: a creative break does not move the use that follows it
             // past the broken block.
             self.pick_tick_targets();
+            // A native mod may inspect or replace this tick's click input
+            // (delays, queued clicks, held attack button) before it is consumed;
+            // held use repeats are handled in phase 2 (`held_repeat = true`)
+            // in `Game::tick`.
+            let vanilla = mod_api::ClickInput {
+                miss_time: clicks.miss_time,
+                right_click_delay: clicks.right_click_delay,
+                use_delay: self.use_delay,
+                attack_clicks: self.attack_clicks.count(),
+                use_clicks: self.use_clicks.count(),
+                attack_down: down,
+                use_down: self.right,
+            };
+            let mut input = None;
+            self.native_client_click_input(mod_api::__private::ClientClickInputCall {
+                held_repeat: false,
+                vanilla,
+                input: &mut input,
+            });
+            if let Some(input) = input {
+                let (miss_time, use_delay, right_click_delay) =
+                    crate::game::resolve_click_delays(vanilla, input);
+                clicks.miss_time = miss_time;
+                self.use_delay = use_delay;
+                clicks.right_click_delay = right_click_delay;
+                if input.attack_clicks != vanilla.attack_clicks {
+                    self.attack_clicks.set_count(input.attack_clicks);
+                }
+                if input.use_clicks != vanilla.use_clicks {
+                    self.use_clicks.set_count(input.use_clicks);
+                }
+                down = input.attack_down;
+            }
+            let attack_clicks = self.attack_clicks.take_tick();
+            let use_clicks = self.use_clicks.take_tick();
             let mut world = GameHands {
                 game: self,
                 error: None,
@@ -885,9 +918,25 @@ impl Game<'_> {
             "minecraft:nether_portal" | "minecraft:end_portal" | "minecraft:end_gateway"
         ) || self.block_opens_menu(hit)
     }
+    /// `GameRenderer.shouldRenderBlockOutline` for the aimed block: a spectator gets an
+    /// outline only over a block that shows as interactable in spectator mode (a menu
+    /// block or a portal); anyone else over a block they may build at, or act on with
+    /// the adventure `can_break`/`can_place_on` predicates.
+    pub(super) fn block_outline_allowed(&self, hit: &super::Hit) -> bool {
+        if self.spectator() {
+            self.block_interactable_for_spectator(hit)
+        } else {
+            self.may_build()
+                || !self.block_action_restricted(hit.pos)
+                || self.can_place_on_in_adventure(hit.pos)
+        }
+    }
     /// A lectern with no book (`LecternBlock.useWithoutItem` consumes the click and does nothing).
     pub(super) fn block_is_empty_lectern(&self, hit: &super::Hit) -> bool {
-        let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+        self.block_is_empty_lectern_at(hit.pos)
+    }
+    fn block_is_empty_lectern_at(&self, pos: [i32; 3]) -> bool {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
         &*self.res.facts().get(state).name == "minecraft:lectern"
             && self
                 .pack
@@ -899,14 +948,15 @@ impl Game<'_> {
     }
     /// `BlockState.getMenuProvider`: the block's use opens a screen.
     pub(super) fn block_opens_menu(&self, hit: &super::Hit) -> bool {
-        if self.block_is_empty_lectern(hit) {
+        self.block_opens_menu_at(hit.pos)
+    }
+    /// `BlockState.getMenuProvider` at `pos`, for a caller that has the
+    /// block but no hit (a spectator's click names its block).
+    pub(super) fn block_opens_menu_at(&self, pos: [i32; 3]) -> bool {
+        if self.block_is_empty_lectern_at(pos) {
             return false;
         }
-        let id = &*self
-            .res
-            .facts()
-            .get(self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
-            .name;
+        let id = &*self.res.facts().get(self.world.block(pos[0], pos[1], pos[2])).name;
         let name = id.trim_start_matches("minecraft:");
         match name {
             // BlockBehaviour.getMenuProvider.
@@ -918,7 +968,7 @@ impl Game<'_> {
             // sits on top of either half (a sitting cat aside). Copper
             // chests are `ChestBlock`s too.
             _ if horizon_client::containers::is_chest_block(id) => {
-                let key = (hit.pos[0], hit.pos[1], hit.pos[2]);
+                let key = (pos[0], pos[1], pos[2]);
                 let blocked = |p: (i32, i32, i32)| {
                     let above = self.world.block(p.0, p.1 + 1, p.2);
                     self.res.behaviours().facts(above).flags
@@ -927,7 +977,10 @@ impl Game<'_> {
                 };
                 !blocked(key) && self.chest_other_half(key).is_none_or(|o| !blocked(o))
             }
-            _ => name.ends_with("shulker_box"),
+            // A templated barrel, hopper, furnace and kin: stock container
+            // behaviour from its declared vanilla template.
+            _ if horizon_client::containers::default_name_key(id).is_some() => true,
+            _ => horizon_client::containers::is_shulker_block(id),
         }
     }
     /// `Attributes.ATTACK_SPEED` with the main-hand item's modifier and the

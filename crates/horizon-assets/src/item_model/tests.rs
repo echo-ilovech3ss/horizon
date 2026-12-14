@@ -41,10 +41,7 @@ fn custom_condition_is_evaluated_per_stack_at_branch_selection() {
     models.definitions.insert("example:tool".into(), definition);
     Arc::make_mut(&mut models.prototypes).insert(
         "example:tool".into(),
-        BTreeMap::from([(
-            "minecraft:item_model".into(),
-            Value::String("example:tool".into()),
-        )]),
+        serde_json::json!({"minecraft:item_model": "example:tool"}),
     );
     let context = Context {
         display: DisplayContext::Gui,
@@ -113,6 +110,50 @@ fn a_mods_tint_source_is_untinted_and_an_unknown_vanilla_one_fails() {
     assert!(tint(r#"{"type":"minecraft:nonsense"}"#).is_err());
 }
 
+/// #22148's pack: a range dispatch on `custom_model_data` selects its boat model for a
+/// `fixed` (item display) stack. Vanilla's `RGB_COLOR_CODEC` keeps int defaults raw
+/// (only the float-array form gains alpha 255), and the dye/firework sources return
+/// that stored default unchanged — so the resolver's tints are exactly
+/// `[16777215, 7]`. The alpha-0 tint is the renderer's to absorb (cutout items test
+/// texture alpha before tint), not a reason to rewrite the tint here.
+#[test]
+fn rgb_int_tint_defaults_stay_raw_at_the_selected_custom_model() {
+    let definition = ClientItem::from_json(
+        r#"{"model":{
+        "type":"minecraft:range_dispatch","property":"minecraft:custom_model_data","index":0,
+        "fallback":{"type":"minecraft:model","model":"minecraft:item/leather_horse_armor","tints":[{"type":"minecraft:dye","default":-6265536}]},
+        "entries":[{"threshold":13.0,"model":{"type":"minecraft:model","model":"minecraft:boat/ae86","tints":[{"type":"minecraft:dye","default":16777215},{"type":"minecraft:firework","default":7}]}}]
+    }}"#,
+    )
+    .unwrap();
+    let mut models = ItemModels::default();
+    models
+        .definitions
+        .insert("example:horse_armor".into(), definition);
+    Arc::make_mut(&mut models.prototypes).insert(
+        "example:horse_armor".into(),
+        json!({"minecraft:item_model": "example:horse_armor"}),
+    );
+    let context = Context {
+        display: DisplayContext::Fixed,
+        owner: None,
+        level: None,
+        seed: 0,
+    };
+    let mut stack = StackView::new("example:horse_armor", 1);
+    stack.patch.insert(
+        "minecraft:custom_model_data".into(),
+        Some(json!({"floats": [13.0]})),
+    );
+    let resolved = models.resolve(&stack, &context, &NoEnv);
+    assert_eq!(resolved.layers.len(), 1);
+    let LayerContent::Model { model } = &resolved.layers[0].content else {
+        panic!("expected model leaf")
+    };
+    assert_eq!(model, "minecraft:boat/ae86");
+    assert_eq!(resolved.layers[0].tints, [16777215, 7]);
+}
+
 #[test]
 fn registered_range_property_thresholds_on_the_mods_number_per_stack() {
     struct Env;
@@ -153,10 +194,7 @@ fn registered_range_property_thresholds_on_the_mods_number_per_stack() {
         );
         Arc::make_mut(&mut models.prototypes).insert(
             "rangetest:cell".into(),
-            BTreeMap::from([(
-                "minecraft:item_model".into(),
-                Value::String("rangetest:cell".into()),
-            )]),
+            serde_json::json!({"minecraft:item_model": "rangetest:cell"}),
         );
         let chosen = |count: i32, env: &dyn ItemEnv| {
             let resolved = models.resolve(&StackView::new("rangetest:cell", count), &context, env);
@@ -288,10 +326,7 @@ fn registered_select_property_picks_the_case_the_mod_answers_per_stack() {
         );
         Arc::make_mut(&mut models.prototypes).insert(
             "selecttest:tool".into(),
-            BTreeMap::from([(
-                "minecraft:item_model".into(),
-                Value::String("selecttest:tool".into()),
-            )]),
+            serde_json::json!({"minecraft:item_model": "selecttest:tool"}),
         );
         let chosen = |count: i32, env: &dyn ItemEnv| {
             let resolved = models.resolve(&StackView::new("selecttest:tool", count), &context, env);
@@ -313,14 +348,7 @@ fn a_patched_stack_reads_its_patch_over_its_items_defaults() {
     let mut models = ItemModels::default();
     Arc::make_mut(&mut models.prototypes).insert(
         "minecraft:diamond_sword".into(),
-        Components::from_iter([
-            (
-                "minecraft:item_model".into(),
-                json!("minecraft:diamond_sword"),
-            ),
-            ("minecraft:max_damage".into(), json!(1561)),
-            ("minecraft:rarity".into(), json!("common")),
-        ]),
+        json!({"minecraft:item_model": "minecraft:diamond_sword", "minecraft:max_damage": 1561, "minecraft:rarity": "common"}),
     );
     let mut stack = StackView::new("minecraft:diamond_sword", 1);
     stack.patch.insert(
@@ -574,7 +602,7 @@ fn component_select_normalizes_text_components_books_and_entity_ids() {
             .insert(item_id.into(), ClientItem::from_json(definition).unwrap());
         Arc::make_mut(&mut models.prototypes).insert(
             item_id.into(),
-            BTreeMap::from([("minecraft:item_model".into(), json!(item_id))]),
+            serde_json::json!({"minecraft:item_model": item_id}),
         );
     }
 
@@ -636,12 +664,9 @@ fn static_item_classification_and_resolution_match_uncached_resolve() {
         models
             .definitions
             .insert(model_id.into(), ClientItem::decode(&definition).unwrap());
-        let mut proto = BTreeMap::from([(
-            "minecraft:item_model".into(),
-            Value::String(model_id.into()),
-        )]);
+        let mut proto = serde_json::json!({"minecraft:item_model": model_id});
         for (k, v) in extra {
-            proto.insert(k.into(), v);
+            proto[k] = v;
         }
         Arc::make_mut(&mut models.prototypes).insert(item.into(), proto);
     };

@@ -41,12 +41,16 @@ impl Written {
 pub struct GuestList {
     rows: Vec<Guest>,
     simulation: Vec<usize>,
-    connections: FxHashMap<u32, usize>,
+    /// The rows by connection id: the first row with the connection and how many rows have it
+    /// (two rows can share a connection, e.g. fake actors with conn 0). See [`GuestList::find_index_by_conn`].
+    connections: FxHashMap<u32, (usize, u32)>,
     /// The rows by entity id: the first row with the id and how many rows have it (two rows can share an id,
     /// e.g. a fake player). See [`GuestList::entity_row`].
     entities: FxHashMap<i32, (usize, u32)>,
     identities: FxHashMap<(u128, u32), usize>,
-    uuids: FxHashMap<u128, usize>,
+    /// The rows by player UUID: the first row with the UUID and how many rows have it (two rows can share a
+    /// UUID, e.g. during a duplicate login takeover or with fake players). See [`GuestList::find_index_by_uuid`].
+    uuids: FxHashMap<u128, (usize, u32)>,
     /// The rows by [`name_key`] (a hash of the name in ASCII lower case), ascending: the rows a name can match in
     /// any ASCII case (`PlayerList.getPlayerByName`) without a visit of every row. A lookup checks each row's name,
     /// so two names with one key cost a comparison, never a wrong answer.
@@ -273,10 +277,7 @@ impl GuestList {
         self.mark_written(index);
         let before = index_fields(&self.rows[index]);
         let registration = self.rows[index].attachments.registration();
-        let dimension = self
-            .residency
-            .as_ref()
-            .map(|(_, key)| DimensionBefore::of(&self.rows[index].dimension, *key));
+        let dimension = self.residency.as_ref().map(|_| self.rows[index].dimension);
         let released = self.rows[index].released;
         let edit = Edit {
             list: self,
@@ -297,6 +298,17 @@ impl GuestList {
         update: impl FnOnce(&mut Guest) -> T,
     ) -> Option<T> {
         let index = self.connection_index(conn)?;
+        Some(self.update(index, update))
+    }
+
+    /// Edit the first guest matching `uuid` and `keep` using the indexed lookup.
+    pub fn update_by_uuid<T>(
+        &mut self,
+        uuid: u128,
+        keep: impl Fn(&Guest) -> bool,
+        update: impl FnOnce(&mut Guest) -> T,
+    ) -> Option<T> {
+        let index = self.find_index_by_uuid(uuid, keep)?;
         Some(self.update(index, update))
     }
 
@@ -436,6 +448,11 @@ impl GuestList {
         Some(&mut self.rows.get_mut(index)?.ender_items)
     }
 
+    /// Borrow only the player's warden spawn tracker at this collection index.
+    pub fn warden_mut(&mut self, index: usize) -> Option<&mut crate::sculk::WardenSpawnTracker> {
+        Some(&mut self.rows.get_mut(index)?.warden)
+    }
+
     /// Borrow only the stored menu items at this collection index.
     pub fn craft_grid_mut(
         &mut self,
@@ -480,7 +497,36 @@ impl GuestList {
     }
 
     pub fn connection_index(&self, conn: u32) -> Option<usize> {
+        self.connections.get(&conn).map(|&(first, _)| first)
+    }
+    /// The first row with `conn` and how many rows share it.
+    pub fn connection_row_info(&self, conn: u32) -> Option<(usize, u32)> {
         self.connections.get(&conn).copied()
+    }
+    /// The first row, in row order, whose connection is `conn` and for which `keep` holds: what
+    /// `iter().position(|g| g.conn == conn && keep(g))` finds, in O(1) when the connection is unique.
+    /// `keep` must have no side effects.
+    pub fn find_index_by_conn(&self, conn: u32, keep: impl Fn(&Guest) -> bool) -> Option<usize> {
+        let walked = || self.rows.iter().position(|g| g.conn == conn && keep(g));
+        let found = match self.connections.get(&conn) {
+            None => None,
+            Some(&(first, 1)) => Some(first).filter(|&row| keep(&self.rows[row])),
+            Some(&(first, _)) => self.rows[first..]
+                .iter()
+                .position(|g| g.conn == conn && keep(g))
+                .map(|offset| first + offset),
+        };
+        debug_assert_eq!(
+            found,
+            walked(),
+            "the connection index disagrees with a walk for connection {conn}"
+        );
+        found
+    }
+    /// [`Self::find_index_by_conn`]'s guest.
+    pub fn find_by_conn(&self, conn: u32, keep: impl Fn(&Guest) -> bool) -> Option<&Guest> {
+        self.find_index_by_conn(conn, keep)
+            .map(|row| &self.rows[row])
     }
     /// The first row, in row order, whose entity id is `id` and for which `keep` holds: what
     /// `iter().position(|g| g.entity_id == id && keep(g))` finds, without a visit to every row (a hit on a
@@ -508,7 +554,36 @@ impl GuestList {
         self.identities.get(&(uuid, entity)).copied()
     }
     pub fn uuid_index(&self, uuid: u128) -> Option<usize> {
+        self.uuids.get(&uuid).map(|&(first, _)| first)
+    }
+    /// The first row with `uuid` and how many rows share it.
+    pub fn uuid_row_info(&self, uuid: u128) -> Option<(usize, u32)> {
         self.uuids.get(&uuid).copied()
+    }
+    /// The first row, in row order, whose UUID is `uuid` and for which `keep` holds: what
+    /// `iter().position(|g| g.uuid == uuid && keep(g))` finds, in O(1) when the UUID is unique.
+    /// `keep` must have no side effects.
+    pub fn find_index_by_uuid(&self, uuid: u128, keep: impl Fn(&Guest) -> bool) -> Option<usize> {
+        let walked = || self.rows.iter().position(|g| g.uuid == uuid && keep(g));
+        let found = match self.uuids.get(&uuid) {
+            None => None,
+            Some(&(first, 1)) => Some(first).filter(|&row| keep(&self.rows[row])),
+            Some(&(first, _)) => self.rows[first..]
+                .iter()
+                .position(|g| g.uuid == uuid && keep(g))
+                .map(|offset| first + offset),
+        };
+        debug_assert_eq!(
+            found,
+            walked(),
+            "the uuid index disagrees with a walk for uuid {uuid}"
+        );
+        found
+    }
+    /// [`Self::find_index_by_uuid`]'s guest.
+    pub fn find_by_uuid(&self, uuid: u128, keep: impl Fn(&Guest) -> bool) -> Option<&Guest> {
+        self.find_index_by_uuid(uuid, keep)
+            .map(|row| &self.rows[row])
     }
     /// The rows whose name is `name` in any ASCII case (`str::eq_ignore_ascii_case`), ascending: what a walk of
     /// every row comparing names finds, from the name index.
@@ -554,12 +629,12 @@ impl GuestList {
     }
     pub fn push(&mut self, guest: Guest) {
         let index = self.rows.len();
-        self.connections.entry(guest.conn).or_insert(index);
+        self.connections.entry(guest.conn).or_insert((index, 0)).1 += 1;
         self.entities.entry(guest.entity_id).or_insert((index, 0)).1 += 1;
         self.identities
             .entry((guest.uuid, guest.entity_id as u32))
             .or_insert(index);
-        self.uuids.entry(guest.uuid).or_insert(index);
+        self.uuids.entry(guest.uuid).or_insert((index, 0)).1 += 1;
         let key = name_key(&guest.name);
         self.names.entry(key).or_default().push(index);
         self.name_keys.push(key);
@@ -628,6 +703,17 @@ impl GuestList {
         self.name_keys.clear();
         self.reset_written();
     }
+    pub(super) fn take_rows(&mut self) -> Vec<Guest> {
+        let rows = std::mem::take(&mut self.rows);
+        self.reindex();
+        rows
+    }
+
+    pub(super) fn sort_by_connection(&mut self) {
+        self.rows.sort_by_key(|guest| guest.conn);
+        self.reindex();
+    }
+
     pub fn reverse(&mut self) {
         self.rows.reverse();
         self.reindex();
@@ -645,12 +731,12 @@ impl GuestList {
             if guest.participates_in_player_simulation() {
                 self.simulation.push(index);
             }
-            self.connections.entry(guest.conn).or_insert(index);
+            self.connections.entry(guest.conn).or_insert((index, 0)).1 += 1;
             self.entities.entry(guest.entity_id).or_insert((index, 0)).1 += 1;
             self.identities
                 .entry((guest.uuid, guest.entity_id as u32))
                 .or_insert(index);
-            self.uuids.entry(guest.uuid).or_insert(index);
+            self.uuids.entry(guest.uuid).or_insert((index, 0)).1 += 1;
             let key = name_key(&guest.name);
             self.names.entry(key).or_default().push(index);
             self.name_keys.push(key);
@@ -689,7 +775,7 @@ struct Edit<'a> {
     before: (u32, u128, i32, bool),
     registration: Option<horizon_mod_runtime::attachments::AttachmentRegistration>,
     /// The row's dimension as the edit found it (None: the list has no residency to rebind).
-    dimension: Option<DimensionBefore>,
+    dimension: Option<horizon_core::LevelName>,
     released: bool,
     /// Whether the edit may have changed the name (false: `update_nameless`, which says it did not).
     rename: bool,
@@ -713,42 +799,6 @@ fn name_key(name: &str) -> u64 {
     }
     hash.write_usize(name.len());
     hash.finish()
-}
-/// A guest's dimension name as an edit found it, kept so the edit's end can tell whether the
-/// dimension changed without resolving a name to a key twice per edit (the key of a name is
-/// worked out from the name alone): a copy of a name that fits, else the key of a longer one.
-enum DimensionBefore {
-    Name {
-        len: u8,
-        bytes: [u8; INLINE_DIMENSION],
-    },
-    Key(mod_api::DimensionKey),
-}
-/// The longest dimension name [`DimensionBefore`] copies (`minecraft:the_nether` is 20 bytes).
-const INLINE_DIMENSION: usize = 48;
-impl DimensionBefore {
-    fn of(name: &str, key: fn(&str) -> mod_api::DimensionKey) -> Self {
-        if name.len() > INLINE_DIMENSION {
-            return Self::Key(key(name));
-        }
-        let mut bytes = [0; INLINE_DIMENSION];
-        bytes[..name.len()].copy_from_slice(name.as_bytes());
-        Self::Name {
-            len: name.len() as u8,
-            bytes,
-        }
-    }
-    /// Whether the key of `now` is not the key of the name taken: the same name has the same key.
-    fn changed(&self, now: &str, key: fn(&str) -> mod_api::DimensionKey) -> bool {
-        match self {
-            Self::Name { len, bytes } => {
-                let before = &bytes[..usize::from(*len)];
-                before != now.as_bytes()
-                    && std::str::from_utf8(before).map_or(true, |before| key(before) != key(now))
-            }
-            Self::Key(before) => *before != key(now),
-        }
-    }
 }
 fn index_fields(guest: &Guest) -> (u32, u128, i32, bool) {
     (
@@ -784,9 +834,11 @@ impl Drop for Edit<'_> {
             }
             self.list.rows[self.index].residency.renew();
         }
-        let dimension_changed = match (&self.dimension, &self.list.residency) {
+        // The key of a name is worked out from the name alone: the same name has the same key.
+        let dimension_changed = match (self.dimension, &self.list.residency) {
             (Some(before), Some((_, key))) => {
-                before.changed(&self.list.rows[self.index].dimension, *key)
+                let now = self.list.rows[self.index].dimension;
+                before != now && key(&before) != key(&now)
             }
             _ => false,
         };
@@ -1575,7 +1627,7 @@ mod tests {
         static KEY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
     /// The dimension key the residency tests bind: the nether and the end by name, a name longer
-    /// than any inline copy of it as the end too, the rest the overworld. Counts its calls.
+    /// than 64 bytes as the end too, the rest the overworld. Counts its calls.
     fn counted_key(id: &str) -> mod_api::DimensionKey {
         KEY_CALLS.with(|calls| calls.set(calls.get() + 1));
         match id {
@@ -1588,7 +1640,7 @@ mod tests {
 
     /// An edit that leaves a guest's dimension name as it was does not resolve the name to a key
     /// (a hundred thousand edits a tick at 6000 players), and one that changes it rebinds the
-    /// guest's residency to the new key: a short name, one past the inline copy, and back.
+    /// guest's residency to the new key: a short name, a long one, and back.
     #[test]
     fn an_edit_resolves_the_dimension_only_when_the_name_changed() {
         let journal = crate::join_seq::residency::Journal::default();
@@ -1601,10 +1653,13 @@ mod tests {
 
         KEY_CALLS.with(|calls| calls.set(0));
         list.update_all(|g| g.position[0] += 1.0);
-        list.update(3, |g| g.dimension = g.dimension.clone());
+        // The same name written again (a fresh handle of it, not a self-assignment).
+        list.update(3, |g| {
+            g.dimension = horizon_core::LevelName::new(g.dimension.as_str())
+        });
         list.update_where(
             |g| g.conn < 4,
-            |g| g.dimension = "minecraft:overworld".to_owned(),
+            |g| g.dimension = "minecraft:overworld".into(),
         );
         assert_eq!(KEY_CALLS.with(std::cell::Cell::get), 0);
 
@@ -1618,23 +1673,25 @@ mod tests {
 
         // The same name again, in a new string: no new key.
         KEY_CALLS.with(|calls| calls.set(0));
-        list.update(2, |g| g.dimension = "minecraft:the_nether".to_owned());
+        list.update(2, |g| {
+            g.dimension = String::from("minecraft:the_nether").into()
+        });
         assert_eq!(KEY_CALLS.with(std::cell::Cell::get), 0);
         assert_eq!(owner(&list, 2), mod_api::DimensionKey::NETHER);
 
-        // A name too long to copy: its key is kept instead, and a change is still seen.
+        // A long name: a change to and from it is still seen.
         let long = format!("pack:{}", "d".repeat(80));
-        list.update(4, |g| g.dimension = long.clone());
+        list.update(4, |g| g.dimension = long.as_str().into());
         assert_eq!(owner(&list, 4), mod_api::DimensionKey::END);
         list.update(4, |g| g.position[2] += 1.0);
         assert_eq!(owner(&list, 4), mod_api::DimensionKey::END);
         list.update(4, |g| g.dimension = "minecraft:overworld".into());
         assert_eq!(owner(&list, 4), mod_api::DimensionKey::OVERWORLD);
 
-        // Back from the nether, and into the end by an in-place edit of the same string.
-        list.update(2, |g| g.dimension.clear());
+        // Back from the nether, and into the end by a new value.
+        list.update(2, |g| g.dimension = "".into());
         assert_eq!(owner(&list, 2), mod_api::DimensionKey::OVERWORLD);
-        list.update(2, |g| g.dimension.push_str("minecraft:the_end"));
+        list.update(2, |g| g.dimension = "minecraft:the_end".into());
         assert_eq!(owner(&list, 2), mod_api::DimensionKey::END);
         check(&list);
     }
@@ -1708,5 +1765,78 @@ mod tests {
         list.update_all(|row| row.position[0] += 1.0);
         assert!(list.iter().all(|row| row.position[0] == 1.0));
         assert_eq!(list.connection_index(1), Some(1));
+    }
+
+    #[test]
+    fn count_aware_uuid_and_conn_indexes_handle_duplicates_and_match_linear_scan() {
+        let mut list = GuestList::default();
+
+        // Duplicate UUID (42): row 0 unplaced, row 2 placed.
+        let mut g0 = guest(1);
+        g0.uuid = 42;
+        g0.placed = false;
+
+        let mut g1 = guest(2);
+        g1.uuid = 99;
+        g1.placed = true;
+
+        let mut g2 = guest(3);
+        g2.uuid = 42;
+        g2.placed = true;
+
+        // Duplicate conn (0, e.g. fake actors): row 3 unplaced, row 4 placed.
+        let mut g3 = guest(0);
+        g3.uuid = 1001;
+        g3.placed = false;
+
+        let mut g4 = guest(0);
+        g4.uuid = 1002;
+        g4.placed = true;
+
+        list.extend([g0, g1, g2, g3, g4]);
+
+        assert_eq!(list.uuid_row_info(42), Some((0, 2)));
+        assert_eq!(list.uuid_row_info(99), Some((1, 1)));
+        assert_eq!(list.uuid_row_info(777), None);
+        assert_eq!(list.uuid_index(42), Some(0));
+        assert_eq!(list.find_index_by_uuid(42, |g| g.placed), Some(2));
+        assert_eq!(list.find_index_by_uuid(42, |g| !g.placed), Some(0));
+        assert_eq!(list.find_by_uuid(42, |g| g.placed).map(|g| g.conn), Some(3));
+        assert_eq!(list.find_index_by_uuid(99, |g| g.placed), Some(1));
+        assert_eq!(list.find_index_by_uuid(99, |g| !g.placed), None);
+
+        // `update_by_uuid` updates the first matching row (row 2), not row 0.
+        assert_eq!(
+            list.update_by_uuid(
+                42,
+                |g| g.placed,
+                |g| {
+                    g.moved = true;
+                    g.conn
+                }
+            ),
+            Some(3)
+        );
+        assert!(!list[0].moved);
+        assert!(list[2].moved);
+
+        assert_eq!(list.connection_row_info(0), Some((3, 2)));
+        assert_eq!(list.connection_index(0), Some(3));
+        assert_eq!(list.find_index_by_conn(0, |g| g.placed), Some(4));
+        assert_eq!(
+            list.find_by_conn(0, |g| g.placed).map(|g| g.uuid),
+            Some(1002)
+        );
+        assert_eq!(list.find_index_by_conn(0, |g| !g.placed), Some(3));
+        assert_eq!(list.find_index_by_conn(2, |g| g.placed), Some(1));
+        assert_eq!(list.find_index_by_conn(2, |g| !g.placed), None);
+
+        // Removing row 0 drops UUID 42 count back to 1 (O(1) fast path).
+        let _ = list.remove(0);
+        assert_eq!(list.uuid_row_info(42), Some((1, 1)));
+        assert_eq!(list.find_index_by_uuid(42, |g| g.placed), Some(1));
+        assert_eq!(list.find_index_by_uuid(42, |g| !g.placed), None);
+        assert_eq!(list.connection_row_info(0), Some((2, 2)));
+        assert_eq!(list.find_index_by_conn(0, |g| g.placed), Some(3));
     }
 }

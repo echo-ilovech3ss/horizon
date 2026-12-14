@@ -236,6 +236,7 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
         shadow_cache: false,
         distance: 12.0,
         detail_distance: 12.0,
+        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         water_plane: None,
@@ -328,6 +329,7 @@ pub(super) fn start_game<'a>(
         Some(settings) => settings,
         None => Settings::load(&Game::options_path()),
     };
+    settings.packs_override_leaves = Some(pack.packs_override_leaves);
     if let Some(d) = options.distance_override {
         settings.render_distance = d;
     }
@@ -352,7 +354,7 @@ pub(super) fn start_game<'a>(
     if pack_error.is_some() {
         // Minecraft.clearResourcePacksOnError: the selection is cleared and
         // saved, so the next launch starts without the packs.
-        game.settings.resource_packs.clear();
+        game.settings.set_resource_packs(Vec::new());
         game.settings.save(&Game::options_path());
     }
     if game.options.benchmark.is_some() {
@@ -477,7 +479,7 @@ pub(super) fn start_game<'a>(
                     game.command_harness_scheduled_tick_range = true;
                 }
                 // Headless, but with the same server and memory connection as play.
-                game.open_integrated(&folder, None, Some(seed), creative, None)?;
+                game.open_integrated(&folder, None, seed, creative, None)?;
             } else {
                 // Start after the window is handed over, so --world uses the
                 // same responsive initialization path as the title screen.
@@ -488,7 +490,7 @@ pub(super) fn start_game<'a>(
                 game.pending_entry = Some(PendingWorldEntry::Local {
                     folder,
                     name: None,
-                    seed: Some(seed),
+                    seed,
                     creative,
                     create: None,
                     existing_only: false,

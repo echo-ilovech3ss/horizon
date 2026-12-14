@@ -107,6 +107,11 @@ impl<T> Producer<T> {
             }),
         }
     }
+    /// Whether `value` could ever be accepted: a [`Refusal::Pressure`] for one that cannot
+    /// will never clear, so it must not be held to retry.
+    pub fn fits(&self, value: &T) -> bool {
+        self.sender.fits((self.charge)(value))
+    }
     pub fn send(&self, value: T) -> Result<(), Refused<T>> {
         self.prepare(value)?.publish()
     }

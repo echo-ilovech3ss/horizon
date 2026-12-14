@@ -5,10 +5,13 @@ use horizon_core::equipment_slot::EquipmentSlot;
 use horizon_items::equipment::SLOT_NAMES;
 
 impl Mob {
-    /// A player returning a ghast's fireball gets past its fire immunity.
+    /// A player returning a ghast's fireball gets past its fire immunity:
+    /// `Ghast.hurtServer` reflects only a direct `LargeFireball` hit from a
+    /// player, its small sibling keeping the same `fireball` damage kind.
     pub(super) fn reflected_fireball(&self, source: &Damage) -> bool {
         &*self.kind.id == "minecraft:ghast"
             && source.kind == DamageKind::Fireball
+            && self.direct_large_fireball
             && source.attacker == Some(Who::Player)
     }
 
@@ -86,7 +89,9 @@ impl Mob {
                 let Some(effects) = def.effects["minecraft:damage_immunity"].as_array() else {
                     continue;
                 };
-                // `Enchantment.damageContext`: the victim, the source and its entities.
+                // `Enchantment.damageContext`: the victim, the source and its
+                // entities, with ORIGIN the victim's position, so a
+                // location-gated `damage_immunity` effect can hold.
                 let ctx = context.get_or_insert_with(|| {
                     let hurt = crate::health::mob_source(source, attack);
                     let attacker = match source.attacker {
@@ -106,6 +111,7 @@ impl Mob {
                         // A projectile's own type is not known here; the attacker is the
                         // direct one of a melee blow.
                         direct_attacker: attacker.filter(|_| is_direct),
+                        origin: Some([self.position.x, self.position.y, self.position.z]),
                         ..Default::default()
                     }
                 });

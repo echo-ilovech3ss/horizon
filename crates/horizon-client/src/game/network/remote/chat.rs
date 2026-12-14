@@ -75,13 +75,14 @@ impl Game<'_> {
     /// `ChatListener.handleChatMessageError`: a message that fails validation shows as the red,
     /// italic `chat.validation_error` in its chat type (queued under Chat Delay as any
     /// message). Its signature counts as processed but not shown, for the acknowledgement the
-    /// client sends the server. Vanilla also
-    /// skips a blocked sender and one restricted to friends (not kept here either) and
+    /// client sends the server. `player_chat_line_body` then skips a blocked
+    /// sender and one restricted to friends, as vanilla does here, and
     /// narrates the line.
     pub(super) fn handle_chat_message_error_body(
         &mut self,
         chat_type: &play::ChatTypeBound,
         signature: Option<&Signature>,
+        sender: u128,
     ) {
         if let Some(signature) = signature {
             self.mark_message_processed(signature, false);
@@ -101,7 +102,7 @@ impl Game<'_> {
             signature: None,
             trust: ChatTrust::Error,
             narration,
-            sender: 0,
+            sender,
             chat_type: chat_type.chat_type.registry_id(),
             player: None,
         });
@@ -215,6 +216,17 @@ impl Game<'_> {
         }
         // handleChatMessageError says its line as system chat, and mods are not told of it.
         let error = matches!(trust, ChatTrust::Error);
+        // `showMessageToPlayer` and `handleChatMessageError` drop a blocked
+        // sender (`Minecraft.isBlocked`) and one chat is restricted to
+        // friends from (`isFriendOnlyRestricted`), evaluated here, when the
+        // message shows — never at receipt, so a sender blocked during Chat
+        // Delay is dropped and one unblocked during it shows. Disguised
+        // chat (`sender` 0, never an error line) has neither check in
+        // vanilla; an error line keeps them even for a nil sender.
+        if (sender != 0 || error) && (self.social_hides(sender) || self.friend_only_restricted(sender))
+        {
+            return false;
+        }
         let (system, kind, player) = (false, Some(chat_type), player.as_ref());
         if !error && !self.chat_received(system, false, sender, kind, player, &mut line) {
             return false;
@@ -227,5 +239,325 @@ impl Game<'_> {
             self.say_chat_queued(&narration);
         }
         shown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::native_entity_refs::tests::with_client_game;
+
+    /// `chat_friends_only` is process-global (and a landed account fetch
+    /// applies to it in `poll_remote`): tests that set or assert it must not
+    /// run concurrently, or one test's restore races another's assertion.
+    static CHAT_FRIENDS_ONLY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn queued(sender: u128) -> QueuedChat {
+        QueuedChat {
+            line: horizon_client::text::Text::literal("hello"),
+            signature: None,
+            trust: ChatTrust::Secure,
+            narration: "hello".to_owned(),
+            sender,
+            chat_type: 0,
+            player: None,
+        }
+    }
+
+    /// `ChatListener.showMessageToPlayer`'s sender checks at show time: a
+    /// hidden (blocked) sender never shows, and with chat limited to
+    /// friends a stranger does not either -- but the local player does, and
+    /// disguised chat (sender 0), which vanilla never subjects to either
+    /// check, still shows.
+    #[test]
+    #[ignore = "daily"]
+    fn blocked_and_friend_restricted_senders_do_not_show() {
+        let _friends_only_test = CHAT_FRIENDS_ONLY_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        with_client_game(|game| {
+            // The fixture's own profile is unset; give the local player a
+            // known id on the level (no connection, so `social_players`
+            // reads it from there).
+            game.remote = None;
+            game.level.player_uuid = Some([1, 2, 3, 4]);
+            let me = [1i32, 2, 3, 4]
+                .iter()
+                .fold(0u128, |a, &w| (a << 32) | u128::from(w as u32));
+            let stranger = 0x57_52_41_4e_47_45_52;
+            assert!(
+                game.player_chat_line(queued(stranger)),
+                "an ordinary sender shows"
+            );
+
+            game.social.hidden.insert(stranger);
+            assert!(
+                !game.player_chat_line(queued(stranger)),
+                "a hidden sender is dropped at show time"
+            );
+            game.social.hidden.remove(&stranger);
+
+            // Blocked when the packet arrives but unblocked before the
+            // delayed message shows: vanilla shows it, because the checks
+            // run only at show time, never at receipt.
+            game.social.hidden.insert(stranger);
+            let packet = play::PlayerChat {
+                global_index: 0,
+                sender: stranger,
+                index: 0,
+                signature: None,
+                content: "hello".into(),
+                timestamp: 1_700_000_000_000,
+                salt: 0,
+                last_seen: Vec::new(),
+                unsigned_content: None,
+                filter: (0, Vec::new()),
+                chat_type: play::ChatTypeBound {
+                    chat_type: play::ChatTypeHolder::Registry(0),
+                    name: Tag::String("Steve".into()),
+                    target: None,
+                },
+            };
+            assert!(
+                game.shown_player_chat(
+                    &packet,
+                    horizon_client::text::Text::literal("hello"),
+                    "hello".to_owned(),
+                )
+                .is_some(),
+                "receipt does not drop a blocked sender"
+            );
+            game.social.hidden.remove(&stranger);
+            assert!(
+                game.player_chat_line(queued(stranger)),
+                "unblocked before it shows, the message shows"
+            );
+
+            let was_only = horizon_client::social::chat_friends_only();
+            let was_enabled = horizon_client::social::is_friend_list_enabled();
+            horizon_client::social::set_friend_list_enabled(false);
+            horizon_client::social::set_chat_friends_only(true);
+            assert!(
+                !game.player_chat_line(queued(stranger)),
+                "a friend-restricted sender"
+            );
+            assert!(
+                game.player_chat_line(queued(me)),
+                "the local player is exempt"
+            );
+            assert!(
+                game.player_chat_line(queued(0)),
+                "disguised chat has no such check"
+            );
+            let mut nil_error = queued(0);
+            nil_error.trust = ChatTrust::Error;
+            assert!(
+                !game.player_chat_line(nil_error),
+                "a nil-sender validation error keeps the friend check"
+            );
+            horizon_client::social::set_chat_friends_only(was_only);
+            horizon_client::social::set_friend_list_enabled(was_enabled);
+        });
+    }
+
+    /// Regression: `hud_layers_into` returns from the Options screen before
+    /// `settle_title_toasts`, so a fetch landing while Options is open must
+    /// still restrict a stranger's chat before it shows. `poll_remote`
+    /// applies the fetched properties ahead of packet handling, whatever
+    /// the active screen.
+    #[test]
+    #[ignore = "daily"]
+    fn account_fetch_landing_while_options_open_restricts_queued_stranger_chat() {
+        let _friends_only_test = CHAT_FRIENDS_ONLY_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        with_client_game(|game| {
+            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(client, "OptionsFetch").unwrap();
+            let stranger = 0x57_52_41_4e_47_45_52u128;
+            game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+                actions: 1,
+                entries: vec![play::PlayerInfo {
+                    uuid: stranger,
+                    name: Some("Steve".into()),
+                    ..Default::default()
+                }],
+            }))
+            .unwrap();
+            game.screen = Screen::Options;
+            game.settings.chat_delay = 0.0;
+            game.settings.file.set(
+                "onlyShowSecureChat",
+                horizon_client::options_file::V::Bool(false),
+            );
+            let was_only = horizon_client::social::chat_friends_only();
+            horizon_client::social::set_chat_friends_only(false);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            let player_chat = |global_index: i32, content: &str| {
+                C::PlayerChat(play::PlayerChat {
+                    global_index,
+                    sender: stranger,
+                    index: global_index,
+                    signature: None,
+                    content: content.into(),
+                    timestamp: now_ms,
+                    salt: 0,
+                    last_seen: Vec::new(),
+                    unsigned_content: None,
+                    filter: (0, Vec::new()),
+                    chat_type: play::ChatTypeBound {
+                        chat_type: play::ChatTypeHolder::Registry(0),
+                        name: Tag::String("Steve".into()),
+                        target: None,
+                    },
+                })
+            };
+            let queue = |game: &mut Game<'_>, packet: C| {
+                game.remote.as_mut().unwrap().backlog.push_back((
+                    Received::Event(Event::Packet(Box::new(packet)), None),
+                    Instant::now(),
+                ));
+            };
+            let lines = |game: &Game<'_>| -> Vec<String> {
+                game.remote
+                    .as_ref()
+                    .unwrap()
+                    .chat
+                    .iter()
+                    .map(|(line, _)| line.clone())
+                    .collect()
+            };
+
+            // Control: with no landed status the stranger's line shows, even
+            // with Options open.
+            queue(game, player_chat(0, "first"));
+            game.poll_remote().unwrap();
+            let shown = lines(game);
+            assert!(
+                shown.iter().any(|line| line.contains("first")),
+                "control line shows: {shown:?}"
+            );
+
+            // The fetch lands now: the next poll applies it before the
+            // queued packet shows, so this line is friend-restricted away.
+            crate::title::set_account_status_for_test(horizon_client::ban_notice::AccountStatus {
+                properties: horizon_client::ban_notice::UserProperties {
+                    chat_friends_only: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            queue(game, player_chat(1, "second"));
+            let polled = game.poll_remote();
+            crate::title::clear_account_status_for_test();
+            polled.unwrap();
+            assert!(
+                horizon_client::social::chat_friends_only(),
+                "the poll applied the fetched flag"
+            );
+            let shown = lines(game);
+            assert!(
+                shown.iter().any(|line| line.contains("first")),
+                "control line still there: {shown:?}"
+            );
+            assert!(
+                !shown.iter().any(|line| line.contains("second")),
+                "stranger chat fetched-restricted while Options open: {shown:?}"
+            );
+            horizon_client::social::set_chat_friends_only(was_only);
+        });
+    }
+
+    /// A proxy holds the client through its server's restart with
+    /// StartConfiguration; the restarted server counts its chat packets from
+    /// global index 0 again. Vanilla's next ClientPacketListener starts its
+    /// nextChatIndex at 0, so that chat shows instead of "Detected a missed or
+    /// reordered chat message from the server".
+    #[test]
+    #[ignore = "daily"]
+    fn chat_after_a_reconfiguration_counts_from_zero_again() {
+        let _friends_only_test = CHAT_FRIENDS_ONLY_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        with_client_game(|game| {
+            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(client, "ReconfigChat").unwrap();
+            game.settings.chat_delay = 0.0;
+            game.settings.file.set(
+                "onlyShowSecureChat",
+                horizon_client::options_file::V::Bool(false),
+            );
+            let sender = 0x52_45_43_4f_4e_46u128;
+            // A server lists the player before its chat; the next server lists it again.
+            let list = |game: &mut Game<'_>| {
+                game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+                    actions: 1,
+                    entries: vec![play::PlayerInfo {
+                        uuid: sender,
+                        name: Some("Alex".into()),
+                        ..Default::default()
+                    }],
+                }))
+                .unwrap();
+            };
+            list(game);
+            let was_only = horizon_client::social::chat_friends_only();
+            horizon_client::social::set_chat_friends_only(false);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            let player_chat = |global_index: i32, content: &str| {
+                C::PlayerChat(play::PlayerChat {
+                    global_index,
+                    sender,
+                    index: global_index,
+                    signature: None,
+                    content: content.into(),
+                    timestamp: now_ms,
+                    salt: 0,
+                    last_seen: Vec::new(),
+                    unsigned_content: None,
+                    filter: (0, Vec::new()),
+                    chat_type: play::ChatTypeBound {
+                        chat_type: play::ChatTypeHolder::Registry(0),
+                        name: Tag::String("Alex".into()),
+                        target: None,
+                    },
+                })
+            };
+            let queue = |game: &mut Game<'_>, event: Event| {
+                game.remote
+                    .as_mut()
+                    .unwrap()
+                    .backlog
+                    .push_back((Received::Event(event, None), Instant::now()));
+            };
+            let shows = |game: &Game<'_>, words: &str| {
+                game.remote
+                    .as_ref()
+                    .is_some_and(|r| r.chat.iter().any(|(line, _)| line.contains(words)))
+            };
+
+            queue(game, Event::Packet(Box::new(player_chat(0, "before one"))));
+            queue(game, Event::Packet(Box::new(player_chat(1, "before two"))));
+            game.poll_remote().unwrap();
+            assert!(shows(game, "before two"), "the first server's chat shows");
+
+            // The restarted server's configuration, then its first chat.
+            let registries = game.remote.as_ref().unwrap().registries.clone();
+            queue(game, Event::Reconfigured(1, registries));
+            game.poll_remote().unwrap();
+            list(game);
+            queue(game, Event::Packet(Box::new(player_chat(0, "after restart"))));
+            game.poll_remote().unwrap();
+            horizon_client::social::set_chat_friends_only(was_only);
+            assert!(game.remote.is_some(), "still connected");
+            assert!(
+                shows(game, "after restart"),
+                "the restarted server's chat from index 0 shows"
+            );
+        });
     }
 }

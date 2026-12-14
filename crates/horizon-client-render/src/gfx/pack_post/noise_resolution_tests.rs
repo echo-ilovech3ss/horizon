@@ -43,7 +43,7 @@ fn noise_width(vertex_extra: &str, fragment_extra: &str) -> u8 {
     let hud = HudBatch::scratch(SIZE);
     let mut frame = fixture_frame(&hud);
     frame.title = false;
-    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {});
+    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {});
     assert!(post.notes.is_empty(), "{:?}", post.notes);
     pixels[0][0]
 }

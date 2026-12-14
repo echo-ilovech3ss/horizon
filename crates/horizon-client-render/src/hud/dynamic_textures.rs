@@ -303,6 +303,25 @@ struct Held {
 }
 
 impl DynamicTextures {
+    /// The current atlas sprite for a caller-owned image of the required size.
+    pub fn owned_sprite(
+        &self,
+        atlas: &HudAtlas,
+        owner: Option<&str>,
+        name: &str,
+        size: [u32; 2],
+    ) -> Option<Rect> {
+        let image = self.images.get(name)?;
+        if Some(image.owner.as_ref()) != owner
+            || image.size != size
+            || !image.named
+            || self.bound != atlas.revision
+        {
+            return None;
+        }
+        atlas.sprites.get(name).copied()
+    }
+
     /// Mod `owner` (none outside a mod's call) creates image `id` of `size` (width, height) from
     /// `rgba`, `width * height` pixels of four bytes, in its half of `atlas`'s page, and names it
     /// among the atlas's sprites. A mod's first image takes the half fewer mods hold images in

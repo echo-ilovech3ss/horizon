@@ -43,8 +43,8 @@ fn custom_ingredient_tags_reach_hook_and_matching_record() {
             "list": [1, 128], "nested": {"enabled": true}});
             super::Ingredient::resolve(&mut source, &context);
             let parsed = super::Ingredient::parse(&source, &items).unwrap();
-            let (_, data) = parsed.custom.unwrap();
-            assert_custom_tags(&data);
+            let (_, data) = parsed.custom.as_ref().unwrap();
+            assert_custom_tags(data);
             assert!(!data.contains_key(&"horizon:resolved_items".into()));
 
             // Refusal leaves the kind unanswered just as an unknown kind does;

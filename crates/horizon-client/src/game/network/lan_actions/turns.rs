@@ -42,6 +42,21 @@ impl Game<'_> {
         self.as_guest_at(gi, conn, f).ok()
     }
 
+    /// Run `f` as the guest `conn`, running in place when `conn`'s turn is already
+    /// active (`self.lan_acting == Some(conn)`), and otherwise swapping them in
+    /// through `as_guest`.
+    pub(in crate::game) fn as_guest_here<R>(
+        &mut self,
+        conn: u32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        if self.lan_acting == Some(conn) {
+            Some(f(self))
+        } else {
+            self.as_guest(conn, f)
+        }
+    }
+
     /// `as_guest` for the guest at `gi` in the hub's list, which a caller that already found it
     /// passes with its `conn`: the turn starts without another scan, and is refused when the
     /// guest there isn't `conn`.
@@ -76,8 +91,7 @@ impl Game<'_> {
                     .as_ref()
                     .is_some_and(|host| host.hub.guest(conn).is_some_and(|g| g.placed))
             });
-            let dimension = (game.serving.is_some() || game.options.dedicated.is_some())
-                .then_some(game.dim.id());
+            let dimension = game.is_logical_server().then_some(game.dim.id());
             let result = horizon_client::block_contact::in_level(dimension, || match player {
                 Some(uuid) => horizon_world::level::change_cause::scope(
                     || horizon_world::level::change_cause::ChangeCause::Player(uuid),
@@ -431,8 +445,12 @@ impl Game<'_> {
             std::mem::swap(&mut self.adv.unlocked, &mut g.recipes_unlocked);
             std::mem::swap(&mut self.level.recipe_book, &mut g.recipe_book);
             std::mem::swap(&mut self.level.player_extra, &mut g.saved);
+            // `ServerPlayer.wardenSpawnTracker`: the guest's own for the turn.
+            std::mem::swap(&mut self.sculk.tracker, &mut g.warden);
             std::mem::swap(&mut self.level.last_death, &mut g.last_death);
         });
+        // Loaded already: `load_warden_tracker` would read `saved` over it.
+        let warden_loaded = std::mem::replace(&mut self.sculk.tracker_loaded, true);
         let player_save_projection = (
             self.level.player_impulse.take(),
             self.level.player_fall_particles.take(),
@@ -511,6 +529,8 @@ impl Game<'_> {
         self.entity_reach = self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0);
         self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
         let building_boxes = std::mem::replace(&mut self.lan_building_boxes, other_boxes);
+        #[cfg(test)]
+        LOCAL_SWAPS.with(|n| n.set(n.get() + 1));
         Ok(GuestSwap {
             attachments,
             conn,
@@ -518,6 +538,7 @@ impl Game<'_> {
             play,
             player,
             player_save_projection,
+            warden_loaded,
             eye,
             yaw,
             pitch,
@@ -677,6 +698,7 @@ impl Game<'_> {
             mut play,
             mut player,
             player_save_projection,
+            warden_loaded,
             eye,
             yaw,
             pitch,
@@ -786,7 +808,7 @@ impl Game<'_> {
                 horizon_client::projectiles::ProjectileKind::EnderPearl => {
                     Some("minecraft:ender_pearl".to_owned())
                 }
-                horizon_client::projectiles::ProjectileKind::Trident => {
+                horizon_client::projectiles::ProjectileKind::Trident { .. } => {
                     Some("minecraft:trident".to_owned())
                 }
                 horizon_client::projectiles::ProjectileKind::Potion(stack, _) => {
@@ -979,6 +1001,8 @@ impl Game<'_> {
             std::mem::swap(&mut self.adv.unlocked, &mut g.recipes_unlocked);
             std::mem::swap(&mut self.level.recipe_book, &mut g.recipe_book);
             std::mem::swap(&mut self.level.player_extra, &mut g.saved);
+            std::mem::swap(&mut self.sculk.tracker, &mut g.warden);
+            self.sculk.tracker_loaded = warden_loaded;
             std::mem::swap(&mut self.level.last_death, &mut g.last_death);
             self.level.player_impulse = player_save_projection.0;
             self.level.player_fall_particles = player_save_projection.1;
@@ -1306,6 +1330,45 @@ impl Game<'_> {
         }
     }
 
+    /// [`for_each_player`](Self::for_each_player) for an effect that reaches only the players whose box meets `area`:
+    /// the same calls in the same order for every player `f` can change, with the guests whose box cannot meet `area`
+    /// (`Guest::bounds`, read from the hub's box index, `GuestList::each_meeting`) left out before their turn is
+    /// entered. `f` must do nothing to a player whose box does not meet `area`. The guest whose turn is running keeps
+    /// its place whatever its row says (its body is the one in play). A splash potion landing in a crowd
+    /// entered every player of it.
+    pub(in crate::game) fn for_each_player_meeting(
+        &mut self,
+        area: horizon_core::geometry::Aabb,
+        mut f: impl FnMut(&mut Self),
+    ) {
+        if self.player.is_some() && !self.lan_acting_fake {
+            f(self);
+        }
+        let acting = self.lan_acting;
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let guests = &host.hub.guests;
+        let mut rows: Vec<usize> = Vec::new();
+        guests.each_meeting(area, |i, _| rows.push(i));
+        if let Some(conn) = acting
+            && let Some(i) = guests.iter().position(|g| g.conn == conn)
+        {
+            rows.push(i);
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let conns: Vec<u32> = rows
+            .into_iter()
+            .map(|i| &guests[i])
+            .filter(|g| host.hub.here(g) && g.loaded && !g.dead)
+            .map(|g| g.conn)
+            .collect();
+        for conn in conns {
+            self.as_guest(conn, &mut f);
+        }
+    }
+
     /// The game mode fields without `set_mode`'s side effects on the host.
     pub(super) fn set_mode_raw(&mut self, id: i32) {
         self.mode = crate::game::game_mode::mode_from_id(id);
@@ -1316,6 +1379,10 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "tests/crash_teardown_tests.rs"]
 mod crash_teardown_tests;
+
+#[cfg(test)]
+#[path = "tests/players_meeting_tests.rs"]
+mod players_meeting_tests;
 
 #[cfg(test)]
 mod name_buffer_tests {

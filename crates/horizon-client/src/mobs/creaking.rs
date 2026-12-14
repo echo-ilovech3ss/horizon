@@ -155,7 +155,7 @@ pub fn take_hurt(m: &mut Mob, w: &MobWorld) -> Option<([i32; 3], bool)> {
 /// `Mob.playHurtSound` of a heart-bound creaking: the ambient sound clock
 /// restarts and it sways.
 pub fn sway(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    m.ambient_timer = -m.kind.ambient_interval;
+    m.ambient_timer = m.kind.ambient_interval.wrapping_neg();
     m.voice("entity.creaking.sway", events);
 }
 /// `Creaking.doHurtTarget`: the attack animation (the sound is the
@@ -312,32 +312,36 @@ fn activation_effects(m: &mut Mob, active: bool, events: &mut Vec<MobEvent>) {
     );
     m.extra.flag = active;
 }
-/// `LivingEntity.isLookingAtMe(player, 0.5, false, true, eyeY, y + 0.5,
-/// (eyeY + y) / 2)`: within the player's view cone and seen through
-/// transparent blocks.
+/// `LivingEntity.isLookingAtMe(player, 0.5, false, true, eyeY,
+/// y + 0.5 * getScale(), (eyeY + y) / 2)`: within the player's view cone
+/// and seen through transparent blocks.
 fn looked_at_by(m: &Mob, w: &MobWorld) -> bool {
     let Some(p) = w.selected_player() else {
         return false;
     };
     let look = normalize(p.look);
     let eye = m.eye_y();
-    [eye, m.position.y + 0.5, (eye + m.position.y) / 2.0]
-        .into_iter()
-        .any(|y| {
-            let d = normalize([
-                m.position.x - p.position.x,
-                y - p.eye[1],
-                m.position.z - p.position.z,
-            ]);
-            let dot = look[0] * d[0] + look[1] * d[1] + look[2] * d[2];
-            if dot <= 0.5 {
-                return false;
-            }
-            // Player.hasLineOfSight(this, VISUAL, NONE, y).
-            let from = Vec3::new(p.position.x, p.eye[1], p.position.z);
-            let to = Vec3::new(m.position.x, y, m.position.z);
-            to.distance(from) <= 128.0 && w.visual_clear_between(from, to)
-        })
+    [
+        eye,
+        m.position.y + 0.5 * f64::from(m.model_scale()),
+        (eye + m.position.y) / 2.0,
+    ]
+    .into_iter()
+    .any(|y| {
+        let d = normalize([
+            m.position.x - p.position.x,
+            y - p.eye[1],
+            m.position.z - p.position.z,
+        ]);
+        let dot = look[0] * d[0] + look[1] * d[1] + look[2] * d[2];
+        if dot <= 0.5 {
+            return false;
+        }
+        // Player.hasLineOfSight(this, VISUAL, NONE, y).
+        let from = Vec3::new(p.position.x, p.eye[1], p.position.z);
+        let to = Vec3::new(m.position.x, y, m.position.z);
+        to.distance(from) <= 128.0 && w.visual_clear_between(from, to)
+    })
 }
 /// `Vec3.normalize`.
 fn normalize(v: [f64; 3]) -> [f64; 3] {
@@ -363,8 +367,9 @@ fn check_can_move(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool
         .selected_player()
         .filter(|_| players.contains(&Who::Player))
     {
-        // canAttack (not creative, spectator or dead) and not allied.
-        if p.alive && !p.creative && !p.spectator {
+        // canAttack (not creative, spectator or dead) and not allied:
+        // `canAttack(player) && !isAlliedTo(player)`.
+        if p.alive && !p.creative && !p.spectator && !p.allies.contains(&m.id) {
             potential = true;
             // GAZE_DISGUISE_EQUIPMENT hides the player once the creaking is awake.
             let disguised = super::ai::wears_gaze_disguise(p.head.as_deref(), w);
@@ -514,6 +519,102 @@ mod tests {
         let mut events = Vec::new();
         activation_effects(&mut m, false, &mut events);
         assert!(action(&events), "deactivating posts entity_action");
+    }
+
+    /// `Creaking.checkCanMove`: `canAttack(player) && !isAlliedTo(player)` —
+    /// a player on the creaking's team neither freezes nor activates it.
+    #[test]
+    #[ignore = "daily"]
+    fn an_allied_player_neither_freezes_nor_activates_a_creaking() {
+        let others = [creaking().seen(None, &crate::items::Items::empty())];
+        assert!(with_world(&others, |world, types| {
+            let staring = |allied: bool, active: bool| {
+                let mut m = Mob::new(
+                    1,
+                    Arc::new(types.types["minecraft:creaking"].clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                );
+                monster_brain::init(&mut m, 0);
+                monster_brain::mem(&mut m)
+                    .nearest_players
+                    .set_list(vec![Who::Player]);
+                m.extra.flag = active;
+                let mut p = crate::mobs::world::test_player(Vec3::new(2.5, 64.0, 0.5));
+                if allied {
+                    p.allies = Arc::new(std::collections::HashSet::from([1]));
+                }
+                let dy = m.eye_y() - p.eye[1];
+                let len = (4.0 + dy * dy).sqrt();
+                p.look = [-2.0 / len, dy / len, 0.0];
+                let mut world = world.clone();
+                world.player = Some(p);
+                let can_move = check_can_move(&mut m, &world, &mut Vec::new());
+                (can_move, is_active(&m))
+            };
+            assert_eq!(
+                staring(false, false),
+                (false, true),
+                "a staring stranger activates an inactive creaking"
+            );
+            assert_eq!(
+                staring(false, true),
+                (false, true),
+                "a staring stranger freezes an active creaking"
+            );
+            assert_eq!(
+                staring(true, true),
+                (true, false),
+                "an allied starer does not freeze the creaking"
+            );
+            assert_eq!(
+                staring(true, false),
+                (true, false),
+                "an allied starer does not activate the creaking"
+            );
+        }));
+    }
+
+    /// `Creaking.checkCanMove`'s middle gaze sample is
+    /// `getY() + 0.5 * getScale()`. The player stands 0.1 blocks away at the
+    /// scale-8 sample's height (y + 4), looking straight at it, so at
+    /// scale 8 only that sample is inside the view cone (every other sample
+    /// is over 80° off), while at scale 1 every sample is.
+    #[test]
+    #[ignore = "daily"]
+    fn a_scaled_creaking_is_seen_at_its_scaled_mid_height() {
+        let others = [creaking().seen(None, &crate::items::Items::empty())];
+        assert!(with_world(&others, |world, types| {
+            let seen_at_scale = |scale: f32| {
+                let mut m = Mob::new(
+                    1,
+                    Arc::new(types.types["minecraft:creaking"].clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                );
+                m.extra.model_scale = scale;
+                monster_brain::init(&mut m, 0);
+                monster_brain::mem(&mut m)
+                    .nearest_players
+                    .set_list(vec![Who::Player]);
+                let mut p = crate::mobs::world::test_player(Vec3::new(0.6, 68.0 - 1.62, 0.5));
+                p.look = [-1.0, 0.0, 0.0];
+                let mut world = world.clone();
+                world.player = Some(p);
+                let can_move = check_can_move(&mut m, &world, &mut Vec::new());
+                (can_move, is_active(&m))
+            };
+            assert_eq!(
+                seen_at_scale(8.0),
+                (false, true),
+                "seen at the scaled mid sample: freezes and activates"
+            );
+            assert_eq!(
+                seen_at_scale(1.0),
+                (true, false),
+                "the same player and aim see nothing at scale 1"
+            );
+        }));
     }
 
     struct TargetHook {

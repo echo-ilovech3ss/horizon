@@ -117,12 +117,18 @@ fn unknown_samplers_and_colortex0_to_3_in_gbuffers_terrain_read_the_atlas() {
         });
     let hud = HudBatch::scratch(SIZE);
     let frame = fixture_frame(&hud);
-    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |rp, list, _, _| {
-        if list == TerrainList::Solid {
-            rp.set_vertex_buffer(0, buffer.slice(..));
-            rp.draw(0..6, 0..1);
-        }
-    });
+    let pixels = gpu.render(
+        &mut post,
+        &color,
+        &depth,
+        &frame,
+        &mut |rp, list, _, _, _| {
+            if list == TerrainList::Solid {
+                rp.set_vertex_buffer(0, buffer.slice(..));
+                rp.draw(0..6, 0..1);
+            }
+        },
+    );
     // Columns 0-5 read the pack's own name, 6-10 colortex0 (which the program also writes),
     // 11-15 gdepth (colortex1).
     for (i, p) in pixels.iter().enumerate() {

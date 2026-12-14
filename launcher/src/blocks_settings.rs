@@ -21,13 +21,6 @@ impl Launcher {
                 cx.notify();
             },
         ));
-        let opening = switch("opening", !self.settings.skip_opening, &t).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
-                this.settings.skip_opening = !this.settings.skip_opening;
-                this.save_settings();
-                cx.notify();
-            },
-        ));
         // Linux: the launcher's entry in the applications menu (`horizon_launcher::desktop`).
         let menu_entry = switch("desktop-entry", self.settings.desktop_entry(), &t).on_click(
             cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -184,7 +177,6 @@ impl Launcher {
                 glass_settings::Built {
                     install: toggle,
                     prune,
-                    opening,
                     menu_entry,
                     horizon,
                     horizon_action,
@@ -218,7 +210,11 @@ impl Launcher {
                     .child(index_row(
                         n + 1,
                         tr("Launcher"),
-                        Some(plain(&launcher)),
+                        Some(
+                            crate::glass_ui::tabular(div())
+                                .child(launcher)
+                                .into_any_element(),
+                        ),
                         launcher_action,
                         &t,
                     ))
@@ -251,13 +247,6 @@ impl Launcher {
                     .child(self.home_background_row(cx))
                     .child(self.language_row(cx))
                     .child(self.while_playing_row(n + 3, cx))
-                    .child(index_row(
-                        n + 3,
-                        tr("Show the Horizon logo at startup"),
-                        Some(plain("Shown for a moment while the version list loads.")),
-                        Some(opening.into_any_element()),
-                        &t,
-                    ))
                     .child(group("Network", "globe"))
                     .child(self.proxy_row(n + 4, cx))
                     .child(group("Game", "gamepad"))

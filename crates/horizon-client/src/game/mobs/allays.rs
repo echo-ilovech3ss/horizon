@@ -91,7 +91,7 @@ impl Game<'_> {
     }
     /// `AllayAi.getLikedPlayer`: the player the allay was given an item by,
     /// found by UUID among the host and the guests of the level (the window
-    /// is a guest on the server thread), when they are not a spectator and
+    /// is a guest on the server thread), in survival or creative and
     /// within 64 blocks.
     fn allay_liked_player(&self, i: usize) -> Option<horizon_core::geometry::Vec3> {
         horizon_gameplay::allays::liked_player(self, i)
@@ -164,7 +164,17 @@ impl Game<'_> {
             // Allay.mobInteract ends with swing(MAIN_HAND, ...).
             self.mobs[index].swing();
             if let Some(stack) = carried {
-                self.spawn_item(stack, at, [0.0, 0.2, 0.0], 40);
+                // BehaviorUtils.throwItem(this, stack, this.position()): from
+                // 0.3 below the eyes; the vector to its own position is zero,
+                // which normalizes to zero velocity, with the default delay.
+                let from = [at[0], self.mobs[index].eye_y() - f64::from(0.3f32), at[2]];
+                if let Some(thrown_id) = self.spawn_item(stack, from, [0.0; 3], 10) {
+                    // BehaviorUtils.throwItem: ItemEntity.setThrower(this).
+                    let allay = self.mob_uuid(id);
+                    if let Some(thrown) = self.dropped_item_mut(thrown_id) {
+                        thrown.thrower = Some(allay);
+                    }
+                }
             }
             if let Some(rest) = self.add_stack_to_inventory(ItemStack { count: 1, ..held })
                 && let Some(eye) = self.eye_position()

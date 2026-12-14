@@ -149,6 +149,13 @@ fn frame(surface: &mut super::Surface<'_>) -> Result<String, String> {
                     choices.push(format!("self.{source}{filter}.map(|(p,_)| unsafe {{ (&{s}*p).{}() as &{m}dyn {path} }})", method.name));
                 }
             }
+            // Lent by some calls only: any other call reaches it through its host.
+            if !mutable
+                && let Some((_, from, expr)) =
+                    super::LENT_OR_REACHED.iter().find(|(o, ..)| o == owner)
+            {
+                choices.push(format!("unsafe {{ self.{from}() }}.ok().map(|h| {expr})"));
+            }
             let expr = choices.join(".or_else(|| ");
             let expr = format!("{expr}{}", ")".repeat(choices.len().saturating_sub(1)));
             writeln!(methods, "pub unsafe fn {name}{suffix}(&self) -> Result<&'static {m}dyn {path}, ServeError> {{ {expr}.ok_or(ServeError::Missing(\"{name}\")) }}", suffix=if mutable {"_mut"} else {""}, m=if mutable {"mut "} else {""}).unwrap();
@@ -581,7 +588,9 @@ impl Cx {
                     && (super::calls::snapshot(types, t, "p").is_none()
                         || lend(types, t, "p").is_none()))
                     || (has_ref_in_data(t) && lend(types, t, "p").is_none())
-                    || (!matches!(t, Ty::Dyn(..)) && !resource(t) && held(types, t).is_none())
+                    || (!matches!(t, Ty::Dyn(..) | Ty::StrPairVisitor)
+                        && !resource(t)
+                        && held(types, t).is_none())
             })
         {
             import_gaps.push(format!(
@@ -604,6 +613,7 @@ impl Cx {
             body.push_str("let static_ack: u32 = input.take()?; unsafe { (&*cx).check_static_ack(static_ack)?; }");
         }
         let mut args = Vec::new();
+        let mut has_str_pair_visitor = false;
         for (i, (_, ty)) in m.params.iter().enumerate() {
             if let Ty::Dyn(name, mutable) = ty {
                 args.push(format!(
@@ -611,6 +621,15 @@ impl Cx {
                     snake(name),
                     if *mutable { "_mut" } else { "" }
                 ));
+                continue;
+            }
+            if matches!(ty, Ty::StrPairVisitor) {
+                has_str_pair_visitor = true;
+                body.push_str("let mut visit_pairs: Vec<(String, String)> = Vec::new();");
+                args.push(
+                    "&mut |k: &str, v: &str| visit_pairs.push((k.to_owned(), v.to_owned()))"
+                        .to_string(),
+                );
                 continue;
             }
             writeln!(
@@ -635,7 +654,9 @@ impl Cx {
             };
             args.push(arg);
         }
-        let mut answer: String = if super::fallible_frame_accessor(m).is_some() {
+        let mut answer: String = if has_str_pair_visitor {
+            "out.put_owned(answer.map(|()| visit_pairs));".into()
+        } else if super::fallible_frame_accessor(m).is_some() {
             "out.put_owned(answer.map(|_| ()));".into()
         } else if m.ret == Ty::Str(super::ty::Str::Static) {
             "unsafe { (&mut *cx).put_static(out,answer,static_ack)?; }".into()
@@ -1003,17 +1024,15 @@ pub fn generate_coverage(root: &std::path::Path) -> Result<String, String> {
 
 fn host_and_coverage(root: &std::path::Path) -> Result<(String, String), String> {
     let generated = crate::sources(root, crate::FillMode::Require)?;
-    let (providers, provider_sources) = crate::capability_providers::generate(root, &[])?;
-    for path in provider_sources {
-        crate::rerun_if_changed(&path.display());
-    }
     let included = [
         ("mod_api_generated.rs", generated.hooks.as_str()),
         ("mod_api_generated_host.rs", generated.host.as_str()),
         ("mod_api_host_areas.rs", generated.areas.as_str()),
-        ("capability_providers_generated.rs", providers.as_str()),
     ];
-    let mut surface = super::surface(root, &included)?;
+    let mut index = crate::index::Index::new(root, &included);
+    let providers = crate::capability_providers::generate_from_index(&mut index)?;
+    index.add_included("capability_providers_generated.rs", providers);
+    let mut surface = super::surface_with_index(root, index, None, None)?;
     if !surface
         .methods
         .iter()

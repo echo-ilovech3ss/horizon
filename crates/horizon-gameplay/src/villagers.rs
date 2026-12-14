@@ -3,6 +3,7 @@
 //! babies, calling iron golems and the prices they ask.
 use crate::{item_areas::ItemAreas, mob_level::MobLevel, villager_level::VillagerLevel};
 use horizon_client::{
+    entities::ItemEntity,
     gossip::{self, GossipType},
     items::{ItemStack, Items},
     mobs::{Mob, Species, spawning, villager, villager_brain},
@@ -59,13 +60,21 @@ pub fn villager_bonemeal<L: VillagerLevel + ?Sized>(l: &mut L, id: u32, pos: Blo
         }
     }
     if grown {
-        villager_brain::bonemeal_grown(m, p.world.game_time);
+        // Vanilla's tick order: the level event, then the repick over the
+        // grown level, then the target and the next work cycle.
+        let now = p.world.game_time;
         l.level_event(horizon_world::level::LevelEvent::LevelEvent {
             id: 1505,
             pos,
             data: 15,
             source: None,
         });
+        let crop = l.bonemeal_pick(id);
+        let Some(i) = l.villager_index(id) else {
+            return;
+        };
+        let p = l.parts();
+        villager_brain::bonemeal_grown(&mut p.mobs[i], now, crop);
     }
 }
 
@@ -119,7 +128,7 @@ pub fn villager_throw<L: VillagerLevel + ?Sized>(
     let k = f64::from(0.3_f32);
     let at = [from.x, eye - k, from.z];
     let d = Vec3::new(to.x - from.x, to.y - from.y, to.z - from.z).normalize();
-    l.spawn_item(stack, at, [d.x * k, d.y * k, d.z * k], 10);
+    l.spawn_item(stack, at, [d.x * k, d.y * k, d.z * k], 10, None);
 }
 
 /// `TradeWithVillager.tick` for one pair: gossip (at most once in 1200
@@ -301,7 +310,11 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
                 || requested.iter().any(|key| key == &**item);
             let fits = villager::ext(m).is_none_or(|x| x.can_add(&e.stack, l.item_max_stack(item)));
             // ItemEntity's eye height is 0.2125.
-            let at = Vec3::new(e.position.x, e.position.y + 0.2125, e.position.z);
+            let at = Vec3::new(
+                e.position.x,
+                e.position.y + ItemEntity::EYE_HEIGHT,
+                e.position.z,
+            );
             if wants && fits && w.line_of_sight(eye, at) {
                 best = Some((d, e.position));
             }

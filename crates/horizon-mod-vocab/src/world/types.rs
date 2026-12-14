@@ -1055,6 +1055,57 @@ pub enum SpawnReason {
     DimensionTravel,
 }
 
+/// How [`LevelRef::spawn_entity`](crate::LevelRef) makes a new entity: what it starts with and
+/// which family of entity it is. Start from [`EntitySpawn::new`] and set the fields wanted.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct EntitySpawn {
+    /// `Entity.setDeltaMovement` before it moves: blocks per tick. Zero by default.
+    pub velocity: [f64; 3],
+    /// Yaw and pitch in degrees (`setYRot`, `setXRot`); `None` keeps the rotation the entity
+    /// type gives a new entity of its own (a mob's random yaw, a general entity's 0 and 0).
+    pub rotation: Option<[f32; 2]>,
+    /// The entity it belongs to, for the families that keep one. No family Horizon spawns
+    /// this way keeps one yet, so a spawn that names an owner answers `None`.
+    pub owner: Option<EntityRef>,
+    /// The family of entity, with what only that family needs.
+    pub body: SpawnBody,
+}
+
+impl EntitySpawn {
+    /// A spawn of `body` at rest: no velocity, the type's own rotation, no owner.
+    pub fn new(body: SpawnBody) -> Self {
+        Self {
+            velocity: [0.0; 3],
+            rotation: None,
+            owner: None,
+            body,
+        }
+    }
+}
+
+/// The family of entity an [`EntitySpawn`] makes. A kind of another family answers `None`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum SpawnBody {
+    /// A thrown item projectile (a snowball, an egg) carrying `item`. Horizon does not make
+    /// these through `spawn_entity` yet: such a spawn answers `None` with nothing spawned.
+    Thrown {
+        /// The item it carries and shows.
+        item: ItemStack,
+    },
+    /// A mob, made as `EntityType.spawn` makes one with `reason` (`LevelRef::spawn_mob`).
+    Living {
+        /// Why it spawns: what `finalize_spawn` is told.
+        reason: SpawnReason,
+    },
+    /// A general entity type a mod declared (`Registrar::declare_general_entity`). It starts
+    /// with no payload bytes; its own state goes into attachments on the returned handle.
+    General,
+}
+
 /// The local difficulty at a spawn (`DifficultyInstance`): what `finalize_spawn` reads and
 /// may change before the mob is finalized.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1679,13 +1730,17 @@ impl SweptEntity {
 
 /// Access vanilla's `Level.random`, so draws come in vanilla's order.
 pub trait LevelRandomHost: LevelHost {
+    /// Whether this is a client's prediction level. Only a server owns
+    /// attachments and exposes the level random stream.
+    fn is_client_side(&self) -> bool {
+        unimplemented!("LevelRandomHost::is_client_side")
+    }
     /// The exact entity named by the current `entity_inside` callback. Returns
     /// `None` on a level host outside that callback. This read does not change
     /// the entity or add any writes to the effect collector.
     fn swept_entity(&self) -> Option<SweptEntity> {
         None
     }
-
     /// The holders' server-owned attachments; `TYPE.get(host, holder)` reads one through it.
     fn attachments(&mut self) -> &mut dyn AttachmentStore {
         unimplemented!("LevelRandomHost::attachments")
@@ -1704,6 +1759,13 @@ pub trait LevelRandomHost: LevelHost {
 
 /// A `LevelReader` with vanilla's `ScheduledTickAccess`. Shape updates cannot write blocks.
 pub trait LevelTicksHost: LevelHost {
+    /// The current game tick of the level, as in `Level.getGameTime`.
+    /// Available during native callbacks that receive a tick-capable host,
+    /// including scheduled block ticks. Returns `None` if the host has no clock.
+    fn game_time(&self) -> Option<i64> {
+        None
+    }
+
     /// Schedule a block tick through `native_schedule_block_tick`.
     fn schedule_block_tick(&mut self, _pos: [i32; 3], _block: BlockKey, _delay: i32) -> bool {
         unimplemented!("LevelTicksHost::schedule_block_tick")
@@ -1815,6 +1877,28 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
         _settings: ExplosionSettings,
     ) -> bool {
         unimplemented!("LevelWriteHost::explode")
+    }
+    /// Tell the neighbours of `pos` that a block changed there, as `LevelRef::update_neighbors`
+    /// does from a server hook: `Neighbours` (`Level.updateNeighborsAt`),
+    /// `NeighboursExcept(direction)` (`updateNeighborsAtExceptFromFacing`: a diode's front) or
+    /// `OutputSignal` (`updateNeighbourForOutputSignal`). `source` is the state whose block
+    /// vanilla passes as the one that changed. The updates run inside this write, in order with
+    /// its own, so a part's `tick_block` can do what `DiodeBlock.updateNeighborsInFront` does.
+    /// False, with nothing done, off an authoritative server, for a position that is not loaded,
+    /// or for an invalid `source`.
+    fn update_neighbors(
+        &mut self,
+        _pos: [i32; 3],
+        _source: BlockState,
+        _update: crate::NeighbourUpdate,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::update_neighbors")
+    }
+    /// Tell the block at `pos` that `source`'s block beside it changed (`Level.neighborChanged`),
+    /// as `LevelRef::neighbor_changed` does: a diode tells the block in front of it this before
+    /// updating that block's neighbours. False as for `update_neighbors`.
+    fn neighbor_changed(&mut self, _pos: [i32; 3], _source: BlockState) -> bool {
+        unimplemented!("LevelWriteHost::neighbor_changed")
     }
 }
 

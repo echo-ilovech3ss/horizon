@@ -68,9 +68,7 @@ impl Game<'_> {
         let rarity = item_tooltip::rarity(stack, &default_rarity);
         Some(HeldName {
             item: stack.item.to_string(),
-            hover_name: item_tooltip::styled_name(stack, || {
-                item_tooltip::name_line(stack, &|key| self.pack.names.display_get(key))
-            }),
+            hover_name: self.styled_stack_name(stack),
             rarity_color: match rarity {
                 "uncommon" => text::YELLOW,
                 "rare" => text::AQUA,
@@ -81,8 +79,14 @@ impl Game<'_> {
         })
     }
     /// The title, action bar and selected-item parts of `Hud.tick`.
+    /// `Hud.tick(pause)` runs `tickAutosaveIndicator` always and the rest
+    /// only when not paused (`Gui.tick` passes `Minecraft.isPaused`, here
+    /// `self.pause`): under a single-player pause screen the title and
+    /// tool-highlight timers freeze.
     pub(super) fn tick_hud(&mut self) {
-        self.titles.tick();
+        if !self.pause {
+            self.titles.tick();
+        }
         self.tick_in_bed_chat();
         // `MinecraftServer.isCurrentlySaving` of single player's server.
         let saving = self
@@ -90,10 +94,12 @@ impl Game<'_> {
             .as_ref()
             .map_or(self.autosaving, |server| server.is_saving());
         self.saving_indicator.tick(saving);
-        let held = self.held_name();
-        self.tool_highlight
-            .tick(held, f64::from(self.settings.notification_display_time));
-        self.tool_highlight.tip = self.highlight_tip();
+        if !self.pause {
+            let held = self.held_name();
+            self.tool_highlight
+                .tick(held, f64::from(self.settings.notification_display_time));
+            self.tool_highlight.tip = self.highlight_tip();
+        }
     }
     /// `IItemExtension.getHighlightTip` of the selected stack, while its name
     /// shows and a part of its item listens.
@@ -120,5 +126,49 @@ impl Game<'_> {
             self.settings.text_background(0.0),
         );
         hud_layout::paint(batch, &self.gui.atlas, &draws);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use horizon_client::{items::ItemStack, text::Text};
+
+    /// `Hud.tick(pause)`: while paused the title/action-bar and
+    /// tool-highlight timers freeze (and a new held item is not picked
+    /// up); unpausing carries them on.
+    #[test]
+    #[ignore = "daily"]
+    fn hud_timers_freeze_while_paused() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.inventory[0] = Some(ItemStack::new("minecraft:stick", 1));
+            game.selected = 0;
+            game.titles.set_overlay(Text::literal("hi"), false);
+            game.tick_hud();
+            assert_eq!(game.titles.overlay_time, 59);
+            assert_eq!(game.tool_highlight.timer, 40);
+            game.inventory[0] = Some(ItemStack::new("minecraft:apple", 1));
+            game.pause = true;
+            game.tick_hud();
+            assert_eq!(game.titles.overlay_time, 59, "the action bar freezes");
+            assert_eq!(game.tool_highlight.timer, 40);
+            assert_eq!(
+                game.tool_highlight
+                    .last
+                    .as_ref()
+                    .map(|last| last.item.as_str()),
+                Some("minecraft:stick"),
+                "the held item is not re-read while paused"
+            );
+            game.pause = false;
+            game.tick_hud();
+            assert_eq!(game.titles.overlay_time, 58);
+            assert_eq!(
+                game.tool_highlight
+                    .last
+                    .as_ref()
+                    .map(|last| last.item.as_str()),
+                Some("minecraft:apple")
+            );
+        });
     }
 }

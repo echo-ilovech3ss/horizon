@@ -12,10 +12,15 @@ pub trait Hooks {
     /// entity-ticking chunks do not tick, and a `entity_tick_pre` that
     /// cancels the row cancels its whole rider subtree. Read and change the
     /// row's data through its attachments (`event.entity` is their holder);
-    /// there is no parallel per-entity state. Told only for general entity
-    /// types: vanilla families tick their own paths (#6509 owns bringing
-    /// them to one join-order walk), so a part attached to `minecraft:zombie`
-    /// hears no tick from this hook. Server-side.
+    /// there is no parallel per-entity state. Also told for each mob of a
+    /// type a mod declared from a vanilla template (a content
+    /// `entity_type` whose `template` is a living mob, #20596): in the mob
+    /// pass, right after the template's own tick and before its
+    /// `entity_tick_post`, as a Java mod's `Entity.tick` override runs after
+    /// `super.tick()`; a mob whose Pre was canceled, or that its own tick
+    /// removed, hears none. Vanilla's own types tick their family paths
+    /// (#6509 owns bringing them to one join-order walk), so a part attached
+    /// to `minecraft:zombie` hears no tick from this hook. Server-side.
     #[hook(
         side = "server",
         contract = "listen",

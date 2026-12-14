@@ -165,7 +165,7 @@ pub(super) fn compile(
 }
 // Only called after validate_batch accepted the shared Wire form.
 fn convert(value: &mod_api::Ingredient) -> Ingredient {
-    Ingredient {
+    Ingredient::new(crate::crafting::IngredientData {
         items: value.items.clone(),
         order: value.order.clone(),
         custom: value.custom.clone(),
@@ -178,7 +178,7 @@ fn convert(value: &mod_api::Ingredient) -> Ingredient {
             .children
             .as_ref()
             .map(|(shape, children)| (shape.clone(), children.iter().map(convert).collect())),
-    }
+    })
 }
 
 // Bound the walk before consulting an untrusted native provider's recursive tree.

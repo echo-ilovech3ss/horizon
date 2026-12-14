@@ -1,7 +1,9 @@
 //! Per-state gameplay facts exported from vanilla's own block-state accessors
 //! (`gameplay-facts.json`), indexed by registry state ID.
 mod decode;
+mod snapshot;
 use crate::Result;
+use horizon_world::level::removal::BreakExperience;
 use horizon_world::{
     level::{Behaviours, GameplayStateSource},
     registry::{BlockRegistry, BlockStateId},
@@ -100,6 +102,20 @@ pub const MAP_COLORS: [u32; 62] = [
     9321518, 2430480, 12398641, 9715553, 6035741, 1474182, 3837580, 5647422, 1356933, 6579300,
     14200723, 8365974,
 ];
+/// `MapColor.getColorFromPackedId` as RGBA bytes (`[r, g, b, a]`), matching vanilla
+/// `MapColor.calculateARGBColor`. The upper 6 bits are the palette ID and the lower 2 bits are
+/// the shade index (180, 220, 255, or 135 out of 255). Palette ID 0 (`MapColor.NONE`) and
+/// undefined IDs decode to transparent black `[0, 0, 0, 0]`.
+pub fn map_color_rgba(packed: u8) -> [u8; 4] {
+    let id = usize::from(packed >> 2);
+    if id == 0 || id >= MAP_COLORS.len() {
+        return [0; 4];
+    }
+    let modifier = [180u32, 220, 255, 135][usize::from(packed & 3)];
+    let col = MAP_COLORS[id];
+    let ch = |s: u32| ((col >> s & 255) * modifier / 255) as u8;
+    [ch(16), ch(8), ch(0), 255]
+}
 /// The 12 edges of the unit cube (outline data predating the export).
 pub fn cube_edges() -> Vec<[f64; 6]> {
     let mut edges = Vec::new();
@@ -302,12 +318,55 @@ pub struct BlockFacts {
     pub woods: HashMap<Arc<str>, Arc<str>>,
     /// The text a new sign of a content block starts with, for the signs that declare it.
     pub sign_texts: HashMap<Arc<str>, SignTextDefaults>,
+    /// The experience each block drops when broken (`spawnAfterBreak`), from its class
+    /// chain and `xpRange`: a content block copying a template carries the template's.
+    pub experience: HashMap<Arc<str>, BreakExperience>,
 }
 impl BlockFacts {
     pub fn load(root: &Path, registry: &BlockRegistry) -> Result<Self> {
         let behaviours: Value =
             horizon_world::json_file::read(&root.join("block-behaviours.json"))?;
         Self::load_with_behaviour_json(root, registry, &behaviours)
+    }
+
+    /// The facts from the game folder's snapshot (`Behaviours::set_cache_dir`)
+    /// when one matches this build, the block sources under `root` and
+    /// `registry`; `None` otherwise, and the caller loads them from the sources.
+    pub fn load_snapshot(root: &Path, registry: &BlockRegistry) -> Option<Self> {
+        snapshot::load_in(
+            horizon_world::level::data::snapshots::dir()?,
+            root,
+            registry,
+        )
+    }
+
+    /// Keep these facts, loaded from `root` and `registry`, for
+    /// [`Self::load_snapshot`]: the copy now, the key, the compression and
+    /// the write on a thread of their own. `stamps_before` is
+    /// `snapshots::source_stamps(root)` taken before the facts were loaded;
+    /// if the sources changed since, nothing is written, so the snapshot's
+    /// key cannot describe other bytes than these facts came from. Without
+    /// a cache folder, or on any error, nothing is written either.
+    pub fn store_snapshot(
+        &self,
+        root: &Path,
+        registry: &'static BlockRegistry,
+        stamps_before: &horizon_world::level::data::snapshots::SourceStamps,
+    ) {
+        if let Some(dir) = horizon_world::level::data::snapshots::dir()
+            && let Err(error) =
+                snapshot::store_in_background(dir, root, registry, self, stamps_before)
+        {
+            log::debug!("block facts snapshot not written: {error}");
+        }
+    }
+
+    /// Block until every background snapshot write from [`Self::store_snapshot`]
+    /// has finished. The game never needs this (a later start either finds the
+    /// snapshot or loads from the sources); a short-lived tool warming the
+    /// cache does, so its exit cannot abandon the write.
+    pub fn wait_for_snapshot_writes() {
+        snapshot::wait_for_writes();
     }
 
     /// Load both tables from one resource root, sharing each JSON decode.
@@ -423,6 +482,26 @@ impl BlockFacts {
                 Some((b["name"].as_str()?, chain.collect()))
             })
             .collect();
+        let experience = behaviours["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                let chain: Vec<&str> = b["class"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let range = &b["fields"]["xpRange"];
+                let uniform = range["minInclusive"]
+                    .as_i64()
+                    .zip(range["maxInclusive"].as_i64())
+                    .map(|(min, max)| (min as i32, max as i32));
+                let constant = range["value"].as_i64().map(|v| v as i32);
+                let kind = BreakExperience::from_behaviour(&chain, uniform, constant)?;
+                Some((Arc::from(b["name"].as_str()?), kind))
+            })
+            .collect();
         let woods = behaviours["blocks"]
             .as_array()
             .into_iter()
@@ -472,40 +551,7 @@ impl BlockFacts {
             }
             let state = registry.state(id).ok_or("missing registry state")?;
             let sound = &entry.sound;
-            let prop = |k: &str| state.properties.get(k).map(String::as_str);
-            let (fluid, fluid_level, fluid_falling) = match state.name.as_str() {
-                "minecraft:water" | "minecraft:lava" => {
-                    let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let kind = if state.name == "minecraft:water" {
-                        Fluid::Water
-                    } else {
-                        Fluid::Lava
-                    };
-                    // LiquidBlock: level 0 is the source; 1..7 flowing; >=8 falling.
-                    if level == 0 {
-                        (kind, 8, false)
-                    } else if level >= 8 {
-                        (kind, 8, true)
-                    } else {
-                        (kind, 8 - level, false)
-                    }
-                }
-                "minecraft:bubble_column"
-                | "minecraft:kelp"
-                | "minecraft:kelp_plant"
-                | "minecraft:seagrass"
-                | "minecraft:tall_seagrass" => (Fluid::Water, 8, false),
-                _ if prop("waterlogged") == Some("true") => (Fluid::Water, 8, false),
-                name if horizon_world::fluid::mod_fluid_named(name).is_some() => {
-                    let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
-                    match level {
-                        0 => (Fluid::Modded, 8, false),
-                        1..=7 => (Fluid::Modded, 8 - level, false),
-                        _ => (Fluid::Modded, 8, true),
-                    }
-                }
-                _ => (Fluid::None, 0, false),
-            };
+            let (fluid, fluid_level, fluid_falling) = fluid_of(state);
             let air = matches!(
                 state.name.as_str(),
                 "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
@@ -573,7 +619,7 @@ impl BlockFacts {
                 fluid,
                 fluid_level,
                 fluid_falling,
-                waterlogged: prop("waterlogged") == Some("true"),
+                waterlogged: is_waterlogged(state),
                 random_offset: entry.offset,
                 outline_offset: entry.outline_offset.unwrap_or(entry.offset),
                 legacy_solid: behaviour_states[index][1].as_u64().unwrap_or(0) & 1 != 0,
@@ -593,6 +639,7 @@ impl BlockFacts {
                     .ok_or("missing air")?,
                 woods,
                 sign_texts,
+                experience,
             },
             extra,
         ))
@@ -609,6 +656,10 @@ impl BlockFacts {
     pub fn wood_type(&self, block: &str) -> Option<&str> {
         self.woods.get(block).map(|wood| &**wood)
     }
+    /// What `block` drops as experience when broken, if anything.
+    pub fn experience(&self, block: &str) -> Option<BreakExperience> {
+        self.experience.get(block).copied()
+    }
     /// A content sign's default text, when it declares one.
     pub fn sign_text(&self, block: &str) -> Option<SignTextDefaults> {
         self.sign_texts.get(block).copied()
@@ -619,6 +670,49 @@ impl BlockFacts {
             "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
         )
     }
+}
+
+/// A state's fluid, its amount and whether it falls. Read from the state
+/// and the mod fluids registered now, never kept in the facts snapshot.
+fn fluid_of(state: &horizon_world::chunk::BlockState) -> (Fluid, u8, bool) {
+    let prop = |k: &str| state.properties.get(k).map(String::as_str);
+    match state.name.as_str() {
+        "minecraft:water" | "minecraft:lava" => {
+            let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let kind = if state.name == "minecraft:water" {
+                Fluid::Water
+            } else {
+                Fluid::Lava
+            };
+            // LiquidBlock: level 0 is the source; 1..7 flowing; >=8 falling.
+            if level == 0 {
+                (kind, 8, false)
+            } else if level >= 8 {
+                (kind, 8, true)
+            } else {
+                (kind, 8 - level, false)
+            }
+        }
+        "minecraft:bubble_column"
+        | "minecraft:kelp"
+        | "minecraft:kelp_plant"
+        | "minecraft:seagrass"
+        | "minecraft:tall_seagrass" => (Fluid::Water, 8, false),
+        _ if prop("waterlogged") == Some("true") => (Fluid::Water, 8, false),
+        name if horizon_world::fluid::mod_fluid_named(name).is_some() => {
+            let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
+            match level {
+                0 => (Fluid::Modded, 8, false),
+                1..=7 => (Fluid::Modded, 8 - level, false),
+                _ => (Fluid::Modded, 8, true),
+            }
+        }
+        _ => (Fluid::None, 0, false),
+    }
+}
+
+fn is_waterlogged(state: &horizon_world::chunk::BlockState) -> bool {
+    state.properties.get("waterlogged").map(String::as_str) == Some("true")
 }
 
 impl GameplayStateSource for decode::Entry<'_> {
@@ -670,6 +764,40 @@ impl GameplayStateSource for decode::Entry<'_> {
             "break" => self.sound.r#break.id.as_deref().unwrap_or(""),
             "fall" => self.sound.fall.id.as_deref().unwrap_or(""),
             _ => "",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_color_rgba;
+
+    #[test]
+    fn map_color_rgba_decodes_palette_and_shades() {
+        // Palette ID 0 (MapColor.NONE): transparent black for all four shades.
+        for shade in 0..4u8 {
+            assert_eq!(map_color_rgba(shade), [0, 0, 0, 0]);
+        }
+        // Palette ID 1 (MapColor.GRASS, 0x7FB238 = 127, 178, 56).
+        assert_eq!(map_color_rgba(1 << 2), [89, 125, 39, 255]);
+        assert_eq!(map_color_rgba((1 << 2) | 1), [109, 153, 48, 255]);
+        assert_eq!(map_color_rgba((1 << 2) | 2), [127, 178, 56, 255]);
+        assert_eq!(map_color_rgba((1 << 2) | 3), [67, 94, 29, 255]);
+        // Palette ID 12 (MapColor.WATER, 0x4040FF = 64, 64, 255).
+        assert_eq!(map_color_rgba(12 << 2), [45, 45, 180, 255]);
+        assert_eq!(map_color_rgba((12 << 2) | 1), [55, 55, 220, 255]);
+        assert_eq!(map_color_rgba((12 << 2) | 2), [64, 64, 255, 255]);
+        assert_eq!(map_color_rgba((12 << 2) | 3), [33, 33, 135, 255]);
+        // Palette ID 61 (MapColor.GLOW_LICHEN, last defined entry, 0x7FA796 = 127, 167, 150).
+        assert_eq!(map_color_rgba(61 << 2), [89, 117, 105, 255]);
+        assert_eq!(map_color_rgba((61 << 2) | 1), [109, 144, 129, 255]);
+        assert_eq!(map_color_rgba((61 << 2) | 2), [127, 167, 150, 255]);
+        assert_eq!(map_color_rgba((61 << 2) | 3), [67, 88, 79, 255]);
+        // Reserved/undefined palette IDs 62 and 63: transparent black for all four shades.
+        for id in [62u8, 63u8] {
+            for shade in 0..4u8 {
+                assert_eq!(map_color_rgba((id << 2) | shade), [0, 0, 0, 0]);
+            }
         }
     }
 }

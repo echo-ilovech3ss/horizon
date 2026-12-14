@@ -107,7 +107,7 @@ mod command_exploration_map_tests {
         assert_eq!(
             (
                 item_id,
-                game.maps.data.contains_key(&0),
+                game.maps.data.contains_key(0),
                 game.maps.last_id,
                 headers,
                 counter.and_then(|t| t.get("data").and_then(|d| d.get("map")).cloned()),
@@ -223,6 +223,30 @@ mod added_preservation_tests {
         assert!(game.maps.data.is_empty());
         assert!(game.maps.last_id.is_none());
         assert_eq!(game.world.game_time, 0);
+    }
+
+    /// `ExplorationMapFunction.run` with no structure found returns the
+    /// stack unchanged: a pending map a held-map tick cannot place stays
+    /// in the inventory (its pending marker spent, so it is not searched
+    /// again), instead of the slot being cleared.
+    #[test]
+    #[ignore = "daily"]
+    fn a_failed_exploration_search_keeps_the_carried_map() {
+        let mut game_resources = None;
+        let mut game = game("map-tick-failed-search", &mut game_resources);
+        game.inventory[0] = Some(pending());
+        assert!(structure_blocks::has_pending_map(
+            game.inventory[0].as_ref().unwrap()
+        ));
+        game.tick_maps();
+        let kept = game.inventory[0].as_ref().expect("the map stays carried");
+        assert_eq!(&*kept.item, "minecraft:map");
+        assert_eq!(kept.count, 1);
+        assert!(
+            !structure_blocks::has_pending_map(kept),
+            "the failed search is not retried every tick"
+        );
+        assert!(game.maps.data.is_empty());
     }
 
     #[test]

@@ -8,6 +8,16 @@ use crate::{
 };
 use horizon_world::native_load_context::LoopContext;
 
+/// A cook a furnace finished this tick, before `AbstractFurnaceBlockEntity.burn` makes its
+/// result ([`FurnaceCooking::tick_to_burn`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cooked {
+    /// The recipe's id, as `RecipesUsed` keys it.
+    pub recipe: String,
+    /// What the recipe's `assemble` made.
+    pub result: ItemStack,
+}
+
 /// The furnace methods that read the recipes.
 pub trait FurnaceCooking {
     /// `AbstractFurnaceBlockEntity.setItem` on the input slot: anything but
@@ -39,6 +49,36 @@ pub trait FurnaceCooking {
         drops: &mut Vec<ItemStack>,
         remainder: &dyn Fn(&ItemStack) -> Option<ItemStack>,
     ) -> Option<bool>;
+    /// [`FurnaceCooking::tick`] up to `AbstractFurnaceBlockEntity.burn`: a cook that
+    /// finished is handed back instead of made, its timer already reset and its input
+    /// still in the slot, for [`FurnaceCooking::burn`] to make once the caller has settled
+    /// the result. Nothing in the tick after `burn` reads the slots, so the two together
+    /// are the tick.
+    fn tick_to_burn(
+        &mut self,
+        context: &LoopContext,
+        recipes: &Recipes,
+        items: &Items,
+        providers: &Providers,
+        drops: &mut Vec<ItemStack>,
+        remainder: &dyn Fn(&ItemStack) -> Option<ItemStack>,
+    ) -> (Option<bool>, Option<Cooked>);
+    /// `AbstractFurnaceBlockEntity.burn` and `setRecipeUsed` of a finished cook: `result`
+    /// goes into the empty output slot or onto the stack there, `recipe` is counted, a wet
+    /// sponge fills the bucket in the fuel slot and the input loses one. `None`, or a
+    /// result the output can't take (`canBurn`: another item or other components, or —
+    /// onto a stack there, or into the empty slot when `replaced`, a mod changed the
+    /// recipe's result — past the item's stack size), makes nothing, as the tick does with
+    /// an empty result: the input stays and the recipe isn't counted. Vanilla's `canBurn`
+    /// takes the recipe's own result of any count into an empty slot, so only a replaced
+    /// one is turned away there. Whether the result was made.
+    fn burn(
+        &mut self,
+        items: &Items,
+        recipe: String,
+        result: Option<ItemStack>,
+        replaced: bool,
+    ) -> bool;
     fn idle(&self) -> bool;
 }
 impl FurnaceCooking for Furnace {
@@ -85,6 +125,22 @@ impl FurnaceCooking for Furnace {
         drops: &mut Vec<ItemStack>,
         remainder: &dyn Fn(&ItemStack) -> Option<ItemStack>,
     ) -> Option<bool> {
+        let (lit, cooked) = self.tick_to_burn(context, recipes, items, providers, drops, remainder);
+        if let Some(Cooked { recipe, result }) = cooked {
+            self.burn(items, recipe, Some(result), false);
+        }
+        lit
+    }
+    fn tick_to_burn(
+        &mut self,
+        context: &LoopContext,
+        recipes: &Recipes,
+        items: &Items,
+        providers: &Providers,
+        drops: &mut Vec<ItemStack>,
+        remainder: &dyn Fn(&ItemStack) -> Option<ItemStack>,
+    ) -> (Option<bool>, Option<Cooked>) {
+        let mut cooked = None;
         let was_lit = self.lit_remaining > 0;
         let mut lit = false;
         if self.lit_remaining > 0 {
@@ -144,32 +200,10 @@ impl FurnaceCooking for Furnace {
                             if self.cooking_timer >= self.cooking_total {
                                 self.cooking_timer = 0;
                                 self.cooking_total = total_time(recipe.time, self.speed);
-                                match &mut self.items[2] {
-                                    Some(out) => out.count += recipe.result.count,
-                                    None => self.items[2] = Some(recipe.result.clone()),
-                                }
-                                *self
-                                    .recipes_used
-                                    .entry(recipe_used_key(&recipe.id))
-                                    .or_insert(0) += 1;
-                                // AbstractFurnaceBlockEntity.burn: drying a wet sponge fills
-                                // the bucket in the fuel slot.
-                                if self.items[0]
-                                    .as_ref()
-                                    .is_some_and(|i| &*i.item == "minecraft:wet_sponge")
-                                    && self.items[1]
-                                        .as_ref()
-                                        .is_some_and(|f| &*f.item == "minecraft:bucket")
-                                {
-                                    self.items[1] =
-                                        Some(ItemStack::new("minecraft:water_bucket", 1));
-                                }
-                                if let Some(i) = self.items[0].as_mut() {
-                                    i.count -= 1;
-                                    if i.count == 0 {
-                                        self.items[0] = None;
-                                    }
-                                }
+                                cooked = Some(Cooked {
+                                    recipe: recipe_used_key(&recipe.id),
+                                    result: recipe.result.clone(),
+                                });
                             }
                         } else {
                             self.cooking_timer = 0;
@@ -185,7 +219,52 @@ impl FurnaceCooking for Furnace {
             // Vanilla Mth.clamp is min(max(v, 0), max): saturates at a negative total instead of panicking.
             self.cooking_timer = (self.cooking_timer - 2).max(0).min(self.cooking_total);
         }
-        (was_lit != lit).then_some(lit)
+        ((was_lit != lit).then_some(lit), cooked)
+    }
+    fn burn(
+        &mut self,
+        items: &Items,
+        recipe: String,
+        result: Option<ItemStack>,
+        replaced: bool,
+    ) -> bool {
+        let Some(result) = result else {
+            return false;
+        };
+        let max = items.get(&result.item).map_or(64, |i| i.max_stack);
+        let can_burn = result.count > 0
+            && match &self.items[2] {
+                None => !replaced || result.count <= max,
+                Some(out) => {
+                    out.same_item_same_components(&result) && out.count + result.count <= max
+                }
+            };
+        if !can_burn {
+            return false;
+        }
+        match &mut self.items[2] {
+            Some(out) => out.count += result.count,
+            None => self.items[2] = Some(result),
+        }
+        *self.recipes_used.entry(recipe).or_insert(0) += 1;
+        // AbstractFurnaceBlockEntity.burn: drying a wet sponge fills
+        // the bucket in the fuel slot.
+        if self.items[0]
+            .as_ref()
+            .is_some_and(|i| &*i.item == "minecraft:wet_sponge")
+            && self.items[1]
+                .as_ref()
+                .is_some_and(|f| &*f.item == "minecraft:bucket")
+        {
+            self.items[1] = Some(ItemStack::new("minecraft:water_bucket", 1));
+        }
+        if let Some(i) = self.items[0].as_mut() {
+            i.count -= 1;
+            if i.count == 0 {
+                self.items[0] = None;
+            }
+        }
+        true
     }
     fn idle(&self) -> bool {
         self.lit_remaining <= 0
@@ -524,6 +603,232 @@ mod tests {
         let (furnace, drops) = burn("test:coal", 2);
         assert_eq!(fuel_slot(&furnace), Some(("test:coal", 1)));
         assert!(drops.is_empty());
+    }
+
+    /// The stack's patched `minecraft:cooking_fuel` governs ignition: an added component
+    /// burns a non-fuel item for the patched time at the patched speed, a replaced one
+    /// overrides the type default (also when refuelling while lit), and a removed one
+    /// leaves a fuel item unable to light the furnace.
+    #[test]
+    fn stack_patched_cooking_fuel_governs_ignition() {
+        use horizon_core::nbt::Tag;
+        let (items, recipes, providers) = data("patched-fuel");
+        let context = crate::test_resources::server_loop_context();
+        let patched = |id: &str, burn: i32, speed: f32, count: u32| {
+            let mut stack = ItemStack::new(id, count);
+            stack.data_mut().set_loot_component(
+                "minecraft:cooking_fuel",
+                &Some(Tag::compound([
+                    ("burn_time", Tag::Int(burn)),
+                    ("speed_multiplier", Tag::Float(speed.to_bits())),
+                ])),
+            );
+            stack
+        };
+        let furnace = |fuel: ItemStack, lit_remaining: i32, lit_total: i32, timer: i32| Furnace {
+            kind: FurnaceKind::Furnace,
+            items: [Some(ItemStack::new("test:ore", 1)), Some(fuel), None],
+            lit_remaining,
+            lit_total,
+            cooking_timer: timer,
+            cooking_total: 200,
+            speed: 1.0,
+            recipes_used: HashMap::new(),
+        };
+        let tick = |f: &mut Furnace| {
+            f.tick(
+                context,
+                &recipes,
+                &items,
+                &providers,
+                &mut Vec::new(),
+                &|s| crate::crafting::CraftingRemainder::crafting_remainder(&items, s),
+            )
+        };
+        // Added on `test:husk`, which carries no fuel of its own: 20 ticks at 4x speed.
+        let mut f = furnace(patched("test:husk", 20, 4.0, 1), 0, 0, 0);
+        assert_eq!(tick(&mut f), Some(true));
+        assert_eq!((f.lit_total, f.lit_remaining), (20, 20));
+        assert_eq!(f.cooking_total, 50);
+        assert!(f.items[1].is_none(), "the patched fuel was consumed");
+        // Replaced on `test:coal` (default 200): the patch's 7 wins.
+        let mut f = furnace(patched("test:coal", 7, 1.0, 1), 0, 0, 0);
+        assert_eq!(tick(&mut f), Some(true));
+        assert_eq!(f.lit_total, 7);
+        assert!(f.items[1].is_none());
+        // Removed from `test:coal`: no fuel, no light, the stack stays.
+        let mut stripped = ItemStack::new("test:coal", 1);
+        stripped.data_mut().set_other(
+            "!minecraft:cooking_fuel",
+            Some(Tag::Compound(Default::default())),
+        );
+        let mut f = furnace(stripped, 0, 0, 0);
+        assert_eq!(tick(&mut f), None);
+        assert_eq!((f.lit_remaining, f.lit_total, f.cooking_timer), (0, 0, 0));
+        assert_eq!(f.items[1].as_ref().map(|s| s.count), Some(1));
+        // Refuelling while lit takes the patched duration too, and stays lit.
+        let mut f = furnace(patched("test:coal", 7, 1.0, 2), 1, 1600, 10);
+        assert_eq!(
+            tick(&mut f),
+            None,
+            "lit before and after: no block-state change"
+        );
+        assert_eq!(f.lit_total, 7);
+        assert_eq!(
+            f.items[1].as_ref().map(|s| s.count),
+            Some(1),
+            "one fuel spent"
+        );
+    }
+
+    /// A non-finite patched `speed_multiplier` is still fuel, and the cook time
+    /// follows vanilla's `speed > 0` gate: NaN leaves the full cook time, while
+    /// +Infinity brings it to zero so the first lit tick already smelts.
+    #[test]
+    fn non_finite_speed_multiplier_matches_vanilla_cook_time() {
+        use horizon_core::nbt::Tag;
+        let (items, recipes, providers) = data("nonfinite-fuel");
+        let context = crate::test_resources::server_loop_context();
+        let patched = |speed: Tag| {
+            let mut stack = ItemStack::new("test:husk", 1);
+            stack.data_mut().set_loot_component(
+                "minecraft:cooking_fuel",
+                &Some(Tag::compound([
+                    ("burn_time", Tag::Int(20)),
+                    ("speed_multiplier", speed),
+                ])),
+            );
+            stack
+        };
+        let furnace = |fuel: ItemStack| Furnace {
+            kind: FurnaceKind::Furnace,
+            items: [Some(ItemStack::new("test:ore", 1)), Some(fuel), None],
+            lit_remaining: 0,
+            lit_total: 0,
+            cooking_timer: 0,
+            cooking_total: 200,
+            speed: 1.0,
+            recipes_used: HashMap::new(),
+        };
+        let tick = |f: &mut Furnace| {
+            f.tick(
+                context,
+                &recipes,
+                &items,
+                &providers,
+                &mut Vec::new(),
+                &|s| crate::crafting::CraftingRemainder::crafting_remainder(&items, s),
+            )
+        };
+        let mut f = furnace(patched(Tag::Float(f32::NAN.to_bits())));
+        assert_eq!(tick(&mut f), Some(true), "NaN speed still burns");
+        assert_eq!((f.lit_total, f.cooking_total), (20, 200));
+        assert!(f.items[2].is_none(), "nothing smelted yet");
+        let mut f = furnace(patched(Tag::Float(f32::INFINITY.to_bits())));
+        assert_eq!(tick(&mut f), Some(true));
+        assert_eq!(
+            f.items[2].as_ref().map(|s| (&*s.item, s.count)),
+            Some(("test:ingot", 1)),
+            "+Infinity speed smelts on the first lit tick"
+        );
+        assert!(f.items[0].is_none(), "the input was used up");
+    }
+
+    /// `tick_to_burn` stops where `AbstractFurnaceBlockEntity.burn` makes the result: the
+    /// finished cook comes back with its recipe and result, nothing made yet. `burn` then
+    /// makes the result the caller settled on (a mod's, through `prepare_block_craft`). No
+    /// result, or one the output can't take, makes nothing: the input stays and the recipe
+    /// isn't counted, as the tick does with an empty result.
+    #[test]
+    fn a_finished_cook_waits_for_burn_which_makes_the_settled_result() {
+        let (items, recipes, providers) = data("settled-result");
+        let finishing = |output: Option<ItemStack>| Furnace {
+            kind: FurnaceKind::Furnace,
+            items: [Some(ItemStack::new("test:ore", 2)), None, output],
+            lit_remaining: 20,
+            lit_total: 200,
+            cooking_timer: 199,
+            cooking_total: 200,
+            speed: 1.0,
+            recipes_used: HashMap::new(),
+        };
+        let mut ready = finishing(None);
+        let (lit, cooked) = ready.tick_to_burn(
+            crate::test_resources::server_loop_context(),
+            &recipes,
+            &items,
+            &providers,
+            &mut Vec::new(),
+            &|s| crate::crafting::CraftingRemainder::crafting_remainder(&items, s),
+        );
+        assert_eq!(lit, None);
+        let cooked = cooked.expect("the cook finished this tick");
+        assert_eq!(cooked.recipe, "minecraft:test_ingot");
+        assert_eq!(
+            (&*cooked.result.item, cooked.result.count),
+            ("test:ingot", 1)
+        );
+        assert_eq!(ready.items[0].as_ref().map(|s| s.count), Some(2));
+        assert!(ready.items[2].is_none());
+        assert_eq!((ready.cooking_timer, ready.cooking_total), (0, 200));
+        assert!(ready.recipes_used.is_empty());
+
+        // Taken away: nothing changes.
+        let mut kept = ready.clone();
+        assert!(!kept.burn(&items, cooked.recipe.clone(), None, true));
+        assert_eq!(format!("{kept:?}"), format!("{ready:?}"));
+
+        // Replaced: three ingots in the empty output, one ore used, the recipe counted.
+        let mut made = ready.clone();
+        assert!(made.burn(
+            &items,
+            cooked.recipe.clone(),
+            Some(ItemStack::new("test:ingot", 3)),
+            true
+        ));
+        assert_eq!(made.items[0].as_ref().map(|s| s.count), Some(1));
+        assert_eq!(
+            made.items[2].as_ref().map(|s| (&*s.item, s.count)),
+            Some(("test:ingot", 3))
+        );
+        assert_eq!(made.recipes_used.get("minecraft:test_ingot"), Some(&1));
+
+        // The recipe's own oversized result into the empty output is made, as vanilla
+        // `canBurn` takes it; only a replaced one is turned away there (below).
+        let mut oversized = ready.clone();
+        assert!(oversized.burn(
+            &items,
+            cooked.recipe.clone(),
+            Some(ItemStack::new("test:ingot", 65)),
+            false
+        ));
+        assert_eq!(
+            oversized.items[2].as_ref().map(|s| (&*s.item, s.count)),
+            Some(("test:ingot", 65))
+        );
+        assert_eq!(oversized.items[0].as_ref().map(|s| s.count), Some(1));
+        assert_eq!(oversized.recipes_used.get("minecraft:test_ingot"), Some(&1));
+
+        // `canBurn` on the settled result: another item on the ingots, or more ingots than
+        // the stack holds (on top of others or, replaced, into the empty output), is not made.
+        for (output, result) in [
+            (
+                Some(ItemStack::new("test:ingot", 1)),
+                ItemStack::new("test:husk", 1),
+            ),
+            (
+                Some(ItemStack::new("test:ingot", 62)),
+                ItemStack::new("test:ingot", 3),
+            ),
+            (None, ItemStack::new("test:ingot", 65)),
+        ] {
+            let mut full = finishing(output.clone());
+            full.cooking_timer = 0;
+            assert!(!full.burn(&items, cooked.recipe.clone(), Some(result), true));
+            assert_eq!(full.items[0].as_ref().map(|s| s.count), Some(2));
+            assert_eq!(full.items[2], output);
+            assert!(full.recipes_used.is_empty());
+        }
     }
 }
 

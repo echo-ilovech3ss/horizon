@@ -21,6 +21,7 @@ mod fluid_container;
 mod foreign;
 mod mod_properties;
 mod special;
+mod static_mask;
 pub use fluid_container::{FluidAppearance, FluidContainer, FluidContainerTextures};
 pub use mod_properties::{
     SpecialModelSlot, is_item_model_type, is_mod_id, is_range_property, is_select_property,
@@ -29,6 +30,7 @@ pub use mod_properties::{
     register_tint_sources, special_model_slot,
 };
 pub use special::{SpecialKind, SpecialModel};
+pub use static_mask::StaticComponentMask;
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
@@ -325,7 +327,7 @@ fn non_negative(v: &Value) -> Result<i32> {
     }
     Ok(i)
 }
-/// `ExtraCodecs.RGB_COLOR_CODEC`: an int, or three floats in 0..1.
+/// `ExtraCodecs.RGB_COLOR_CODEC`: an int (kept raw), or three floats in 0..1 (opaque).
 fn rgb(v: &Value) -> Result<i32> {
     if v.is_array() {
         let [r, g, b] = vector::<3>(v)?;
@@ -476,24 +478,6 @@ pub struct SwitchCase {
 }
 
 impl ItemModelNode {
-    /// Whether this node tree always resolves to the exact same layers, transforms, and tints
-    /// for a plain stack (no component patch) regardless of [`Context`] (owner, level, display
-    /// context, seed, count) or [`ItemEnv`] callbacks.
-    pub fn is_static_without_components(&self) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::Model(leaf) => leaf.tints.iter().all(TintSource::is_constant),
-            Self::Composite { models, .. } => models.iter().all(Self::is_static_without_components),
-            Self::Condition { .. }
-            | Self::Select { .. }
-            | Self::RangeDispatch { .. }
-            | Self::Special { .. }
-            | Self::RegisteredSpecial { .. }
-            | Self::FluidContainer(_)
-            | Self::BundleSelectedItem
-            | Self::Registered { .. } => false,
-        }
-    }
     pub fn decode(v: &Value) -> Result<Self> {
         let m = object(v)?;
         let kind = ident(required(m, "type")?)?;
@@ -1068,7 +1052,7 @@ impl NumericProperty {
 
 /// The item components a stack carries: a prototype plus an explicit patch
 /// (`None` removes a prototype component).
-pub type Components = BTreeMap<String, Value>;
+pub type Components = serde_json::Map<String, Value>;
 
 /// A stack's components read in place: its patch first, then its item's defaults. Reading one copies
 /// nothing, where [`ItemModels::components`] clones the defaults for a stack with a patch (an enchanted
@@ -1367,15 +1351,22 @@ pub struct ResolvedItem {
 #[derive(Default)]
 pub struct ItemModels {
     pub definitions: BTreeMap<String, ClientItem>,
-    pub prototypes: Arc<BTreeMap<String, Components>>,
+    pub prototypes: Arc<BTreeMap<String, Value>>,
 }
 
 impl ItemModels {
+    fn prototype(&self, item: &str) -> &Components {
+        static NONE: std::sync::LazyLock<Components> = std::sync::LazyLock::new(Components::new);
+        self.prototypes
+            .get(item)
+            .and_then(Value::as_object)
+            .unwrap_or(&NONE)
+    }
+
     /// The stack's components: its item's defaults with the stack's patch on top. A stack
     /// with no patch (most stacks a screen draws) borrows the defaults instead of copying them.
     pub fn components(&self, stack: &StackView) -> std::borrow::Cow<'_, Components> {
-        static NONE: Components = BTreeMap::new();
-        let prototype = self.prototypes.get(&stack.item).unwrap_or(&NONE);
+        let prototype = self.prototype(&stack.item);
         if stack.patch.is_empty() {
             return std::borrow::Cow::Borrowed(prototype);
         }
@@ -1383,9 +1374,8 @@ impl ItemModels {
     }
     /// The stack's components, read in place (see [`ComponentsView`]).
     pub fn components_view<'a>(&'a self, stack: &'a StackView) -> ComponentsView<'a> {
-        static NONE: Components = BTreeMap::new();
         ComponentsView {
-            prototype: self.prototypes.get(&stack.item).unwrap_or(&NONE),
+            prototype: self.prototype(&stack.item),
             patch: &stack.patch,
         }
     }
@@ -1435,7 +1425,7 @@ impl ItemModels {
         if item == "minecraft:air" {
             return None;
         }
-        let prototype = self.prototypes.get(item)?;
+        let prototype = self.prototypes.get(item)?.as_object()?;
         if prototype_has_foil(item, prototype) {
             return None;
         }

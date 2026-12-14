@@ -1076,10 +1076,15 @@ const SECTOR_EDGE: f32 = 0.414_213_57;
 /// The movement keys (forward, backward, left, right) a move vector (`[left, forward]`) holds: the
 /// one of the 8 headings it is nearest, so it is at most 22.5 degrees off. An edge goes to the
 /// straight heading.
-pub fn eight_direction_keys([left, forward]: [f32; 2]) -> [bool; 4] {
-    if length([left, forward]) < KEY_TILT {
+pub fn eight_direction_keys(v: [f32; 2]) -> [bool; 4] {
+    if length(v) < KEY_TILT {
         return [false; 4];
     }
+    sector_keys(v)
+}
+
+/// The keys of the one of the 8 headings `[left, forward]` is nearest, whatever its tilt.
+fn sector_keys([left, forward]: [f32; 2]) -> [bool; 4] {
     let along = forward.abs() > SECTOR_EDGE * left.abs();
     let across = left.abs() > SECTOR_EDGE * forward.abs();
     [
@@ -1088,6 +1093,46 @@ pub fn eight_direction_keys([left, forward]: [f32; 2]) -> [bool; 4] {
         across && left > 0.0,
         across && left < 0.0,
     ]
+}
+
+/// How far below [`KEY_TILT`] a stick already holding keys keeps them, so a tilt resting near it
+/// doesn't pulse between standing still and full speed.
+const KEY_TILT_MARGIN: f32 = 0.05;
+/// cos(25.5 degrees): how far off a heading a stick keeps that heading's keys, the 22.5 degrees to
+/// its sector's edge and a margin of 3, so a stick resting on an edge doesn't flicker a key (two
+/// rising edges of forward are vanilla's double-tap sprint, `sprint.rs`).
+const SECTOR_KEEP_COS: f32 = 0.902_585_3;
+
+/// [`eight_direction_keys`] for a stick that held `previous` last tick (`[false; 4]` from rest):
+/// within the margins above it keeps them, so a stick resting on a threshold or a sector's edge
+/// doesn't flicker a key. A held stick lets go only under the lower tilt, also when it turns into
+/// another sector, so a light turn never drops every key for a tick (and then presses forward
+/// again, a double-tap).
+pub fn eight_direction_keys_held(v: [f32; 2], previous: [bool; 4]) -> [bool; 4] {
+    let tilt = length(v);
+    if previous == [false; 4] {
+        return eight_direction_keys(v);
+    }
+    if tilt < KEY_TILT - KEY_TILT_MARGIN {
+        return [false; 4];
+    }
+    let Some(heading) = heading(previous) else {
+        return eight_direction_keys(v);
+    };
+    let along = (v[0] * heading[0] + v[1] * heading[1]) / tilt;
+    if along >= SECTOR_KEEP_COS {
+        return previous;
+    }
+    // Past the margin in angle: the keys of the sector it is in.
+    sector_keys(v)
+}
+
+/// The unit move vector (`[left, forward]`) of the heading movement keys hold, as
+/// `KeyboardInput` turns them into one; none when they cancel out.
+pub fn heading([forward, backward, left, right]: [bool; 4]) -> Option<[f32; 2]> {
+    let v = crate::input::keyboard_direction(forward, backward, left, right);
+    let len = length(v);
+    (len > 0.0).then(|| [v[0] / len, v[1] / len])
 }
 
 /// A radial deadzone: inside it the stick is centred; beyond it the rest of
@@ -1652,6 +1697,7 @@ impl From<crate::input_source::Feedback> for Rumble {
     fn from(event: crate::input_source::Feedback) -> Self {
         use crate::input_source::Feedback;
         match event {
+            Feedback::Hurt(amount) => Rumble::Hurt(amount),
             Feedback::BlockBroken => Rumble::BlockBroken,
             Feedback::Explosion { distance, radius } => Rumble::Explosion { distance, radius },
             Feedback::Totem => Rumble::Totem,
@@ -1713,22 +1759,22 @@ impl Rumble {
             Rumble::Hurt(amount) if amount > 0.0 => Some(Pulse {
                 // A hit is felt everywhere the pad can buzz: both handles and both trigger
                 // motors together. The handles lead, so the trigger motors can't mask them.
-                strong: (0.7 + 0.03 * amount).min(0.9),
-                weak: (0.6 + 0.03 * amount).min(0.8),
+                strong: 1.0,
+                weak: 1.0,
                 triggers: [0.65, 0.65],
-                millis: (200.0 + 20.0 * amount).min(450.0) as u32,
+                millis: (350.0 + 20.0 * amount).min(600.0) as u32,
             }),
             Rumble::Hurt(_) => None,
             // Attack is the right trigger by default, but both thumbs are on the pad: the broken
-            // block buzzes all four motors. The grips use the level and length a hit's first step
-            // proved felt (0.7 / 0.6 for 120 ms): 35% for 100 ms sat below what the grip motors
-            // answer, so only the triggers buzzed. The triggers stay at 35%, where they are light
-            // and answer at once. One fixed level, so every block feels the same.
+            // block buzzes all four motors. A wired Xbox pad proved that 120 ms can end while its
+            // grips are still spinning up, making identical writes feel random. Hold one fixed,
+            // moderate level for 250 ms so every motor reaches a perceptible speed and every block
+            // feels the same.
             Rumble::BlockBroken => Some(Pulse {
-                strong: 0.6,
-                weak: 0.6,
-                triggers: [0.35, 0.35],
-                millis: 120,
+                strong: 0.7,
+                weak: 0.65,
+                triggers: [0.45, 0.45],
+                millis: 250,
             }),
             Rumble::Explosion { distance, radius } => {
                 // Felt up to four times the blast radius, fading with distance.
@@ -2385,6 +2431,83 @@ bind_key.hotbar.2:north
         );
     }
 
+    /// A stick `degrees` from forward, towards the left.
+    fn at(degrees: f32, tilt: f32) -> [f32; 2] {
+        let (s, c) = degrees.to_radians().sin_cos();
+        [tilt * s, tilt * c]
+    }
+
+    #[test]
+    fn a_stick_resting_on_a_sector_edge_or_the_key_tilt_keeps_its_keys() {
+        // Each edge from either side: 2 degrees across it the keys stay, 4 across they change.
+        for edge in (0..8).map(|i| 22.5 + 45.0 * i as f32) {
+            for side in [-1.0, 1.0] {
+                let start = eight_direction_keys(at(edge + side * 10.0, 1.0));
+                assert_eq!(
+                    eight_direction_keys_held(at(edge - side * 2.0, 1.0), start),
+                    start,
+                    "{edge} from {side}"
+                );
+                assert_ne!(
+                    eight_direction_keys_held(at(edge - side * 4.0, 1.0), start),
+                    start,
+                    "{edge} from {side}"
+                );
+            }
+        }
+        // Around the tilt that starts walking: on at 0.31, kept at 0.29, off at 0.24.
+        let walking = eight_direction_keys_held(at(0.0, 0.31), [false; 4]);
+        assert_eq!(walking, [true, false, false, false]);
+        assert_eq!(eight_direction_keys_held(at(0.0, 0.29), walking), walking);
+        assert_eq!(
+            eight_direction_keys_held(at(0.0, 0.24), walking),
+            [false; 4]
+        );
+        assert_eq!(
+            eight_direction_keys_held(at(0.0, 0.29), [false; 4]),
+            [false; 4]
+        );
+    }
+
+    #[test]
+    fn a_diagonal_tilt_past_the_key_tilt_holds_both_keys() {
+        // Per axis each part of 0.41 at 45 degrees is 0.29, under 0.3: it used to stand still.
+        assert_eq!(
+            eight_direction_keys_held(at(45.0, 0.41), [false; 4]),
+            [true, false, true, false]
+        );
+        let [left, forward] = heading([true, false, true, false]).unwrap();
+        assert!(
+            (left - forward).abs() < 1e-6 && (left * left + forward * forward - 1.0).abs() < 1e-5
+        );
+        assert_eq!(heading([true, true, false, false]), None);
+    }
+
+    #[test]
+    fn a_light_turn_keeps_moving_through_a_sector_change() {
+        // (degrees from forward, tilt) a tick apart: forward, then past the edge's margin under
+        // the starting tilt, then back above it. No tick drops every key.
+        let mut keys = [false; 4];
+        let mut seen = Vec::new();
+        for (degrees, tilt) in [(20.0, 0.31), (27.0, 0.29), (27.0, 0.31)] {
+            keys = eight_direction_keys_held(at(degrees, tilt), keys);
+            seen.push(keys);
+        }
+        let forward_left = [true, false, true, false];
+        assert_eq!(
+            seen,
+            [[true, false, false, false], forward_left, forward_left]
+        );
+        // A strafe that swings near the forward-left edge keeps one heading: 60, 71, 67 degrees.
+        let mut keys = [false; 4];
+        let mut forward = Vec::new();
+        for degrees in [60.0, 71.0, 67.0] {
+            keys = eight_direction_keys_held(at(degrees, 0.6), keys);
+            forward.push(keys[0]);
+        }
+        assert_eq!(forward, [true, false, false]);
+    }
+
     #[test]
     fn a_small_tilt_holds_no_key() {
         assert_eq!(eight_direction_keys([0.0, 0.0]), [false; 4]);
@@ -2860,8 +2983,9 @@ bind_key.hotbar.2:north
     fn rumble_pulses() {
         let small = Rumble::Hurt(1.0).pulse().unwrap();
         let big = Rumble::Hurt(10.0).pulse().unwrap();
-        assert!(big.strong > small.strong && big.millis > small.millis);
-        assert!(Rumble::Hurt(100.0).pulse().unwrap().strong <= 0.9);
+        assert_eq!([small.strong, small.weak], [1.0, 1.0]);
+        assert!(big.millis > small.millis);
+        assert_eq!(Rumble::Hurt(100.0).pulse().unwrap().strong, 1.0);
         assert_eq!(Rumble::Hurt(0.0).pulse(), None);
         let near = Rumble::Explosion {
             distance: 2.0,
@@ -2885,10 +3009,10 @@ bind_key.hotbar.2:north
             None
         );
         let broken = Rumble::BlockBroken.pulse().unwrap();
-        // One fixed level: the grips at a level a hit is felt at, the triggers at 35%.
+        // One fixed level, long enough for the grips to spin up.
         assert_eq!(
             (broken.strong, broken.weak, broken.triggers, broken.millis),
-            (0.6, 0.6, [0.35, 0.35], 120)
+            (0.7, 0.65, [0.45, 0.45], 250)
         );
         // Shapes open at the pulse's strength and fade; nothing for what isn't felt.
         for rumble in [
@@ -2971,7 +3095,7 @@ bind_key.hotbar.2:north
     fn the_trigger_motors_buzz_where_the_action_is() {
         // The broken block is felt in each grip and in each trigger.
         let broken = Rumble::BlockBroken.pulse().unwrap();
-        assert_eq!(broken.triggers, [0.35, 0.35]);
+        assert_eq!(broken.triggers, [0.45, 0.45]);
         assert!(broken.strong > 0.0 && broken.weak > 0.0);
         // A blast and a totem are felt in both.
         let blast = Rumble::Explosion {

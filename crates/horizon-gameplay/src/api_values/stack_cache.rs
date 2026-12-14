@@ -38,6 +38,41 @@ pub(super) fn convert(stack: &EngineStack) -> Result<ApiStack, StackReadError> {
     let Some(key) = mod_api::__private::item_key(&stack.item) else {
         return convert_uncached(stack);
     };
+    // A worn piece of armour is a new stack after every hit (its damage changed), so
+    // the kept answer for the stack as it was never fitted. The API form depends on the damage in one place only: the
+    // damage number set on it (`set_damage`, done when the stack carries a damage component, which a damage above 0
+    // always does); the component patch is made without it. So the answer is kept for the stack at damage 0, and the
+    // current damage is set on a copy of it: the hook sees the damage of the stack handed over. A stack that removes
+    // the damage component (`!minecraft:damage`), or carries a damage of its own in the patch (`minecraft:damage`, which
+    // `set_components` checks against the damage set before it), keeps its own answer: there the order of the two steps
+    // shows.
+    if stack.damage != 0
+        && !stack.data().is_some_and(|data| {
+            data.other("!minecraft:damage").is_some() || data.other("minecraft:damage").is_some()
+        })
+    {
+        let mut unworn = stack.clone();
+        unworn.damage = 0;
+        let kept = KEPT.with(|kept| kept.borrow().get(&unworn, |api| api.item() == key));
+        let base = match kept {
+            Some(base) => base,
+            None => match convert_uncached(&unworn) {
+                Ok(base) => {
+                    KEPT.with(|kept| kept.borrow_mut().put(&unworn, base.clone()));
+                    base
+                }
+                Err(_) => return convert_uncached(stack),
+            },
+        };
+        let mut api = base;
+        api.set_damage(stack.damage);
+        debug_assert_eq!(
+            convert_uncached(stack),
+            Ok(api.clone()),
+            "the armor memo's answer differs from a conversion from the start"
+        );
+        return Ok(api);
+    }
     if let Some(api) = KEPT.with(|kept| kept.borrow().get(stack, |api| api.item() == key)) {
         return Ok(api);
     }

@@ -392,6 +392,15 @@ pub fn name_line(stack: &ItemStack, translate: &dyn Fn(&str) -> Option<String>) 
     }
     // A potion's or tipped arrow's own name comes before its `item_name`.
     let contents = crate::brewing::contents_name_key(stack);
+    // `ItemStack.getHoverName`: a written book's title, when it has one.
+    if let Some(title) = stack
+        .data()
+        .and_then(|d| d.written.as_ref())
+        .map(|w| w.title.as_str())
+        .filter(|t| !horizon_core::java_character::is_blank(t))
+    {
+        return title.to_owned();
+    }
     if contents.is_none()
         && let Some(name) = stack.item_name()
     {
@@ -654,6 +663,24 @@ pub fn bees_line(
     )
 }
 
+/// `SeededContainerLoot.addToTooltip`: the contents of a seeded container stay
+/// unknown until it is opened. Vanilla's `en_us` has no line for
+/// `item.container.loot_table.unknown`, so an untranslated key shows as
+/// itself, as every other component line here falls back.
+pub fn container_loot_line(
+    stack: &ItemStack,
+    info: Option<&ItemInfo>,
+    display: &TooltipDisplay,
+    translate: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    (display.shows("minecraft:container_loot")
+        && stack.carries_component(info, "minecraft:container_loot"))
+    .then(|| {
+        translate("item.container.loot_table.unknown")
+            .unwrap_or_else(|| "item.container.loot_table.unknown".into())
+    })
+}
+
 /// `TypedEntityData.addToTooltip` for a spawn egg: in Peaceful, the red
 /// "Disabled in Peaceful" under an egg whose entity type is not allowed there
 /// (`EntityType.isAllowedInPeaceful`). The type is the one in the egg's
@@ -794,6 +821,25 @@ pub fn unbreakable_line(
     (stack.data()?.other("minecraft:unbreakable").is_some()
         && display.shows("minecraft:unbreakable"))
     .then(|| translate("item.unbreakable").unwrap_or_else(|| "item.unbreakable".into()))
+}
+
+/// `ItemStack.DISABLED_ITEM_TOOLTIP` for a player: red, when the level's
+/// enabled features do not cover the item's required features. Every item
+/// in 26.3 requires the vanilla set alone (the `Item.Properties` default;
+/// block items and spawn eggs inherit their block's and entity type's,
+/// which are the same set), and an empty enabled list is that default, as
+/// Horizon reads it elsewhere (`FeatureFlags`, the LAN feature sync). The
+/// caller answers the player half of vanilla's condition: a crossbow's
+/// projectile and the search trees take their details with none.
+pub fn disabled_line(
+    enabled_features: &[String],
+    translate: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let vanilla_enabled = enabled_features.is_empty()
+        || enabled_features
+            .iter()
+            .any(|f| f == "minecraft:vanilla" || f == "vanilla");
+    (!vanilla_enabled).then(|| translate("item.disabled").unwrap_or_else(|| "item.disabled".into()))
 }
 
 /// `ItemStack.INTANGIBLE_TOOLTIP`: creative ammo and a multishot crossbow's extra arrows
@@ -1082,24 +1128,42 @@ fn effect_modifier_lines<'a>(
 ) -> Vec<(String, u32)> {
     let applied: Vec<(String, u32)> = effects
         .into_iter()
-        .filter_map(|(effect, amplifier)| {
-            let (attribute, amount, operation) =
-                effect_modifier(effect.trim_start_matches("minecraft:"))?;
-            let amount = amount * (amplifier + 1) as f64;
-            let line = modifier_line(
-                translate,
-                attribute,
-                amount,
-                operation,
-                false,
-                Display::Ranged,
-            )?;
-            let color = if amount > 0.0 {
-                rgba(85, 85, 255, 255)
+        .flat_map(|(effect, amplifier)| {
+            let vanilla = effect_modifier(effect.trim_start_matches("minecraft:"));
+            let declared = if vanilla.is_none() {
+                crate::brewing::mod_effect_modifiers(effect)
             } else {
-                rgba(255, 85, 85, 255)
+                &[]
             };
-            Some((line, color))
+            let scale = (amplifier + 1) as f64;
+            vanilla
+                .into_iter()
+                .chain(declared.iter().filter_map(|m| {
+                    let op = match m.operation {
+                        "add_value" => 0,
+                        "add_multiplied_base" => 1,
+                        "add_multiplied_total" => 2,
+                        _ => return None,
+                    };
+                    Some((m.attribute.trim_start_matches("minecraft:"), m.amount, op))
+                }))
+                .filter_map(move |(attribute, amount, operation)| {
+                    let amount = amount * scale;
+                    let line = modifier_line(
+                        translate,
+                        attribute,
+                        amount,
+                        operation,
+                        false,
+                        Display::Ranged,
+                    )?;
+                    let color = if amount > 0.0 {
+                        rgba(85, 85, 255, 255)
+                    } else {
+                        rgba(255, 85, 85, 255)
+                    };
+                    Some((line, color))
+                })
         })
         .collect();
     if applied.is_empty() {
@@ -1602,6 +1666,16 @@ pub fn styled_name(stack: &ItemStack, fallback: impl FnOnce() -> String) -> crat
             italic: Some(true),
             ..Default::default()
         });
+    }
+    // `ItemStack.getHoverName`: a written book's title beats its item_name,
+    // as in `name_line`.
+    if let Some(title) = stack
+        .data()
+        .and_then(|d| d.written.as_ref())
+        .map(|w| w.title.as_str())
+        .filter(|t| !horizon_core::java_character::is_blank(t))
+    {
+        return crate::text::Text::literal(title);
     }
     // A potion or tipped arrow is named by its contents, not its `item_name`.
     if crate::brewing::contents_name_key(stack).is_none()
@@ -2106,6 +2180,38 @@ mod tests {
         assert_eq!(name("example:raw_ruby"), "raw ruby");
     }
 
+    /// `ItemStack.getHoverName`: a written book's non-blank title is its
+    /// name line (the sulfur cube line reads the absorbed stack's name the
+    /// same way); a blank title falls back to the item's name.
+    #[test]
+    fn name_line_reads_a_written_books_title() {
+        let translate = |key: &str| match key {
+            "item.minecraft.written_book" => Some("Written Book".to_owned()),
+            _ => None,
+        };
+        let book = |title: &str| {
+            crate::item_data::parse_stack(&format!(
+                r#"{{id:"minecraft:written_book",count:1,components:{{"minecraft:written_book_content":{{title:"{title}",author:"A"}}}}}}"#
+            ))
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(name_line(&book("Log"), &translate), "Log");
+        assert_eq!(name_line(&book(" "), &translate), "Written Book");
+        assert_eq!(name_line(&book(""), &translate), "Written Book");
+        // The title beats an item_name on both name paths alike.
+        let labelled = crate::item_data::parse_stack(
+            r#"{id:"minecraft:written_book",count:1,components:{"minecraft:written_book_content":{title:"Log",author:"A"},"minecraft:item_name":"Label"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(name_line(&labelled, &translate), "Log");
+        assert_eq!(
+            styled_name(&labelled, || name_line(&labelled, &translate)).plain(),
+            "Log"
+        );
+    }
+
     /// The English lines of the components #20672 found missing.
     fn component_lang(key: &str) -> Option<String> {
         Some(
@@ -2114,6 +2220,7 @@ mod tests {
                 "item.minecraft.angler_pottery_sherd" => "Angler Pottery Sherd",
                 "item.minecraft.skull_pottery_sherd" => "Skull Pottery Sherd",
                 "item.intangible" => "Intangible",
+                "item.disabled" => "Disabled item",
                 "component.profile.dynamic" => "Dynamic",
                 "sign.front_text" => "Front Text:",
                 "sign.back_text" => "Back Text:",
@@ -2172,6 +2279,85 @@ mod tests {
         assert_eq!(
             intangible_line(&arrow, &tooltip_display(&arrow), &component_lang).as_deref(),
             Some("Intangible")
+        );
+    }
+
+    #[test]
+    fn a_seeded_container_loot_says_its_contents_are_unknown() {
+        let line = |stack: &ItemStack, info: Option<&ItemInfo>| {
+            container_loot_line(stack, info, &tooltip_display(stack), &component_lang)
+        };
+        let plain = ItemStack::new("minecraft:chest", 1);
+        assert_eq!(line(&plain, None), None);
+        let mut seeded = ItemStack::new("minecraft:chest", 1);
+        seeded.data_mut().set_other(
+            "minecraft:container_loot",
+            Some(snbt(
+                r#"{loot_table:"minecraft:chests/simple_dungeon",seed:7L}"#,
+            )),
+        );
+        // Vanilla's en_us carries no translation for this key, so the line
+        // is the key itself; a translation, when one exists, is the line.
+        assert_eq!(
+            line(&seeded, None).as_deref(),
+            Some("item.container.loot_table.unknown")
+        );
+        assert_eq!(
+            container_loot_line(&seeded, None, &tooltip_display(&seeded), &|key| {
+                (key == "item.container.loot_table.unknown").then_some("Unknown".to_owned())
+            })
+            .as_deref(),
+            Some("Unknown")
+        );
+        // The item's default component shows it too, unless a patch removes it.
+        let info = ItemInfo {
+            components: vec!["minecraft:container_loot".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            line(&plain, Some(&info)).as_deref(),
+            Some("item.container.loot_table.unknown")
+        );
+        let mut removed = ItemStack::new("minecraft:chest", 1);
+        removed.data_mut().set_other(
+            "!minecraft:container_loot",
+            Some(Tag::Compound(Default::default())),
+        );
+        assert_eq!(line(&removed, Some(&info)), None);
+        // A tooltip display hiding the component hides its line.
+        seeded.data_mut().set_other(
+            "minecraft:tooltip_display",
+            Some(Tag::compound([(
+                "hidden_components",
+                Tag::List(vec![Tag::String("minecraft:container_loot".into())]),
+            )])),
+        );
+        assert_eq!(line(&seeded, None), None);
+    }
+
+    #[test]
+    fn a_disabled_item_needs_a_level_without_the_vanilla_features() {
+        let line = |features: &[&str]| {
+            disabled_line(
+                &features.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+                &component_lang,
+            )
+        };
+        // No list names the vanilla default, as Horizon reads an empty one.
+        assert_eq!(line(&[]), None);
+        assert_eq!(line(&["minecraft:vanilla"]), None);
+        assert_eq!(
+            line(&["minecraft:vanilla", "minecraft:redstone_experiments"]),
+            None
+        );
+        assert_eq!(
+            line(&["minecraft:trade_rebalance"]).as_deref(),
+            Some("Disabled item")
+        );
+        // Without a translation the key itself is the line.
+        assert_eq!(
+            disabled_line(&["minecraft:trade_rebalance".to_owned()], &|_| None).as_deref(),
+            Some("item.disabled")
         );
     }
 

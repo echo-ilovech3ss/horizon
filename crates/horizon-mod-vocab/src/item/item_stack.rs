@@ -272,6 +272,34 @@ impl ItemStack {
     pub fn is_damaged(&self) -> bool {
         self.damage.is_some_and(|damage| damage != 0)
     }
+    /// Side: server.
+    /// Wear this stack through the game's own durability logic, as vanilla's
+    /// `ItemStack.hurtAndBreak(amount, level, player, onBreak)` does for a stack
+    /// nobody wears (one passed by value in a hook, or held in a container or block entity):
+    ///
+    /// - enchantments' durability effects apply (`EnchantmentHelper.processDurabilityChange`,
+    ///   such as Unbreaking), drawing from `level`'s random source;
+    /// - a non-damageable or unbreakable item is returned unchanged;
+    /// - reaching max damage breaks one item away, returning `Ok(None)` when the last item breaks;
+    /// - when `player` is `Some`, the player must be live and in `level`: a creative player
+    ///   (infinite materials) takes no wear, and the item durability advancement trigger fires
+    ///   for them;
+    /// - any `ItemPart::damage_item` listener runs during the wear.
+    ///
+    /// Returns the updated stack (or `None` if the last item broke); the caller is responsible
+    /// for writing it back where it lives.
+    /// Refused with [`StackWriteError::Unavailable`] on a client, for a stale level or one other
+    /// than the level in place, or for a `player` who is unavailable or in another level.
+    pub fn hurt_and_break(
+        &self,
+        host: &mut dyn crate::ServerHost,
+        level: crate::LevelRef,
+        amount: i32,
+        player: Option<crate::PlayerRef>,
+    ) -> Result<Option<Self>, StackWriteError> {
+        let backend = crate::backend_mut_of(host).ok_or(StackWriteError::Unavailable)?;
+        backend.item_stack_hurt_and_break(self, level, amount, player)
+    }
     /// Add items. Overflow leaves the stack unchanged; registry maxima are checked on writes.
     pub fn grow(&mut self, count: u32) -> Result<(), StackError> {
         let count = self
@@ -570,6 +598,12 @@ impl ItemStack {
     pub fn display_name(&self, host: &dyn crate::Host) -> Option<crate::Text> {
         let name = self.component_value("minecraft:custom_name")?;
         host.text_from_nbt(name).ok().flatten()
+    }
+    /// `display_name` as plain characters (`Text::plain`, no styling): what a mod compares a
+    /// custom name against, as Paper's `PlainTextComponentSerializer` over
+    /// `ItemMeta.displayName()`. None when `display_name` is.
+    pub fn display_name_plain(&self, host: &dyn crate::Host) -> Option<String> {
+        self.display_name(host).map(|name| name.plain())
     }
     /// The stack's lore lines (`minecraft:lore`, `ItemMeta.lore`), top first, as `set_display`
     /// writes them. A line that is not one text component is left out; a stack with no lore
@@ -908,6 +942,20 @@ mod tests {
         assert_eq!(stack, before);
         stack.set_display(&TextNbt, None, &[]).unwrap();
         assert!(stack.components().is_none(), "both components removed");
+    }
+
+    /// `display_name_plain` is the unstyled characters of the custom name, None without one.
+    #[test]
+    fn display_name_plain_reads_the_custom_name_as_characters() {
+        let mut stack = ItemStack::of(ItemKey(0));
+        assert_eq!(stack.display_name_plain(&TextNbt), None);
+        stack
+            .set_display(&TextNbt, Some(&crate::Text::literal("Santa Hat")), &[])
+            .unwrap();
+        assert_eq!(
+            stack.display_name_plain(&TextNbt).as_deref(),
+            Some("Santa Hat")
+        );
     }
 
     /// The name and lore `set_display` wrote read back, a stack with none reads empty, a line that is

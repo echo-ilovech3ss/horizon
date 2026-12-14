@@ -1,0 +1,2 @@
+# End gateway placement after a dragon kill, using prepared vanilla resources.
+horizon-client game::dragon::gateway_tests::a_gateway_waits_for_its_chunks_and_a_removed_one_stays_removed lib daily resources

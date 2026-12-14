@@ -33,6 +33,21 @@ The game keeps the last few entities it made from a type and its data, so a scre
 frame makes it once, as a Java screen that keeps its `LivingEntity` does. Drawing allocates nothing once its buffers
 have grown, except one copy of an existing entity a frame (vanilla's `createRenderState` makes one too).
 
+## Local player skin previews
+
+For an offline skin selector, create a 64 by 64 RGBA dynamic texture using
+`ClientHost::create_dynamic_texture`. Pass its identifier to
+`draw.player_skin(&texture, PlayerModel::Slim, view)`. `PlayerModel::Wide` selects four-pixel
+arms. The preview draws the player model and its outer skin layers on the title screen once the
+model has loaded. Only the mod that created an image can use it as a preview. The method returns
+`GuiPlayerSkinError::BadTexture` for missing, incorrectly sized or unowned images.
+
+Use `draw.player_profile(&GuiPlayerProfile::Local, view)` to preview the current account's skin.
+For another Minecraft profile use `GuiPlayerProfile::ById(uuid)` or
+`GuiPlayerProfile::ByName(name)`. The client uses its profile and skin caches. It draws once the
+skin is ready, including at the title screen. Retry on a later frame after
+`GuiPlayerProfileError::Pending`. A resolved profile with no skin texture uses its default skin.
+
 ## How it is drawn
 
 - **Turned.** `GuiEntityLook::At(point)` turns the body and head toward `point` with vanilla's

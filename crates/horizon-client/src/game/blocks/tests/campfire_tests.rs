@@ -60,6 +60,49 @@ fn campfire_game<'a>(pos: [i32; 3], resources: &'a mut Option<Arc<Resources>>) -
     game
 }
 
+/// `CampfireBlockEntity.cookTick`: a finished item whose result the level
+/// does not enable (`ItemStack.isItemEnabled`) is neither dropped nor
+/// cleared — it stays cooking. Enabling the result's required feature
+/// lets the next tick drop it.
+#[test]
+#[ignore = "daily"]
+fn a_result_its_level_does_not_enable_stays_cooking() {
+    const POS: [i32; 3] = [2, 4, 3];
+    let mut resources = None;
+    let mut game = campfire_game(POS, &mut resources);
+    let mut items = game.items().clone();
+    Arc::make_mut(&mut items.items)
+        .get_mut("minecraft:cooked_beef")
+        .unwrap()
+        .required_features = vec!["minecraft:redstone_experiments".into()];
+    game.server_items = Some(Arc::new(items));
+    game.level.enabled_features = ["minecraft:vanilla".to_string()].into();
+    if let Some(BlockEntity::Campfire(c)) =
+        game.world.block_entities.get_mut(&(POS[0], POS[1], POS[2]))
+    {
+        c.items[0] = Some(ItemStack::new("minecraft:beef", 1));
+        c.total[0] = 600;
+        c.progress[0] = 599;
+    } else {
+        panic!("no campfire block entity at {POS:?}");
+    }
+    game.tick_campfire((POS[0], POS[1], POS[2])).unwrap();
+    assert_eq!(slots(&game, POS), 1, "the beef is still cooking");
+    assert_eq!(game.dropped.len(), 0, "nothing dropped");
+    game.level.enabled_features = [
+        "minecraft:vanilla".to_string(),
+        "minecraft:redstone_experiments".to_string(),
+    ]
+    .into();
+    game.tick_campfire((POS[0], POS[1], POS[2])).unwrap();
+    assert_eq!(slots(&game, POS), 0, "the beef left the fire");
+    assert_eq!(game.dropped.len(), 1);
+    assert_eq!(
+        game.dropped[0].stack,
+        ItemStack::new("minecraft:cooked_beef", 1)
+    );
+}
+
 /// The campfire's four cooking slots.
 fn slots(game: &Game<'_>, pos: [i32; 3]) -> usize {
     match game.world.block_entities.get(&(pos[0], pos[1], pos[2])) {

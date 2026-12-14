@@ -137,8 +137,12 @@ pub struct Flat {
     /// Each page key's quad looks (`looks::LookGroups`), bound beside the page while a pack
     /// reads them (`bind_looks`).
     looks: Vec<wgpu::BindGroup>,
+    /// Cached `(LookGroups::generation, pages.len())` for `bind_looks` steady-state skipping.
+    looks_state: Option<(u64, usize)>,
     free_ids: Vec<u32>,
     next_id: u32,
+    /// Reusable scratch buffer for `place` block-id uploads.
+    block_ids_scratch: Vec<u32>,
     origins: wgpu::Buffer,
     origin_capacity: u64,
     origin_data: Vec<[f32; 4]>,
@@ -151,6 +155,8 @@ pub struct Flat {
     /// Segments of `range_data` by index source: (source, first range,
     /// ranges).
     segments: Vec<(Source, u64, u64)>,
+    /// Reusable per-source range buckets for `plan`.
+    by_source_scratch: Vec<(Source, Vec<Range>)>,
     empty: wgpu::Buffer,
     /// This frame's draw calls: solid ones (phase 1's, then phase 2's when
     /// culling), then translucent ones.
@@ -356,6 +362,12 @@ fn buffer(
 /// and phase 2's from `passes[2]` on (its cutout pass's). Draws `skip` are
 /// drawn indirectly instead (a shader pack's shadow camera's solid ones,
 /// `gfx::pack_shadow_indirect`): no indices, no calls.
+fn fill_block_ids(scratch: &mut Vec<u32>, id: u32, vertices: u64) {
+    let count = vertices.div_ceil(GRAIN) as usize;
+    scratch.clear();
+    scratch.resize(count, id);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan(
     draws: &[[u32; 5]],
@@ -370,15 +382,18 @@ fn plan(
     calls: &mut Vec<Call>,
     ranges: &mut Vec<Range>,
     segments: &mut Vec<(Source, u64, u64)>,
+    by_source: &mut Vec<(Source, Vec<Range>)>,
 ) -> Plan {
     calls.clear();
     ranges.clear();
     segments.clear();
+    for (_, list) in by_source.iter_mut() {
+        list.clear();
+    }
     let (mut phase1_calls, mut solid_calls) = (None, None);
     let mut mark_calls = [None; MARKS];
     let mut pass_calls = [None; 3];
     let mut total = 0u64;
-    let mut by_source: Vec<(Source, Vec<Range>)> = Vec::new();
     for (i, (d, &(page, sorted))) in draws.iter().zip(pages).enumerate() {
         if i == phase1_draws {
             phase1_calls.get_or_insert(calls.len());
@@ -429,9 +444,12 @@ fn plan(
         }
         total += u64::from(d[0]);
     }
-    for (source, list) in by_source {
-        segments.push((source, ranges.len() as u64, list.len() as u64));
-        ranges.extend(list);
+    for (source, list) in by_source.iter() {
+        if list.is_empty() {
+            continue;
+        }
+        segments.push((*source, ranges.len() as u64, list.len() as u64));
+        ranges.extend_from_slice(list);
         let padded = (ranges.len() as u64).next_multiple_of(align);
         ranges.resize(padded as usize, [0; 4]);
     }
@@ -500,6 +518,7 @@ impl Flat {
     /// terrain pipeline as the per-section ones, without the origin buffer, and without
     /// vertex buffers when `pulled` (its vertex shader reads the page, `ARENA_BINDING`);
     /// `solid(layout, label, vertex entry, fragment entry)` a pulled solid one.
+    /// Backends that cannot compile the flatten pipelines use per-section draws.
     pub fn new(
         device: &wgpu::Device,
         terrain_layout: &wgpu::BindGroupLayout,
@@ -516,7 +535,7 @@ impl Flat {
             bool,
         ) -> wgpu::RenderPipeline,
         solid: impl Fn(&wgpu::PipelineLayout, &str, &str, &str, wgpu::Face) -> SolidPipeline,
-    ) -> Self {
+    ) -> Option<Self> {
         let vertex = wgpu::ShaderStages::VERTEX;
         let compute = wgpu::ShaderStages::COMPUTE;
         let (vtm, vm) = if super::surface_setup::mesh_shader::on(device) {
@@ -540,6 +559,10 @@ impl Flat {
             bind_group_layouts: &[Some(terrain_layout), Some(&draw_layout)],
             ..Default::default()
         });
+        // Some GL drivers advertise compute support via extensions even though
+        // wgpu cannot emit a compute shader for the context's GLSL version.
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Flatten section draws"),
             entries: &[
@@ -579,9 +602,15 @@ impl Flat {
         };
         let flatten = compute_pipeline(&compute_layout, "flatten");
         let flatten_seen = compute_pipeline(&seen_layout, "flatten_seen");
+        let internal = pollster::block_on(internal.pop());
+        let validation = pollster::block_on(validation.pop());
+        if let Some(error) = internal.or(validation) {
+            log::warn!("Horizon renderer: drawing terrain per section ({error})");
+            return None;
+        }
         let storage_usage = wgpu::BufferUsages::STORAGE;
         let back = Some(wgpu::Face::Back);
-        Self {
+        Some(Self {
             looks: Vec::new(),
             // The solid draws read either layout of the solid quads (`mesher::packed`) from
             // the page; translucent ones keep their vertex buffer.
@@ -667,8 +696,10 @@ impl Flat {
             blocks_per_page: page_vertices.div_ceil(GRAIN),
             translucent_blocks_per_page: page_vertices.div_ceil(GRAIN),
             pages: Vec::new(),
+            looks_state: None,
             free_ids: Vec::new(),
             next_id: 0,
+            block_ids_scratch: Vec::new(),
             origins: buffer(device, "Section origins by id", 16, storage_usage),
             origin_capacity: 1,
             origin_data: Vec::new(),
@@ -683,6 +714,7 @@ impl Flat {
             range_capacity: 1,
             range_data: Vec::new(),
             segments: Vec::new(),
+            by_source_scratch: Vec::new(),
             empty: buffer(device, "No sorted indices", 16, storage_usage),
             calls: Vec::new(),
             mirror_calls: Vec::new(),
@@ -695,7 +727,7 @@ impl Flat {
             range_align: (u64::from(device.limits().min_storage_buffer_offset_alignment) / 16)
                 .max(1),
             page_instances: false,
-        }
+        })
     }
     /// A section uploaded to `vertices` vertices from `start` of the page keyed `page`:
     /// its id, which its blocks now name (written through `uploads` in `encoder`).
@@ -752,12 +784,12 @@ impl Flat {
         });
         table.generation = next_block_table_generation();
         let first = start / GRAIN;
-        let ids = vec![id; vertices.div_ceil(GRAIN) as usize];
+        fill_block_ids(&mut self.block_ids_scratch, id, vertices);
         uploads.buffer(
             encoder,
             &table.blocks,
             first * 4,
-            bytemuck::cast_slice(&ids),
+            bytemuck::cast_slice(&self.block_ids_scratch),
         );
     }
     /// The block table of the page keyed `page`, for tests that read it back.
@@ -778,10 +810,16 @@ impl Flat {
     }
     pub fn clear(&mut self) {
         self.pages.clear();
+        self.looks.clear();
+        self.looks_state = None;
         self.groups.clear();
         self.phase2_group = None;
         self.free_ids.clear();
         self.next_id = 0;
+        for (_, list) in &mut self.by_source_scratch {
+            list.clear();
+        }
+        self.block_ids_scratch.clear();
     }
     /// Takes over `from`'s block tables and section ids, with the arenas they describe
     /// (`Renderer::take_world`). Their bind groups name `from`'s origins: `bind_pages` makes
@@ -926,6 +964,7 @@ impl Flat {
             &mut self.calls,
             &mut self.range_data,
             &mut self.segments,
+            &mut self.by_source_scratch,
         );
         self.phase1_calls = phase1_calls;
         self.solid_calls = solid_calls;
@@ -1185,10 +1224,23 @@ impl Flat {
     }
     /// Binds `looks`' group of each page with it from now on (none: no looks).
     pub fn bind_looks(&mut self, looks: Option<&super::looks::LookGroups>) {
-        self.looks.clear();
-        if let Some(looks) = looks {
-            let keys = 0..self.pages.len() as u32;
-            self.looks.extend(keys.map(|k| looks.get(k).clone()));
+        match looks {
+            None => {
+                if self.looks_state.is_some() {
+                    self.looks.clear();
+                    self.looks_state = None;
+                }
+            }
+            Some(looks) => {
+                let state = (looks.generation(), self.pages.len());
+                if self.looks_state == Some(state) {
+                    return;
+                }
+                self.looks.clear();
+                let keys = 0..self.pages.len() as u32;
+                self.looks.extend(keys.map(|k| looks.get(k).clone()));
+                self.looks_state = Some(state);
+            }
         }
     }
     /// The bind group of the section arena's page `page` (`bind_pages`), which the solid
@@ -1503,7 +1555,8 @@ mod tests {
     #[test]
     fn plan_draws_runs_of_a_page_in_order() {
         let (draws, pages, solid) = sample();
-        let (mut calls, mut ranges, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut calls, mut ranges, mut segments, mut by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let Plan {
             phase1_calls,
             solid_calls,
@@ -1522,6 +1575,7 @@ mod tests {
             &mut calls,
             &mut ranges,
             &mut segments,
+            &mut by_source,
         );
         assert_eq!(total, 6 * 13);
         assert_eq!(phase1_calls, solid_calls);
@@ -1558,7 +1612,8 @@ mod tests {
     #[test]
     fn plan_splits_calls_where_the_solid_passes_end_and_begin() {
         let (draws, pages, solid) = sample();
-        let (mut calls, mut ranges, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut calls, mut ranges, mut segments, mut by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let plan = plan(
             &draws,
             &pages,
@@ -1572,6 +1627,7 @@ mod tests {
             &mut calls,
             &mut ranges,
             &mut segments,
+            &mut by_source,
         );
         assert_eq!((plan.pass_calls, plan.solid_calls), ([3, 1, 4], 4));
         let call = |page, first, count| Call { page, first, count };
@@ -1596,7 +1652,8 @@ mod tests {
         draws.extend([[6, 1, 0, 40, 6], [6 * 2, 1, 0, 64, 7], [6, 1, 6, 80, 7]]);
         draws.extend([[6, 1, 0, 88, 8], [6, 1, 12, 90, 8]]);
         pages.extend([(0, None), (0, None), (0, Some(0)), (0, None), (0, Some(0))]);
-        let (mut calls, mut ranges, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut calls, mut ranges, mut segments, mut by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut marks = [usize::MAX; MARKS];
         marks[..4].copy_from_slice(&[camera, camera + 2, camera + 3, camera + 4]);
         let plan = plan(
@@ -1612,6 +1669,7 @@ mod tests {
             &mut calls,
             &mut ranges,
             &mut segments,
+            &mut by_source,
         );
         assert_eq!(plan.solid_calls, 3);
         // the views not asked for start at the end
@@ -1643,7 +1701,8 @@ mod tests {
         draws.extend([[6, 1, 0, 40, 6], [6 * 2, 1, 0, 64, 7], [6, 1, 6, 80, 7]]);
         draws.extend([[6, 1, 0, 88, 8], [6, 1, 12, 90, 8]]);
         pages.extend([(0, None), (0, None), (0, Some(0)), (0, None), (0, Some(0))]);
-        let (mut calls, mut ranges, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut calls, mut ranges, mut segments, mut by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut marks = [usize::MAX; MARKS];
         marks[..4].copy_from_slice(&[camera, camera + 2, camera + 3, camera + 4]);
         let plan = plan(
@@ -1659,6 +1718,7 @@ mod tests {
             &mut calls,
             &mut ranges,
             &mut segments,
+            &mut by_source,
         );
         // The two left out held 18 indices.
         assert_eq!(plan.total, 6 * 16);
@@ -1685,7 +1745,8 @@ mod tests {
     #[test]
     fn plan_gives_phase_2_calls_of_its_own() {
         let (draws, pages, solid) = sample();
-        let (mut calls, mut ranges, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut calls, mut ranges, mut segments, mut by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let plan = plan(
             &draws,
             &pages,
@@ -1699,6 +1760,7 @@ mod tests {
             &mut calls,
             &mut ranges,
             &mut segments,
+            &mut by_source,
         );
         assert_eq!(
             plan,
@@ -1732,7 +1794,8 @@ mod tests {
     #[test]
     fn mirror_plan_copies_phase_2_whole_after_the_list() {
         let (draws, pages, solid) = sample();
-        let (mut calls, mut ranges, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut calls, mut ranges, mut segments, mut by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let plan = plan(
             &draws,
             &pages,
@@ -1746,6 +1809,7 @@ mod tests {
             &mut calls,
             &mut ranges,
             &mut segments,
+            &mut by_source,
         );
         let (planned_calls, planned_segments) = (calls.clone(), segments.len());
         let first = ranges.len();
@@ -1806,6 +1870,47 @@ mod tests {
             &mut segments,
         );
         assert_eq!((kept, total), (vec![call(1, 78, 6)], 78 + 6));
+    }
+
+    #[test]
+    fn terrain_uses_per_section_draws_when_flatten_pipelines_are_refused() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        // First pass needs three storage buffers, second pass needs four.
+        // Limit a real device to exercise the same optional setup failure.
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_storage_buffers_per_shader_stage: 3,
+                ..wgpu::Limits::downlevel_defaults()
+            },
+            ..Default::default()
+        }))
+        .expect("GPU test device with three storage buffers");
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[],
+        });
+        assert!(
+            Flat::new(
+                &device,
+                &layout,
+                GRAIN,
+                0,
+                false,
+                |_, _, _, _, _, _, _| panic!("flatten failed before drawing pipelines"),
+                |_, _, _, _, _| panic!("flatten failed before solid pipelines"),
+            )
+            .is_none()
+        );
+        queue.submit([device.create_command_encoder(&Default::default()).finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let info = adapter.get_info();
+        eprintln!(
+            "flat pipeline fallback verified on {} ({:?})",
+            info.name, info.backend
+        );
     }
 
     /// The compute pass writes exactly the indices the per-section draws
@@ -1887,7 +1992,8 @@ mod tests {
         // Without culling, then with the third and fourth draws in phase 2,
         // of which the test saw only the fourth.
         for phase1 in [solid, 2] {
-            let (mut calls, mut ranges, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut calls, mut ranges, mut segments, mut by_source) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let plan = plan(
                 &draws,
                 &pages,
@@ -1901,6 +2007,7 @@ mod tests {
                 &mut calls,
                 &mut ranges,
                 &mut segments,
+                &mut by_source,
             );
             // Phase 2's draws as the test leaves them: instance counts of 0,
             // 1 where it saw the section.
@@ -2021,5 +2128,138 @@ mod tests {
         let before = all.len();
         all.dedup();
         assert_eq!(all.len(), before);
+    }
+
+    #[test]
+    fn plan_reuses_by_source_scratch_without_reallocating() {
+        let (draws, pages, solid) = sample();
+        let (mut calls, mut ranges, mut segments, mut by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+        // Warm up with phase 1, phase 2 (Seen), and two sorted pages.
+        let first = plan(
+            &draws,
+            &pages,
+            2,
+            solid,
+            [draws.len(); MARKS],
+            [draws.len(), 0, solid],
+            0..0,
+            4,
+            |page, _| page,
+            &mut calls,
+            &mut ranges,
+            &mut segments,
+            &mut by_source,
+        );
+        let outer_cap = by_source.capacity();
+        let outer_ptr = by_source.as_ptr();
+        let inner_state: Vec<(usize, *const Range)> = by_source
+            .iter()
+            .map(|(_, list)| (list.capacity(), list.as_ptr()))
+            .collect();
+
+        // Steady-state repeat must not reallocate outer or inner scratch Vecs.
+        let second = plan(
+            &draws,
+            &pages,
+            2,
+            solid,
+            [draws.len(); MARKS],
+            [draws.len(), 0, solid],
+            0..0,
+            4,
+            |page, _| page,
+            &mut calls,
+            &mut ranges,
+            &mut segments,
+            &mut by_source,
+        );
+        assert_eq!(second, first);
+        assert_eq!(by_source.capacity(), outer_cap);
+        assert_eq!(by_source.as_ptr(), outer_ptr);
+        for ((_, list), &(cap, ptr)) in by_source.iter().zip(&inner_state) {
+            assert_eq!(list.capacity(), cap);
+            assert_eq!(list.as_ptr(), ptr);
+        }
+        // Multi-source plan with reused scratch matches a fresh scratch in calls, ranges, and segments.
+        let (mut multi_calls, mut multi_ranges, mut multi_segments, mut multi_by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let multi_fresh = plan(
+            &draws,
+            &pages,
+            2,
+            solid,
+            [draws.len(); MARKS],
+            [draws.len(), 0, solid],
+            0..0,
+            4,
+            |page, _| page,
+            &mut multi_calls,
+            &mut multi_ranges,
+            &mut multi_segments,
+            &mut multi_by_source,
+        );
+        assert_eq!(second, multi_fresh);
+        assert_eq!(calls, multi_calls);
+        assert_eq!(ranges, multi_ranges);
+        assert_eq!(segments, multi_segments);
+
+        // Frame with only solid Quads must skip empty cached buckets without emitting empty segments.
+        let solid_only_plan = plan(
+            &draws[..solid],
+            &pages[..solid],
+            solid,
+            solid,
+            [solid; MARKS],
+            [solid, 0, solid],
+            0..0,
+            4,
+            |page, _| page,
+            &mut calls,
+            &mut ranges,
+            &mut segments,
+            &mut by_source,
+        );
+        let (mut fresh_calls, mut fresh_ranges, mut fresh_segments, mut fresh_by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let fresh_plan = plan(
+            &draws[..solid],
+            &pages[..solid],
+            solid,
+            solid,
+            [solid; MARKS],
+            [solid, 0, solid],
+            0..0,
+            4,
+            |page, _| page,
+            &mut fresh_calls,
+            &mut fresh_ranges,
+            &mut fresh_segments,
+            &mut fresh_by_source,
+        );
+        assert_eq!(solid_only_plan, fresh_plan);
+        assert_eq!(calls, fresh_calls);
+        assert_eq!(ranges, fresh_ranges);
+        assert_eq!(segments, fresh_segments);
+        assert_eq!(by_source.capacity(), outer_cap);
+        assert_eq!(by_source.as_ptr(), outer_ptr);
+    }
+
+    #[test]
+    fn fill_block_ids_reuses_scratch_without_reallocating() {
+        let mut scratch = Vec::new();
+        fill_block_ids(&mut scratch, 42, GRAIN * 8);
+        assert_eq!(scratch, [42u32; 8]);
+        let cap = scratch.capacity();
+        let ptr = scratch.as_ptr();
+
+        for (id, blocks) in [(7u32, 1u64), (99, 5), (13, 8), (0, 3)] {
+            fill_block_ids(&mut scratch, id, GRAIN * blocks);
+            assert_eq!(scratch.len(), blocks as usize);
+            assert!(scratch.iter().all(|&x| x == id));
+            assert_eq!(scratch.capacity(), cap);
+            assert_eq!(scratch.as_ptr(), ptr);
+        }
     }
 }

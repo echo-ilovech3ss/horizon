@@ -1,9 +1,11 @@
 //! Where a far tile's time goes at the server, as one summary line every
 //! [`INTERVAL`] while `HORIZON_FAR_TIMING=1` (off by default, nothing per tile
 //! is logged): the wait in the queue, the sampling and encoding, and
-//! the wait for the tick that sends the reply. Together with the client's own
-//! round trip, what is left over is the request's wait for its first tick and
-//! the network.
+//! the wait for the reply to be sent (the label stays `tick wait`: before the
+//! connections sent from their own threads it was the wait for the tick; now
+//! it is about nothing unless the player waits for the tick to settle it in
+//! its level, or its connection has a backlog). Together with the client's own
+//! round trip, what is left over is the network.
 use std::time::{Duration, Instant};
 
 /// How often the summary line is logged.
@@ -29,6 +31,12 @@ impl Span {
         self.count += 1;
         self.total += d;
         self.max = self.max.max(d);
+    }
+    /// Adds another span's count, total and longest to this one.
+    pub fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.total += other.total;
+        self.max = self.max.max(other.max);
     }
     #[cfg(test)]
     pub fn count(&self) -> u64 {
@@ -59,7 +67,7 @@ pub struct Worked {
     pub hits: u64,
 }
 
-/// What the game thread saw since the last summary, and when it logs next.
+/// What the connections and the threads that send saw since the last summary, and when it logs next.
 pub struct Report {
     since: Instant,
     /// From a reply being ready to it being sent (or refused for its level).
@@ -73,6 +81,8 @@ pub struct Report {
     pub ignored: u64,
     /// Replies held back for a connection with a long backlog, summed over polls.
     pub busy: u64,
+    /// Queued tiles refused without a sample: the player had left them behind.
+    pub dropped: u64,
 }
 impl Report {
     pub fn starting_at(now: Instant) -> Self {
@@ -84,11 +94,19 @@ impl Report {
             refused: 0,
             ignored: 0,
             busy: 0,
+            dropped: 0,
         }
     }
     /// Log the summary when [`INTERVAL`] has passed and anything happened.
-    /// `workers` threads sampled: their busy share is per thread.
-    pub fn log_if_due(&mut self, now: Instant, workers: usize, worked: impl FnOnce() -> Worked) {
+    /// `workers` threads sampled, `allowed` of them may now (the brake's): their busy share is
+    /// per thread, of every thread there is.
+    pub fn log_if_due(
+        &mut self,
+        now: Instant,
+        workers: usize,
+        allowed: usize,
+        worked: impl FnOnce() -> Worked,
+    ) {
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < INTERVAL {
             return;
@@ -96,11 +114,13 @@ impl Report {
         let worked = worked();
         let busy =
             worked.sample.total.as_secs_f64() / (elapsed.as_secs_f64() * workers as f64) * 100.0;
-        if self.total.count + worked.hits + self.full + self.refused + self.ignored > 0 {
+        if self.total.count + worked.hits + self.full + self.refused + self.ignored + self.dropped
+            > 0
+        {
             log::info!(
                 "[far] {:.0}s: sent {} ({} cached, {:.1}/s) | queue ms {} | sample ms {} | \
                  worker busy {busy:.0}% | tick wait ms {} | queued to sent ms {} | \
-                 refused: {} slots full, {} other; {} ignored; {} held for backlog | {workers} workers",
+                 refused: {} slots full, {} other; {} ignored; {} held for backlog | {workers} workers, {allowed} allowed | {} dropped unsampled",
                 elapsed.as_secs_f64(),
                 self.total.count,
                 worked.hits,
@@ -113,6 +133,7 @@ impl Report {
                 self.refused,
                 self.ignored,
                 self.busy,
+                self.dropped,
             );
         }
         *self = Self::starting_at(now);

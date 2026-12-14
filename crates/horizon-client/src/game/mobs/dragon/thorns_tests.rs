@@ -85,7 +85,9 @@ fn check_answer(g: &Game<'_>, slot: usize, answers: bool) {
         let source = g.mobs[0].last_damage.unwrap().0;
         assert_eq!(source.kind, DamageKind::Thorns);
         assert_eq!(source.attacker, Some(Who::Mob(42)));
-        assert_eq!(sounds[0].position, g.mobs[0].center());
+        // LivingEntity.playSecondaryHurtSound plays at `position()`: the mob's feet, not its centre.
+        let at = g.mobs[0].position;
+        assert_eq!(sounds[0].position, [at.x, at.y, at.z]);
     }
 }
 #[test]
@@ -152,7 +154,7 @@ fn mob_thorns_melee_projectiles_and_non_attacks() {
                 },
                 true,
             ),
-            (ProjectileKind::Trident, true),
+            (ProjectileKind::Trident { critical: false }, true),
             (ProjectileKind::SmallFireball, true),
             (ProjectileKind::LargeFireball { power: 0 }, true),
             (ProjectileKind::LlamaSpit, true),
@@ -204,7 +206,7 @@ fn dragon_takes_player_thorns_through_its_body() {
             g.dragon.replace(d);
             g.audio.capture.as_mut().unwrap().clear();
             if wing {
-                g.dragon_wing_knock_back(Vec3::ZERO, false);
+                g.dragon_wing_knock_back(Vec3::ZERO, false, true);
             } else {
                 g.dragon_hurts_player("minecraft:mob_attack", 10.0);
             }
@@ -264,7 +266,7 @@ fn dragon_takes_player_thorns_through_its_body() {
         p.health.sync_velocity = false;
         let velocity = Vec3::new(0.25, -0.125, 0.75);
         p.velocity = velocity;
-        g.dragon_wing_knock_back(Vec3::new(0.5, 0.2, -0.25), false);
+        g.dragon_wing_knock_back(Vec3::new(0.5, 0.2, -0.25), false, true);
         let p = g.player.as_ref().unwrap();
         assert_eq!(p.health.health(), health);
         assert_eq!(p.velocity, velocity);

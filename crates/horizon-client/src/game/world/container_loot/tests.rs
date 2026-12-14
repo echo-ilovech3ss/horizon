@@ -77,6 +77,8 @@ fn with_game(test: impl FnOnce(&mut Game<'_>)) {
             ("loot_table/test:left".into(), vec![serde_json::to_vec(&table("minecraft:diamond",1,0)).unwrap()]),
             ("loot_table/test:right".into(), vec![serde_json::to_vec(&table("minecraft:emerald",2,0)).unwrap()]),
             ("loot_table/test:entity".into(), vec![serde_json::to_vec(&serde_json::json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald","condition":{"type":"minecraft:entity_properties","entity":"this","predicate":{"minecraft:entity_type":"minecraft:player"}}}]}]})).unwrap()]),
+            ("loot_table/test:origin_chest".into(), vec![serde_json::to_vec(&serde_json::json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond","condition":{"type":"minecraft:location_check","predicate":{"block":{"blocks":"minecraft:chest"}}}}]}]})).unwrap()]),
+            ("loot_table/test:origin_log".into(), vec![serde_json::to_vec(&serde_json::json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond","condition":{"type":"minecraft:location_check","predicate":{"block":{"blocks":"minecraft:oak_log"}}}}]}]})).unwrap()]),
         ];
         let loot = LootData::load(
             &game.options.resources,
@@ -153,14 +155,17 @@ fn dropped(game: &Game<'_>, item: &str) -> u32 {
         .map(|d| d.stack.count)
         .sum()
 }
+fn set_luck(g: &mut Game<'_>, luck: f64) {
+    let p = g.player.as_mut().unwrap();
+    let key = p.attributes.key("minecraft:luck").unwrap();
+    let h = p.attributes.get_instance(Some(key)).unwrap().unwrap();
+    p.attributes
+        .edit(&h, |a, o| a.set_base_value(luck, o))
+        .unwrap();
+}
 fn open(game: &mut Game<'_>, pos: (i32, i32, i32), luck: f64) {
     game.as_guest(12, |g| {
-        let p = g.player.as_mut().unwrap();
-        let key = p.attributes.key("minecraft:luck").unwrap();
-        let h = p.attributes.get_instance(Some(key)).unwrap().unwrap();
-        p.attributes
-            .edit(&h, |a, o| a.set_base_value(luck, o))
-            .unwrap();
+        set_luck(g, luck);
         assert!(
             g.native_acting_player().is_some(),
             "the opener must be admitted"
@@ -204,6 +209,24 @@ fn hopper_pull_unpacks_source_once() {
             count(g, (8, 63, 8), "minecraft:diamond") + count(g, POS, "minecraft:diamond"),
             1
         );
+    });
+}
+
+/// A null-player unpack (the hopper's) rolls with the level facts at the
+/// origin: a `location_check` on the container's own block decides the pool.
+fn hopper_pull_reads_the_origin_block() {
+    with_game(|g| {
+        assert!(g.run_command("setblock 8 63 8 minecraft:hopper"));
+        place(g, POS, "test:origin_chest", 37);
+        g.hopper_try_move_items((8, 63, 8));
+        consumed(g, POS);
+        assert_eq!(count(g, (8, 63, 8), "minecraft:diamond"), 1);
+        // The same chest under a table gated on a different block pays nothing.
+        place(g, (10, 64, 8), "test:origin_log", 37);
+        assert!(g.run_command("setblock 10 63 8 minecraft:hopper"));
+        g.hopper_try_move_items((10, 63, 8));
+        consumed(g, (10, 64, 8));
+        assert_eq!(count(g, (10, 63, 8), "minecraft:diamond"), 0);
     });
 }
 
@@ -261,6 +284,81 @@ fn block_break_unpacks_before_contents_drop() {
         g.as_guest(12, |g| g.break_block([8, 64, 8]).unwrap())
             .unwrap();
         assert_eq!(dropped(g, "minecraft:diamond"), 1);
+    });
+}
+
+fn place_shulker(game: &mut Game<'_>, pos: (i32, i32, i32), table: &str, seed: i64) {
+    assert!(game.run_command(&format!(
+        "setblock {} {} {} minecraft:shulker_box{{LootTable:\"{table}\",LootTableSeed:{seed}L}}",
+        pos.0, pos.1, pos.2
+    )));
+    pending_seed(game, pos, &[seed]);
+}
+/// What the dropped boxes carry of `item`, in their container component.
+fn boxed(game: &Game<'_>, item: &str) -> u32 {
+    game.dropped
+        .iter()
+        .filter(|d| &*d.stack.item == "minecraft:shulker_box")
+        .map(|d| {
+            d.stack.data().map_or(0, |data| {
+                data.container
+                    .iter()
+                    .filter(|(_, s)| &*s.item == item)
+                    .map(|(_, s)| s.count)
+                    .sum::<u32>()
+            })
+        })
+        .sum()
+}
+
+fn shulker_break_uses_breaking_player() {
+    with_game(|g| {
+        use horizon_client::advancements::Tree;
+        let files = [
+            ("advancement/parity:box_luck".into(), vec![br#"{"criteria":{"loot":{"trigger":"minecraft:player_generates_container_loot","conditions":{"loot_tables":"test:first_access"}}}}"#.to_vec()]),
+            ("advancement/parity:box_entity".into(), vec![br#"{"criteria":{"loot":{"trigger":"minecraft:player_generates_container_loot","conditions":{"loot_tables":"test:entity"}}}}"#.to_vec()]),
+        ];
+        g.adv.tree = Arc::new(Tree::load_with(
+            &g.options.resources.join("data"),
+            &PackOverlay {
+                files: &files,
+                ..PackOverlay::NONE
+            },
+        ));
+        g.adv.loaded = true;
+        let luck_adv = g.adv.tree.by_id["parity:box_luck"];
+        let entity_adv = g.adv.tree.by_id["parity:box_entity"];
+        // A break with no player breaker (`setblock destroy`): luck 0, no trigger.
+        place_shulker(g, POS, TABLE, 37);
+        assert!(g.run_command("setblock 8 64 8 minecraft:air destroy"));
+        consumed(g, POS);
+        assert_eq!(boxed(g, "minecraft:diamond"), 1);
+        g.as_guest(12, |g| {
+            assert!(!g.adv.progress.done(&g.adv.tree.list[luck_adv]))
+        })
+        .unwrap();
+        // A player with Luck 2 breaking it: bonus rolls and the trigger.
+        place_shulker(g, POS, TABLE, 37);
+        g.dropped.clear();
+        g.as_guest(12, |g| {
+            g.creative = false;
+            set_luck(g, 2.0);
+            g.break_block([8, 64, 8]).unwrap();
+            assert!(g.adv.progress.done(&g.adv.tree.list[luck_adv]));
+        })
+        .unwrap();
+        assert_eq!(boxed(g, "minecraft:diamond"), 3);
+        // This-entity: `test:entity` pays only when this-entity is a player.
+        place_shulker(g, POS, "test:entity", 37);
+        g.dropped.clear();
+        g.as_guest(12, |g| {
+            g.creative = false;
+            set_luck(g, 0.0);
+            g.break_block([8, 64, 8]).unwrap();
+            assert!(g.adv.progress.done(&g.adv.tree.list[entity_adv]));
+        })
+        .unwrap();
+        assert_eq!(boxed(g, "minecraft:emerald"), 1);
     });
 }
 
@@ -1123,6 +1221,10 @@ fn transfers_between_containers() {
             hopper_pull_unpacks_source_once as fn(),
         ),
         (
+            "hopper_pull_reads_the_origin_block",
+            hopper_pull_reads_the_origin_block as fn(),
+        ),
+        (
             "hopper_push_unpacks_destination_once",
             hopper_push_unpacks_destination_once as fn(),
         ),
@@ -1167,6 +1269,10 @@ fn player_and_world_triggers() {
         (
             "block_break_unpacks_before_contents_drop",
             block_break_unpacks_before_contents_drop as fn(),
+        ),
+        (
+            "shulker_break_uses_breaking_player",
+            shulker_break_uses_breaking_player as fn(),
         ),
         (
             "explosion_unpacks_before_contents_drop",

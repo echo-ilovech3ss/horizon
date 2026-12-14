@@ -12,6 +12,7 @@ mod bed_border;
 /// the egg may pick, it stays where it is, with no level event and no block
 /// change; around the egg it moves as before.
 #[test]
+#[ignore = "daily"]
 fn a_dragon_egg_teleports_only_inside_the_world_border() {
     let mut w = world!();
     // A floor wide enough that the air and ground checks accept most picks,
@@ -45,6 +46,40 @@ fn a_dragon_egg_teleports_only_inside_the_world_border() {
     );
 }
 
+/// `CopperGolemStatueBlock.useItemOn`: an axe (`ItemStack.is(#minecraft:axes)`)
+/// leaves the pose alone; anything else turns it -- even an item merely
+/// named `*_axe` that no axes tag holds, and even an empty hand.
+#[test]
+#[ignore = "daily"]
+fn a_statue_turns_for_anything_but_an_axe() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    let standing = w.id(
+        "copper_golem_statue",
+        &[
+            ("facing", "north"),
+            ("copper_golem_pose", "standing"),
+            ("waterlogged", "false"),
+        ],
+    );
+    w.put(pos, standing);
+    assert_eq!(
+        w.use_item(pos, "minecraft:wooden_axe"),
+        InteractionResult::Pass,
+        "a vanilla axe does not turn the statue"
+    );
+    assert_eq!(w.prop(pos, "copper_golem_pose"), "standing");
+    assert_eq!(
+        w.use_item(pos, "minecraft:fake_axe"),
+        InteractionResult::Success,
+        "an *_axe name outside #minecraft:axes is no axe"
+    );
+    assert_eq!(w.prop(pos, "copper_golem_pose"), "sitting");
+    w.put(pos, standing);
+    assert_eq!(w.use_empty_hand(pos), InteractionResult::Success);
+    assert_eq!(w.prop(pos, "copper_golem_pose"), "sitting");
+}
+
 /// `BlockState.canSurvive` for a cactus flower standing at `pos`.
 fn survives(w: &mut World<'_>, pos: BlockPos) -> bool {
     let flower = w.id("cactus_flower", &[]);
@@ -58,6 +93,7 @@ fn survives(w: &mut World<'_>, pos: BlockPos) -> bool {
 /// `ShulkerBoxBlock.getBlockSupportShape`: an open box is the one-pixel plate
 /// opposite `facing`, not the closed full cube a shape cache would give.
 #[test]
+#[ignore = "daily"]
 fn a_cactus_flower_follows_a_shulker_boxs_live_support_shape() {
     let mut w = world!();
     let box_pos = BlockPos::new(0, 1, 0);

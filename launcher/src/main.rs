@@ -227,24 +227,6 @@ enum PrepareFix {
     Mojang(String),
 }
 
-/// The opening: the wordmark holds at least `OPENING_HOLD` (until the release
-/// list is in, at most `OPENING_MAX`), then the launcher appears over `OPENING_REVEAL`.
-const OPENING_HOLD: Duration = horizon_theme::OPENING_HOLD;
-const OPENING_MAX: Duration = horizon_theme::OPENING_MAX;
-const OPENING_REVEAL: Duration = horizon_theme::OPENING_REVEAL;
-
-/// The phase of the opening at one moment: how far the reveal has gone, 0 to 1.
-struct Opening {
-    /// Set on the first frame, so a slow start does not eat into the hold.
-    started: Option<Instant>,
-    reveal: Option<Instant>,
-    focus: FocusHandle,
-}
-
-fn ease_out_cubic(x: f32) -> f32 {
-    horizon_theme::ease_out_cubic(x)
-}
-
 enum Load<T> {
     Loading,
     Ready(T),
@@ -264,6 +246,17 @@ enum InstallSource {
 struct QueuedInstall {
     release: Release,
     source: InstallSource,
+}
+
+#[derive(Clone, Copy)]
+struct BuildImportRoute {
+    origin: Page,
+    dropped: bool,
+}
+
+struct PendingBuildImport {
+    path: std::path::PathBuf,
+    instance: instances::Instance,
 }
 
 struct Launcher {
@@ -294,7 +287,6 @@ struct Launcher {
     mods_sticky: sticky::Sticky,
     /// The rows of the page's long list (Versions) last drawn.
     long_list: cull::Cull,
-    opening: Option<Opening>,
     updates: Updates,
     checked: Option<Instant>,
     update_error: Option<String>,
@@ -363,6 +355,19 @@ struct Launcher {
     /// and why the last one failed.
     importing_build: bool,
     import_error: Option<String>,
+    /// A picked or dropped build waiting for the player to trust it (`build_import_consent`).
+    pending_build_import: Option<PendingBuildImport>,
+    /// A finished "Build and play" waiting for the unsigned-build consent dialog to close.
+    deferred_play_after_build: Option<(String, String)>,
+    /// Routing for the build import that is waiting for consent or running.
+    active_build_import_route: Option<BuildImportRoute>,
+    /// The page where a dropped build import started, so its progress and result stay there.
+    build_import_origin: Option<Page>,
+    build_import_dropped: bool,
+    /// The unsigned-build question owns focus while it is visible.
+    build_import_focus: FocusHandle,
+    build_import_cancel_focus: FocusHandle,
+    build_import_trust_focus: FocusHandle,
     /// Native mods (`native_mods`, on the Mods page): the build's step while it runs, why it
     /// failed, and the warning before a build while it is open, with the mods it names.
     native_step: Option<String>,
@@ -485,6 +490,8 @@ struct Launcher {
     /// ends or the player answers.
     api_notice: std::cell::RefCell<Option<ApiNoticeOf>>,
     crash: Option<Crash>,
+    /// The player pressed Stop for the running game, so its killed exit does not auto-open logs.
+    client_stop_pressed: bool,
     /// The Servers page (`servers_page.rs`).
     servers: servers_page::Servers,
     /// Its Friends over the internet panel (`internet.rs`).
@@ -835,6 +842,58 @@ mod tests {
         assert_eq!(
             super::row_menu_after_press(Some(("Other".into(), true)), "Horizon"),
             open("Horizon")
+        );
+    }
+
+    #[test]
+    fn right_clicking_another_row_moves_the_open_menu_there() {
+        use gpui::{point, px};
+        // Horizon's menu was open; this press lands on Other's row, so the menu's
+        // mouse-down-out already closed Horizon's and recorded its owner there.
+        let at_other = point(px(10.), px(60.));
+        assert_eq!(
+            super::row_menu_after_press_closed(
+                None,
+                Some((at_other, "Horizon".to_string())),
+                Some(at_other),
+                "Other",
+            ),
+            Some(("Other".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn right_clicking_the_row_whose_menu_just_closed_leaves_it_closed() {
+        use gpui::{point, px};
+        let at_horizon = point(px(10.), px(20.));
+        assert_eq!(
+            super::row_menu_after_press_closed(
+                None,
+                Some((at_horizon, "Horizon".to_string())),
+                Some(at_horizon),
+                "Horizon",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_menu_closed_on_empty_space_stays_closed_until_the_next_press() {
+        use gpui::{point, px};
+        // The press on empty space only ran the menu's mouse-down-out: nothing is open,
+        // and its record sits at that empty position.
+        let at_empty = point(px(200.), px(20.));
+        let at_horizon = point(px(10.), px(20.));
+        let closed = Some((at_empty, "Horizon".to_string()));
+        // The next press, on Horizon's row at its own position, is new: it opens.
+        assert_eq!(
+            super::row_menu_after_press_closed(None, closed.clone(), Some(at_horizon), "Horizon",),
+            Some(("Horizon".to_string(), false))
+        );
+        // A keyboard click has no press position, so it toggles as before too.
+        assert_eq!(
+            super::row_menu_after_press_closed(None, closed, None, "Horizon"),
+            Some(("Horizon".to_string(), false))
         );
     }
 

@@ -417,7 +417,7 @@ fn resource_gated_map_on_banner_fires_once_and_toggles_the_real_marker() {
                     ]
                 );
             });
-            let map = &g.maps.data[&42];
+            let map = g.maps.data.get(42).unwrap();
             if marked {
                 assert_eq!(map.banners.len(), 1);
                 assert_eq!(map.banners[0].pos, hit.pos);
@@ -425,6 +425,7 @@ fn resource_gated_map_on_banner_fires_once_and_toggles_the_real_marker() {
             } else {
                 assert!(map.banners.is_empty());
             }
+            drop(map);
             g.as_guest(12, |g| assert_eq!(g.held(), Some(&stack)))
                 .unwrap();
         }
@@ -880,6 +881,71 @@ fn block_use_lodestone_reports_component_edit_on_both_routes() {
             );
             g.as_guest(12, |g| assert_eq!(g.held(), Some(&expected)))
                 .unwrap();
+        }
+    });
+}
+
+/// `FlintAndSteelItem.useOn` fires `PLACED_BLOCK` at the placed fire, before
+/// the stack is hurt; `FireChargeItem.useOn` has no such trigger.
+#[test]
+#[ignore = "daily"]
+fn flint_and_steel_fire_placement_fires_placed_block_but_a_fire_charge_does_not() {
+    mod_platform::__private::install(Arc::from([]));
+    let _recording = Recording::start();
+    crate::game::native_guest_turn_tests::with_guests(|g| {
+        g.build_registries();
+        g.world
+            .chunks
+            .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+        let stone = g
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        let air = g
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:air")
+            .unwrap();
+        for packet in [false, true] {
+            g.world.set(3, 64, 4, stone).unwrap();
+            g.world.set(3, 65, 4, air).unwrap();
+            run_block_use_regression(g, packet, ItemStack::new("minecraft:flint_and_steel", 1));
+            assert_ne!(
+                g.world.block(3, 65, 4),
+                air,
+                "the fire is placed: packet={packet}"
+            );
+            SEEN.with_borrow(|seen| {
+                let placed: Vec<&ItemStack> = seen
+                    .iter()
+                    .filter(|(name, _)| name == "minecraft:placed_block")
+                    .map(|(_, stack)| stack.as_ref().unwrap())
+                    .collect();
+                assert_eq!(placed.len(), 1, "packet={packet}: {seen:?}");
+                // The trigger fires before `hurtAndBreak`: the stack is undamaged.
+                assert_eq!(
+                    placed[0],
+                    &ItemStack::new("minecraft:flint_and_steel", 1),
+                    "packet={packet}"
+                );
+            });
+            g.world.set(3, 65, 4, air).unwrap();
+            run_block_use_regression(g, packet, ItemStack::new("minecraft:fire_charge", 1));
+            assert_ne!(
+                g.world.block(3, 65, 4),
+                air,
+                "the fire charge also places fire: packet={packet}"
+            );
+            SEEN.with_borrow(|seen| {
+                assert!(
+                    seen.iter()
+                        .all(|(name, _)| name != "minecraft:placed_block"),
+                    "packet={packet}: {seen:?}"
+                );
+            });
         }
     });
 }

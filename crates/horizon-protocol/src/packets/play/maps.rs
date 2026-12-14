@@ -38,7 +38,7 @@ impl Codec<Option<MapPatch>> for MapPatchOpt {
         let height = i32::from(r.u8()?);
         let start_x = i32::from(r.u8()?);
         let start_y = i32::from(r.u8()?);
-        let n = r.count(r.remaining())?;
+        let n = r.count_of::<u8>(r.remaining())?;
         let colors = r.bytes(n)?.to_vec();
         Ok(Some(MapPatch {
             start_x,

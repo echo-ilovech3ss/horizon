@@ -820,6 +820,48 @@ pub(super) fn compute_hiz_supported(adapter: &wgpu::Adapter, device: &wgpu::Devi
             .contains(wgpu::TextureUsages::TEXTURE_BINDING)
 }
 
+/// Decodes one mapped occlusion readback buffer in a single zero-allocation pass, updating
+/// `seen` / `seen_tiles` and returning `([hidden_count, total_results], hidden_index_share)`.
+///
+/// The mapped byte range is not guaranteed to be 4-byte aligned (a Vega 11 on Windows panicked in
+/// `bytemuck::cast_slice`), so words are decoded via `u32::from_ne_bytes` from `as_chunks::<4>()`.
+fn apply_readback(
+    data: &[u8],
+    slots: &[u32],
+    indices: &[u32],
+    stamp: u32,
+    total: u64,
+    seen: &mut Vec<bool>,
+    seen_tiles: &mut Vec<bool>,
+) -> ([usize; 2], f32) {
+    let chunks = data.as_chunks::<4>().0;
+    let results_len = chunks.len();
+    let (mut hidden, mut hidden_indices) = (0usize, 0u64);
+    for (i, &chunk) in chunks.iter().enumerate() {
+        let result = u32::from_ne_bytes(chunk);
+        let visible = result == stamp;
+        if let Some(&n) = indices.get(i)
+            && !visible
+        {
+            hidden += 1;
+            hidden_indices += u64::from(n);
+        }
+        if let Some(&slot) = slots.get(i) {
+            let (seen_vec, idx) = if slot & TILE != 0 {
+                (&mut *seen_tiles, (slot & !TILE) as usize)
+            } else {
+                (&mut *seen, slot as usize)
+            };
+            if idx >= seen_vec.len() {
+                seen_vec.resize(idx + 1, false);
+            }
+            seen_vec[idx] = visible;
+        }
+    }
+    let share = hidden_indices as f32 / total.max(1) as f32;
+    ([hidden, results_len], share)
+}
+
 impl Cull {
     /// The device feature culling needs, where the adapter has it.
     pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
@@ -1185,29 +1227,15 @@ impl Cull {
             }
             let mapped = r.buffer.slice(..r.slots.len() as u64 * 4);
             if let Ok(data) = mapped.get_mapped_range() {
-                // The mapping isn't guaranteed to be 4-byte aligned (a Vega 11
-                // on Windows panicked in cast_slice), so copy the words out.
-                let results: Vec<u32> = bytemuck::pod_collect_to_vec(&data);
-                let (mut hidden, mut indices) = (0, 0u64);
-                for (&result, &n) in results.iter().zip(&r.indices) {
-                    if result != r.stamp {
-                        hidden += 1;
-                        indices += u64::from(n);
-                    }
-                }
-                let share = indices as f32 / r.total.max(1) as f32;
-                self.hidden = ([hidden, results.len()], share);
-                for (&slot, &result) in r.slots.iter().zip(&results) {
-                    let (seen, slot) = if slot & TILE != 0 {
-                        (&mut self.seen_tiles, (slot & !TILE) as usize)
-                    } else {
-                        (&mut self.seen, slot as usize)
-                    };
-                    if slot >= seen.len() {
-                        seen.resize(slot + 1, false);
-                    }
-                    seen[slot] = result == r.stamp;
-                }
+                self.hidden = apply_readback(
+                    &data,
+                    &r.slots,
+                    &r.indices,
+                    r.stamp,
+                    r.total,
+                    &mut self.seen,
+                    &mut self.seen_tiles,
+                );
             }
             r.buffer.unmap();
             r.state.store(FREE, Ordering::Release);
@@ -2415,6 +2443,80 @@ struct Rect {
         .expect("Cull::pick(Compute) must succeed on qualifying adapter");
         assert_eq!(compute.depth_test, DepthTest::Compute);
         assert!(compute.hiz_read_layout().is_some());
+    }
+
+    #[test]
+    fn apply_readback_matches_pod_collect_aligned_and_unaligned() {
+        let stamp = 42u32;
+        let words: [u32; 6] = [stamp, 0, stamp, 7, 41, stamp];
+        let slots: [u32; 6] = [0, 3, TILE | 1, 5, TILE | 4, 2];
+        let indices: [u32; 6] = [120, 60, 240, 180, 90, 30];
+        let total = 720u64;
+
+        let raw_aligned: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        // Reference calculation using `bytemuck::pod_collect_to_vec`.
+        let ref_results: Vec<u32> = bytemuck::pod_collect_to_vec(&raw_aligned);
+        let (mut ref_hidden, mut ref_indices) = (0usize, 0u64);
+        for (&r, &n) in ref_results.iter().zip(&indices) {
+            if r != stamp {
+                ref_hidden += 1;
+                ref_indices += u64::from(n);
+            }
+        }
+        let ref_share = ref_indices as f32 / total.max(1) as f32;
+        let mut ref_seen = Vec::new();
+        let mut ref_tiles = Vec::new();
+        for (&slot, &r) in slots.iter().zip(&ref_results) {
+            let (v, idx) = if slot & TILE != 0 {
+                (&mut ref_tiles, (slot & !TILE) as usize)
+            } else {
+                (&mut ref_seen, slot as usize)
+            };
+            if idx >= v.len() {
+                v.resize(idx + 1, false);
+            }
+            v[idx] = r == stamp;
+        }
+
+        // Test aligned (offset 0) and every unaligned offset (1, 2, 3).
+        let mut padded = vec![0xAAu8; 3 + raw_aligned.len()];
+        let mut seen = Vec::new();
+        let mut seen_tiles = Vec::new();
+        for offset in 0..4 {
+            padded[offset..offset + raw_aligned.len()].copy_from_slice(&raw_aligned);
+            let slice = &padded[offset..offset + raw_aligned.len()];
+            let (counts, share) = apply_readback(
+                slice,
+                &slots,
+                &indices,
+                stamp,
+                total,
+                &mut seen,
+                &mut seen_tiles,
+            );
+            assert_eq!(counts, [ref_hidden, ref_results.len()]);
+            assert_eq!(share.to_bits(), ref_share.to_bits());
+            assert_eq!(seen, ref_seen);
+            assert_eq!(seen_tiles, ref_tiles);
+        }
+
+        // Steady-state capacity/pointer stability after warmup.
+        let (seen_cap, seen_ptr) = (seen.capacity(), seen.as_ptr());
+        let (tile_cap, tile_ptr) = (seen_tiles.capacity(), seen_tiles.as_ptr());
+        let _ = apply_readback(
+            &raw_aligned,
+            &slots,
+            &indices,
+            stamp,
+            total,
+            &mut seen,
+            &mut seen_tiles,
+        );
+        assert_eq!((seen.capacity(), seen.as_ptr()), (seen_cap, seen_ptr));
+        assert_eq!(
+            (seen_tiles.capacity(), seen_tiles.as_ptr()),
+            (tile_cap, tile_ptr)
+        );
     }
 
     #[test]

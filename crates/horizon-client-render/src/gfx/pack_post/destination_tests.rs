@@ -256,7 +256,7 @@ impl Fixture {
     }
 
     pub(super) fn render(&self, post: &mut PackPost, size: [u32; 2]) -> Vec<[u8; 4]> {
-        self.render_with_terrain(post, size, &mut |_, _, _, _| {})
+        self.render_with_terrain(post, size, &mut |_, _, _, _, _| {})
     }
 
     /// `render`, with `terrain` drawing the game's terrain lists.
@@ -451,6 +451,7 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         sky: crate::environment::Sky::default(),
         distance: 12.0,
         detail_distance: 12.0,
+        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         cave_culling: false,

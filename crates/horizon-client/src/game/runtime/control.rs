@@ -7,20 +7,75 @@ use horizon_client::{Result, items::ItemStack};
 use horizon_core::geometry::Vec3;
 use serde_json::{Value, json};
 use std::{
-    sync::mpsc::Sender,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
     time::{Duration, Instant},
 };
 use winit::{event::MouseButton, keyboard::KeyCode};
 
 /// The control protocol's version (`docs/api/stability.md`): before 1.0 an
 /// addition makes the next patch and a breaking change the next line.
-const PROTOCOL: &str = "0.1.2";
+const PROTOCOL: &str = "0.1.3";
 
 /// The command groups the game serves, as `help` chains them: what `hello` reports as its features.
 const FEATURES: &[&str] = &[
     "game", "station", "blocks", "lan", "friends", "render", "sculk", "agent", "ui", "options",
-    "events", "saves", "pad", "studio", "export",
+    "events", "saves", "pad", "studio", "export", "audio",
 ];
+
+/// One capture's snapshot as a JSON object (the `audio record` replies and
+/// `audio status`'s `capture`): format and counters beside the timing counts
+/// `started_stream_frame`, `ended_stream_frame`, `started_unix_ms` and
+/// `started_tick` a video alignment needs.
+fn capture_json(s: &horizon_client::audio::CaptureSnapshot) -> Value {
+    json!({
+        "active": s.active,
+        "finalizing": s.finalizing,
+        "failed": s.failed,
+        "error": s.error,
+        "path": s.path,
+        "sample_rate": s.sample_rate,
+        "channels": s.channels,
+        "frames_written": s.frames_written,
+        "frames_pushed": s.frames_pushed,
+        "bytes_written": s.bytes_written,
+        "started_stream_frame": s.started_stream_frame,
+        "ended_stream_frame": s.ended_stream_frame,
+        "started_unix_ms": s.started_unix_ms,
+        "started_tick": s.started_tick,
+        "duration_seconds": s.duration_seconds,
+    })
+}
+
+/// `audio status`: the listener, the live output and the capture state.
+fn record_status_json(snapshot: &horizon_client::audio::CaptureSnapshot) -> Value {
+    let mut value = capture_json(snapshot);
+    let capture_error = value
+        .as_object_mut()
+        .expect("capture object")
+        .remove("error");
+    value["capture_error"] = capture_error.unwrap_or(Value::Null);
+    value["ok"] = true.into();
+    value
+}
+
+fn audio_status_json(st: &horizon_client::audio::AudioStatus) -> Value {
+    json!({
+        "ok": true,
+        "listener": { "position": st.listener, "yaw": st.listener_yaw, "pitch": st.listener_pitch },
+        "live": st.live,
+        "output": st.output.as_ref().map(|o| json!({
+            "device": o.device_name,
+            "sample_rate": o.sample_rate,
+            "channels": o.channels,
+            "sample_format": o.sample_format,
+        })),
+        "capture": capture_json(&st.capture),
+    })
+}
 
 /// `hello`: the protocol the socket speaks, the game's release and the command groups it serves.
 fn hello() -> Value {
@@ -56,6 +111,10 @@ const HELP: &[&str] = &[
     "screenshot PATH                write the next frame as PNG",
     "panorama PATH [--size N] [--format cube|equirect]  360-degree capture of the world (no HUD) over six frames, as PNG(s)",
     "export start|step|stop|status  capture offscreen on a fixed clock (horizon-ctl export --help)",
+    "audio status                  listener, live output format and capture state",
+    "audio record start PATH       record the final output mix to a float WAV (explicit only; needs a live output stream)",
+    "audio record stop             stop the recording, finalizing the WAV with its final stats",
+    "audio record status           the active or last capture: counters, error, timing metadata",
     "screenshot-sequence FRAMES STEP_MS PATH|cancel  a shader pack's first frames on a set clock (HORIZON_STILL), the last as PNG",
     "chat TEXT                      send a chat line or /command as if typed",
     "type TEXT                      type into the open chat box (key enter tap sends)",
@@ -77,6 +136,14 @@ const HELP: &[&str] = &[
     "credits [poem] [SCROLL]        roll the credits (with the end poem), or hold them SCROLL pixels in",
     "quit                           save and exit",
 ];
+
+/// A running `bench SECONDS [raw]` command.
+pub struct PendingBench {
+    deadline: Instant,
+    reply: Sender<String>,
+    raw: bool,
+    cancelled: Arc<AtomicBool>,
+}
 
 /// A view-only camera pose from the control socket (`camera pose`). The player, their input,
 /// movement packets and where chunks stream from stay unchanged; only the rendered view follows it.
@@ -129,6 +196,7 @@ pub struct Flight {
     /// Reply with every frame time too (`fly ... PITCH raw`).
     raw: bool,
     reply: Sender<String>,
+    cancelled: Arc<AtomicBool>,
     /// The world's smoothed tick time each frame (the F3 server line): the
     /// server thread's when single player runs on one.
     tick_ms: Vec<f32>,
@@ -137,6 +205,14 @@ pub struct Flight {
 impl Game<'_> {
     /// Move the camera along the running flight; reply when it ends.
     pub(super) fn advance_flight(&mut self) {
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|f| f.cancelled.load(Ordering::Relaxed))
+        {
+            self.flight = None;
+            return;
+        }
         let tick_ms = self
             .integrated
             .as_ref()
@@ -256,20 +332,40 @@ impl Game<'_> {
     }
     fn reset_frame_stats(&mut self) {
         self.frame_stats.reset();
+        if let Some(r) = self.renderer.as_mut() {
+            r.reset_pass_times();
+        }
         if let Some(culler) = self.occlusion.asynchronous() {
             culler.reset_stats();
         }
     }
+    fn drop_cancelled_benchmarks(&mut self) {
+        if self
+            .pending_bench
+            .as_ref()
+            .is_some_and(|b| b.cancelled.load(Ordering::Relaxed))
+        {
+            self.pending_bench = None;
+        }
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|f| f.cancelled.load(Ordering::Relaxed))
+        {
+            self.flight = None;
+        }
+    }
     pub(super) fn poll_control(&mut self, event_loop: &dyn EventLoopCtl) {
-        if let Some((deadline, reply, raw)) = self.pending_bench.take() {
-            if Instant::now() >= deadline {
+        self.drop_cancelled_benchmarks();
+        if let Some(bench) = self.pending_bench.take() {
+            if Instant::now() >= bench.deadline {
                 let mut summary = self.summary_with_passes();
-                if raw {
+                if bench.raw {
                     self.add_raw_series(&mut summary);
                 }
-                let _ = reply.send(summary.to_string());
+                let _ = bench.reply.send(summary.to_string());
             } else {
-                self.pending_bench = Some((deadline, reply, raw));
+                self.pending_bench = Some(bench);
             }
         }
         // Without frames too: a screenshot no frame takes fails rather than waiting for good.
@@ -312,6 +408,8 @@ impl Game<'_> {
     }
 
     pub(super) fn poll_control_requests(&mut self, event_loop: &dyn EventLoopCtl) {
+        // Reply to a deferred audio stop even when no new command is queued.
+        self.audio.poll_capture();
         while let Some(request) = self.control.as_ref().and_then(|c| c.try_recv()) {
             // Once per line received, not once per handler: a deferred `ui`
             // comes back through `ui_wait` and must not be traced twice.
@@ -325,7 +423,12 @@ impl Game<'_> {
     }
 
     fn answer(&mut self, request: horizon_client::control::Request, event_loop: &dyn EventLoopCtl) {
-        let reply = match self.control_command(&request.line, &request.reply, event_loop) {
+        let reply = match self.control_command_with_cancel(
+            &request.line,
+            &request.reply,
+            &request.cancelled,
+            event_loop,
+        ) {
             Ok(Some(value)) => value,
             // Deferred: the command keeps its own reply channel.
             Ok(None) => return,
@@ -420,6 +523,17 @@ impl Game<'_> {
         reply: &Sender<String>,
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.control_command_with_cancel(line, reply, &cancelled, event_loop)
+    }
+
+    fn control_command_with_cancel(
+        &mut self,
+        line: &str,
+        reply: &Sender<String>,
+        cancelled: &Arc<AtomicBool>,
+        event_loop: &dyn EventLoopCtl,
+    ) -> Result<Option<Value>> {
         // A tap's or an up's release must run even when a dialog, the sign
         // editor or a screen consumes the key, there is no world, or a
         // command handler returns an error: a lost release keeps Shift down.
@@ -430,7 +544,7 @@ impl Game<'_> {
             Some("key" | "mouse" | "type")
         );
         let result = self.with_user_input(input, |game| {
-            game.control_command_inner(line, reply, event_loop)
+            game.control_command_inner(line, reply, cancelled, event_loop)
         });
         self.settle_title_mode();
         // After handling, as the window's: the mods' mappings and `input_key` hear the key.
@@ -452,10 +566,45 @@ impl Game<'_> {
         }
     }
 
+    /// Capture control: only stop defers the reply until the WAV is finalized.
+    fn audio_command(
+        &mut self,
+        words: &[&str],
+        line: &str,
+        reply: &Sender<String>,
+    ) -> Result<Option<Value>> {
+        const USAGE: &str =
+            "audio status|audio record start PATH|audio record stop|audio record status";
+        match words {
+            ["audio", "status"] => Ok(Some(audio_status_json(&self.audio.audio_status()))),
+            ["audio", "record", "start", ..] => {
+                let path = audio_record_path(line).ok_or(USAGE)?;
+                let snapshot = self.audio.start_capture(path, self.ticks)?;
+                let mut value = capture_json(&snapshot);
+                value["ok"] = true.into();
+                Ok(Some(value))
+            }
+            ["audio", "record", "stop"] => {
+                let reply = reply.clone();
+                self.audio.stop_capture(move |snapshot| {
+                    let mut value = capture_json(&snapshot);
+                    value["ok"] = (!snapshot.failed).into();
+                    let _ = reply.send(value.to_string());
+                })?;
+                Ok(None)
+            }
+            ["audio", "record", "status"] => {
+                Ok(Some(record_status_json(&self.audio.capture_snapshot())))
+            }
+            _ => Err(USAGE.into()),
+        }
+    }
+
     fn control_command_inner(
         &mut self,
         line: &str,
         reply: &Sender<String>,
+        cancelled: &Arc<AtomicBool>,
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -525,6 +674,9 @@ impl Game<'_> {
         if words[0] == "profile" {
             return self.profile_command(&words[1..], reply);
         }
+        if words[0] == "audio" {
+            return self.audio_command(&words, line, reply);
+        }
         if words[0] == "trace" {
             return self.trace_command(&words[1..], reply);
         }
@@ -570,7 +722,7 @@ impl Game<'_> {
                 .chain(super::repro::HELP)
                 .chain(super::studio::HELP)
                 .collect::<Vec<_>>() }))),
-            "setblock" | "fill" | "particle" | "signedit" => self.render_command(&words),
+            "setblock" | "fill" | "particle" | "signedit" => self.render_command(&words, reply),
             "benchmark-fixture"
                 if matches!(
                     self.options.benchmark.as_deref(),
@@ -605,7 +757,7 @@ impl Game<'_> {
                                 .unwrap_or(0)
                         };
                         let before = made(self);
-                        let _ = self.render_command(&words[1..])?;
+                        let _ = self.render_command(&words[1..], reply)?;
                         Ok(Some(json!({ "queued": made(self) - before })))
                     }
                     _ => {
@@ -1423,15 +1575,17 @@ impl Game<'_> {
                 if !(seconds.is_finite() && (0.0..=86_400.0).contains(&seconds)) {
                     return Err("bench takes 0 to 86400 seconds".into());
                 }
-                if self.pending_bench.is_some() {
+                self.drop_cancelled_benchmarks();
+                if self.pending_bench.is_some() || self.flight.is_some() {
                     return Err("a benchmark is already running".into());
                 }
                 self.reset_frame_stats();
-                self.pending_bench = Some((
-                    Instant::now() + Duration::from_secs_f64(seconds),
-                    reply.clone(),
-                    words[2..].contains(&"raw"),
-                ));
+                self.pending_bench = Some(PendingBench {
+                    deadline: Instant::now() + Duration::from_secs_f64(seconds),
+                    reply: reply.clone(),
+                    raw: words[2..].contains(&"raw"),
+                    cancelled: cancelled.clone(),
+                });
                 Ok(None)
             }
             "camera" => match words.get(1).copied() {
@@ -1450,6 +1604,7 @@ impl Game<'_> {
             },
             "fly" => {
                 self.require_world()?;
+                self.drop_cancelled_benchmarks();
                 if self.flight.is_some() || self.pending_bench.is_some() {
                     return Err("a benchmark is already running".into());
                 }
@@ -1465,6 +1620,7 @@ impl Game<'_> {
                     seconds: n(7)?.max(0.1),
                     raw: words.get(9) == Some(&"raw"),
                     reply: reply.clone(),
+                    cancelled: cancelled.clone(),
                     tick_ms: Vec::new(),
                 });
                 Ok(None)
@@ -1577,7 +1733,9 @@ impl Game<'_> {
     fn control_save(&mut self, all: bool) -> Result<()> {
         if all {
             let keys: Vec<_> = self.world.chunks.keys().copied().collect();
-            self.world.modified.extend(keys);
+            for key in keys {
+                self.world.mark_dirty(key);
+            }
         }
         self.save_game()
     }
@@ -1937,7 +2095,16 @@ fn vendor_name(id: u32) -> String {
     }
 }
 
-/// The key a `key <name> tap|up` command releases, whatever its handler does.
+/// After three command words, consume just one delimiter before the path.
+fn audio_record_path(mut line: &str) -> Option<&std::path::Path> {
+    for word in ["audio", "record", "start"] {
+        line = line.trim_start().strip_prefix(word)?;
+        let delimiter = line.chars().next().filter(|c| c.is_whitespace())?;
+        line = &line[delimiter.len_utf8()..];
+    }
+    (!line.is_empty()).then(|| std::path::Path::new(line))
+}
+
 /// A `key KEY down|up|tap|repeat` line's key and action.
 fn socket_key(line: &str) -> Option<(KeyCode, &str)> {
     let mut words = line.split_whitespace();
@@ -1949,6 +2116,7 @@ fn socket_key(line: &str) -> Option<(KeyCode, &str)> {
     }
 }
 
+/// The key a `key <name> tap|up` command releases, whatever its handler does.
 fn released_modifier(line: &str) -> Option<KeyCode> {
     let mut words = line.split_whitespace();
     match (words.next(), words.next(), words.next()) {
@@ -2123,6 +2291,84 @@ mod tests {
         assert!(!title_owns_text(&Screen::Playing, false));
         assert!(!title_owns_text(&Screen::Options, true));
         assert!(!title_owns_text(&Screen::Chat, true));
+    }
+
+    #[test]
+    fn the_audio_record_path_preserves_adjacent_and_trailing_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = dir.path().join("my  take.wav ");
+        let line = format!("audio record start {}", expected.display());
+        let path = audio_record_path(&line).unwrap();
+        std::fs::File::create_new(path).unwrap();
+        assert_eq!(path, expected);
+        assert!(!dir.path().join("my take.wav").exists());
+        assert!(audio_record_path("audio record start ").is_none());
+    }
+
+    #[test]
+    fn a_failed_take_does_not_make_a_status_request_fail() {
+        let snapshot = horizon_client::audio::CaptureSnapshot {
+            error: Some("disk full".into()),
+            failed: true,
+            frames_written: 44,
+            ..Default::default()
+        };
+        let reply = record_status_json(&snapshot);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["failed"], true);
+        assert_eq!(reply["capture_error"], "disk full");
+        assert_eq!(reply["frames_written"], 44);
+        assert!(reply.get("error").is_none());
+    }
+
+    #[test]
+    fn audio_status_names_the_listener_the_output_and_the_capture() {
+        let status = horizon_client::audio::AudioStatus {
+            listener: [1.0, 64.0, -2.0],
+            listener_yaw: 90.0,
+            listener_pitch: -10.0,
+            live: true,
+            output: Some(horizon_client::audio::AudioOutput {
+                device_name: "test device".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                sample_format: "f32".into(),
+            }),
+            capture: horizon_client::audio::CaptureSnapshot {
+                active: true,
+                finalizing: false,
+                failed: false,
+                error: None,
+                path: Some("take.wav".into()),
+                sample_rate: Some(48_000),
+                channels: Some(2),
+                frames_written: 480,
+                frames_pushed: 480,
+                bytes_written: 3840,
+                started_stream_frame: Some(10_000),
+                ended_stream_frame: None,
+                started_unix_ms: Some(1_700_000_000_000),
+                started_tick: Some(42),
+                duration_seconds: Some(0.01),
+            },
+        };
+        let reply = audio_status_json(&status);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["listener"]["position"], json!([1.0, 64.0, -2.0]));
+        assert_eq!(reply["listener"]["yaw"], 90.0);
+        assert_eq!(reply["live"], true);
+        assert_eq!(reply["output"]["device"], "test device");
+        assert_eq!(reply["output"]["sample_rate"], 48_000);
+        assert_eq!(reply["output"]["channels"], 2);
+        let capture = capture_json(&status.capture);
+        assert_eq!(capture["active"], true);
+        assert_eq!(capture["path"], "take.wav");
+        assert_eq!(capture["frames_written"], 480);
+        assert_eq!(capture["started_stream_frame"], 10_000);
+        assert_eq!(capture["started_unix_ms"], 1_700_000_000_000i64);
+        assert_eq!(capture["started_tick"], 42);
+        assert!(capture["error"].is_null());
+        assert!(FEATURES.contains(&"audio"));
     }
 
     #[test]

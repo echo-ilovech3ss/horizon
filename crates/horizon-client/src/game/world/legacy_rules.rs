@@ -30,7 +30,8 @@ impl Game<'_> {
         let spin = self.player.as_ref().map_or(0.0, |p| p.auto_spin_attack_dmg);
         let mut base = if spin > 0.0 { spin } else { attribute };
         // A mace's smash: not in 1.8.9, kept as 26.3 adds it.
-        base += self.smash_damage_bonus(target_kind);
+        // The legacy path names no victim entity to take ORIGIN from.
+        base += self.smash_damage_bonus(target_kind, None);
         let enchant = match (&held, living) {
             (Some(s), true) => legacy_combat::enchant_bonus(s.enchantments(), target_kind),
             _ => 0.0,

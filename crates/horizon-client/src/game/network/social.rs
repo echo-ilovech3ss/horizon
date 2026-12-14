@@ -107,12 +107,34 @@ impl Game<'_> {
     /// `Minecraft.isBlocked`: whether a player's chat is hidden by the player
     /// or the account has blocked them (`PlayerSocialManager
     /// .shouldHideMessageFrom`), never for the player's own.
+    /// The local player's id the sender checks compare against: the remote
+    /// profile on a connection, else the level's player uuid. Reading it
+    /// directly (instead of through `social_players`) keeps a chat line from
+    /// rebuilding the tab list just to discard it.
+    fn social_me(&self) -> u128 {
+        if self.remote.is_some() {
+            self.remote.as_ref().map_or(0, |r| r.profile())
+        } else {
+            self.level.player_uuid.map_or(0, |u| {
+                u.iter()
+                    .fold(0u128, |a, &w| (a << 32) | u128::from(w as u32))
+            })
+        }
+    }
     pub(super) fn social_hides(&mut self, id: u128) -> bool {
         if !self.social.hidden.contains(&id) && !social::is_blocked_player(id) {
             return false;
         }
-        let (_, me) = self.social_players();
-        id != me
+        id != self.social_me()
+    }
+    /// `Minecraft.isFriendOnlyRestricted`: with chat limited to friends
+    /// (`UserFlag.CHAT_FRIENDS_ONLY`), a sender who is not the local player
+    /// is restricted unless the friend list is enabled and holds them.
+    pub(super) fn friend_only_restricted(&mut self, id: u128) -> bool {
+        if !social::chat_friends_only() {
+            return false;
+        }
+        id != self.social_me() && (!social::is_friend_list_enabled() || !social::is_friend(id))
     }
     /// `new SocialInteractionsScreen(lastScreen)`: it opens on All, with an empty search.
     pub(super) fn open_social(&mut self, from_pause: bool) {
@@ -199,7 +221,7 @@ impl Game<'_> {
     }
     /// The server's name: a local world's name, a server's entry in the list.
     fn social_server_name(&self) -> String {
-        match (&self.integrated, self.server_address()) {
+        match (&self.integrated, self.last_server.address()) {
             (Some(server), _) => server.world_name.clone(),
             (None, Some(address)) if self.remote.is_some() => address.to_owned(),
             _ => self.level.name.clone(),

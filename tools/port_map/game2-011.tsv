@@ -148,5 +148,5 @@ OverworldBiomeBuilder.getDebugStringForNoiseValue	port	crates/horizon-world/src/
 OverworldBiomeBuilder.getDebugStringForErosion	inline	crates/horizon-world/src/worldgen/climate/debug.rs::biome_builder_line	band_name over the erosion bands
 OverworldBiomeBuilder.getDebugStringForTemperature	inline	crates/horizon-world/src/worldgen/climate/debug.rs::biome_builder_line	band_name over the temperature bands
 OverworldBiomeBuilder.getDebugStringForHumidity	inline	crates/horizon-world/src/worldgen/climate/debug.rs::biome_builder_line	band_name over the humidity bands
-NoiseRouterData.peaksAndValleys	inline	crates/horizon-world/src/worldgen/climate/debug.rs::peaks_and_valleys	calls TerrainProvider.peaksAndValleys
+NoiseRouterData.peaksAndValleys	port	crates/horizon-world/src/worldgen/climate/debug.rs::peaks_and_valleys	calls TerrainProvider.peaksAndValleys
 TerrainProvider.peaksAndValleys	port	crates/horizon-world/src/worldgen/climate/debug.rs::peaks_and_valleys	weirdness folded into peaks and valleys

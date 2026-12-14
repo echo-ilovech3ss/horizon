@@ -127,7 +127,7 @@ pub fn decode(data: &[u8]) -> Result<Message> {
     let message = match r.varint()? {
         0 => {
             let n = r.count(MAX_COUNT)?;
-            let mut passages = Vec::with_capacity(n);
+            let mut passages = r.vec_for(n)?;
             for _ in 0..n {
                 let id = r.i64()? as u64;
                 let (origin, axis_w, axis_h) = (vec3(&mut r)?, vec3(&mut r)?, vec3(&mut r)?);
@@ -137,6 +137,7 @@ pub fn decode(data: &[u8]) -> Result<Message> {
                 if turn > 3 {
                     return Err(Error::new(format!("passage sync: turn {turn}")));
                 }
+                Reader::grow_charged(&mut passages, n);
                 passages.push(PassageForm {
                     id,
                     origin,
@@ -152,8 +153,9 @@ pub fn decode(data: &[u8]) -> Result<Message> {
         }
         1 => {
             let n = r.count(MAX_COUNT)?;
-            let mut ids = Vec::with_capacity(n);
+            let mut ids = r.vec_for(n)?;
             for _ in 0..n {
+                Reader::grow_charged(&mut ids, n);
                 ids.push(r.i64()? as u64);
             }
             Message::Remove(ids)

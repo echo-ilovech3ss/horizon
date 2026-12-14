@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.symlinks import symlink_or_skip
 from tools.ci.seed_prepared_extras import seed
 
 
@@ -28,7 +29,7 @@ class SeedPreparedExtrasTest(unittest.TestCase):
             outside = root / "private" / "s.ogg"
             outside.parent.mkdir()
             link = target / REL
-            link.symlink_to(outside)
+            symlink_or_skip(link, outside)
 
             self.assertTrue(link.is_symlink())
             self.assertFalse(link.exists())  # dangling: exists() follows the link
@@ -45,7 +46,7 @@ class SeedPreparedExtrasTest(unittest.TestCase):
             outside.parent.mkdir()
             outside.write_bytes(b"SECRET")
             link = target / REL
-            link.symlink_to(outside)
+            symlink_or_skip(link, outside)
 
             with self.assertRaisesRegex(ValueError, "symlink destination"):
                 seed(source, target)
@@ -61,7 +62,7 @@ class SeedPreparedExtrasTest(unittest.TestCase):
             # Replace target/assets (created by _tree) with a symlink to an outside dir.
             shutil.rmtree(target / "assets")
             link = target / "assets"
-            link.symlink_to(outside, target_is_directory=True)
+            symlink_or_skip(link, outside, target_is_directory=True)
 
             self.assertTrue(link.is_symlink())
             with self.assertRaisesRegex(ValueError, "symlink destination"):
@@ -76,7 +77,7 @@ class SeedPreparedExtrasTest(unittest.TestCase):
             inside = target / "elsewhere" / "sounds"
             inside.mkdir(parents=True)
             shutil.rmtree(target / "assets")
-            (target / "assets").symlink_to(inside, target_is_directory=True)
+            symlink_or_skip(target / "assets", inside, target_is_directory=True)
 
             with self.assertRaisesRegex(ValueError, "symlink destination"):
                 seed(source, target)
@@ -107,7 +108,7 @@ class SeedPreparedExtrasTest(unittest.TestCase):
             (target / rel.parent).mkdir(parents=True, exist_ok=True)
             outside = root / "private.json"
             outside.parent.mkdir(exist_ok=True)
-            (target / rel).symlink_to(outside)
+            symlink_or_skip(target / rel, outside)
 
             seed(source, target)  # no error for non-extra paths
             self.assertFalse(outside.exists())

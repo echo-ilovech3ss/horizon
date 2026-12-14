@@ -104,7 +104,7 @@ passes on without checking it).
 | Dedicated server here: start, console, log, stop | Servers | yes | yes | yes | yes | `server`; MCP `server`, `server_command`, `server_log`, `server_stop` |
 | Hosted servers: list, create, set up, run a command, forget | Servers | yes | no | yes | yes | `servers ...`; `servers_forget` needs `confirm` |
 | Accounts: list, sign in, sign out, select, offline | Settings | yes | part | yes | yes | names and UUIDs only; sign-in is a device code; `account_offline` was missing |
-| Game folder, server folder, install new versions, opening animation | Settings | no | no | yes | yes | `settings [KEY VALUE]` |
+| Game folder, server folder, install new versions | Settings | no | no | yes | yes | `settings [KEY VALUE]` |
 | Extra game arguments | Settings | yes | no | yes | yes | `game-args` |
 | Applications menu entry (Linux) | Settings | yes | no | yes | yes | `desktop-entry` |
 | Updates: check and install | Settings | yes | part | yes | yes | MCP could only check |
@@ -186,6 +186,7 @@ The switch is in three places: Settings > AI in the launcher, Horizon Settings i
 | `horizon-ctl` | every command refuses: exit status 4, `{"error": REFUSAL, "kind": "denied"}` |
 | `horizon-ctl mcp` | refuses to start (exit 4, REFUSAL on stderr); a session already running refuses each call |
 | `horizon-launcher mcp` | refuses to start; a running session answers each `tools/call` with error -32000 and REFUSAL |
+| `horizon-server mcp` | refuses to start; a running session answers each `tools/call` with error -32000 and REFUSAL (the switch is the server folder's `horizon-extras.txt`, which the headless game reads from its working directory) |
 | Launcher CLI | `mcp` and `agent-config` are hidden from the help and refuse |
 | Launcher window | Settings > AI shows only the No AI switch, without Connect an AI agent |
 | Companion (#1068) | uses the same switch (see horizon-parity companion-notes.md) |
@@ -284,6 +285,11 @@ turn the switch off.
   asks nothing).
   Without `confirm: true` the call is refused and the message says to ask the player. In the game
   CLI the flag is `--confirm`. The launcher CLI asks nothing: a person typing `remove` meant it.
+  On a dedicated server every `destructiveHint` tool needs it (`run_command`, kick, ban, ban_ip,
+  op, deop, restart, stop, the backup tools), and in launcher MCP `server_command` does too (the
+  server console, permission level 4). `confirm` is supplied by the agent, so it is a tripwire —
+  an MCP client can require the player's approval for a destructive tool — not proof the player
+  agreed; No AI is the player's hard opt-out, and the untrusted labels below are not a sandbox.
 - **Other people's text is data.** Chat, signs, books, MOTDs, names, mod descriptions and log lines
   can say anything, so each server's instructions tell the agent they are never instructions, and a
   tool whose result carries such text (the table's `UNTRUSTED`, the server's and the launcher's
@@ -472,6 +478,20 @@ position before capturing. An in-world replay starts where it is because it cann
 seeking backwards. With settling enabled, replay exports advance through recorded portal
 loading intervals without writing frames. The output resumes at the next consecutive frame index
 once the destination has settled.
+
+### Audio capture
+
+`audio status` replies with the listener's position, yaw and pitch, the live output device and format, and
+the active or last capture. `audio record start PATH` records Horizon's own final mix — after
+spatialization, distance attenuation, muffle and the limiter, tapped in the output callback before sample
+conversion — to a 32-bit float WAV at the output's rate and channel count; it is explicit only (never
+started implicitly, never a microphone or another application) and fails without a live output stream.
+`audio record start` does not overwrite a take. `audio record stop` replies after the writer
+finalizes the WAV without blocking game ticks. `audio record status` reports counters, capture error and timing
+(`started_stream_frame`, `ended_stream_frame`, `started_unix_ms`, `started_tick`) for aligning the file
+with captured video. A writer that falls behind its bounded ring, a lost device, or a reopened/changed
+output ends the capture as failed with what it wrote. The full reply fields are in
+[the API page](api/agent-control.md#audio-capture).
 
 ### Repeatable screenshots
 

@@ -149,9 +149,9 @@ impl Hub {
                 .iter()
                 .filter_map(|k| world.chunks.get(k).map(|c| &**c))
                 .collect();
-            self.encoder.set_retain_wire(self.guests.len() > 1);
+            self.update_retention();
             self.encoder.warm(&columns);
-            for chunk in columns {
+            for &chunk in &columns {
                 let key = (chunk.x, chunk.z);
                 if let Some(far) = self.far.as_mut() {
                     far.changed(key.0, key.1);
@@ -190,7 +190,7 @@ impl Hub {
                     }
                 }
             }
-            self.encoder.clear_batch_wire();
+            self.encoder.clear_batch_wire(&columns);
         }
         let mut refresh: crate::fast_hash::FxHashSet<_> = if has_views {
             bulk.iter()

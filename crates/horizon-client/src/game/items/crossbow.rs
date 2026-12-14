@@ -315,11 +315,17 @@ impl Game<'_> {
             let Some(ammo) = self.get_projectile(stack) else {
                 return;
             };
+            // `Enchantment.entityContext`: ORIGIN is the player's position.
+            let origin = self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]);
             let Some(player) = self.player.as_mut() else {
                 return;
             };
             let ctx = EffectContext {
                 this: Some("minecraft:player"),
+                origin,
                 ..Default::default()
             };
             let shots = enchantments.modify_entity_value(
@@ -371,11 +377,17 @@ impl Game<'_> {
         bow.tidy();
         let weapon = bow.clone();
         let enchantments = self.item_enchantments().clone();
+        // `Enchantment.entityContext`: ORIGIN is the player's position.
+        let origin = self
+            .player
+            .as_ref()
+            .map(|p| [p.position.x, p.position.y, p.position.z]);
         let Some(player) = self.player.as_mut() else {
             return;
         };
         let ctx = EffectContext {
             this: Some("minecraft:player"),
+            origin,
             ..Default::default()
         };
         let spread = enchantments
@@ -406,6 +418,7 @@ impl Game<'_> {
         let mut direction = 1.0;
         let view = glam::DVec3::from_array(view_vector(self.yaw, self.pitch));
         let up = glam::DVec3::from_array(view_vector(self.yaw, self.pitch - 90.0));
+        let mut broke = false;
         for (index, ammo) in charged.iter().enumerate() {
             let angle = offset + direction * index.div_ceil(2) as f32 * step;
             direction = -direction;
@@ -488,15 +501,23 @@ impl Game<'_> {
             let was_held = self.held().is_some();
             self.damage_held(if rocket { 3 } else { 1 });
             if was_held && self.held().is_none() {
+                broke = true;
                 break;
             }
         }
         // CrossbowItem.performShooting: SHOT_CROSSBOW with the crossbow, which
-        // is an empty stack (no match) when the shots broke it.
+        // is an empty stack (no match) when the shots broke it. The used
+        // statistic reads the weapon's item after the volley on the same
+        // stack, so a volley that broke it counts for air, the emptied
+        // stack's item, and an intact volley counts for the crossbow.
         if let Some(stack) = self.held().cloned() {
             self.trigger_item("minecraft:shot_crossbow", &stack);
-            self.award_stat("used", &stack.item, 1);
         }
+        self.award_stat(
+            "used",
+            if broke { "minecraft:air" } else { &weapon.item },
+            1,
+        );
     }
 }
 
@@ -623,6 +644,39 @@ mod tests {
             .map(|s| s.position)
             .collect();
         assert_eq!(at, vec![feet]);
+    }
+
+    /// `CrossbowItem.performShooting` reads the used statistic's item from
+    /// the weapon stack after the volley: a volley that breaks the crossbow
+    /// empties the stack, whose item is air, so the use counts for air; an
+    /// intact volley counts for the crossbow.
+    #[test]
+    #[ignore = "daily"]
+    fn crossbow_volleys_award_the_used_statistic_for_the_post_volley_stack() {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let mut resources = None;
+        let (mut game, _) = game_with_player(&mut resources, &root);
+        game.creative = false;
+        let max_damage = game.items().get(CROSSBOW).unwrap().max_damage;
+        assert_eq!(game.stats.get("used", CROSSBOW), 0);
+        assert_eq!(game.stats.get("used", "minecraft:air"), 0);
+
+        let mut crossbow = ItemStack::new(CROSSBOW, 1);
+        crossbow.damage = max_damage - 1;
+        crossbow.data_mut().charged = vec![ItemStack::new(ARROW, 1)];
+        *game.held_mut() = Some(crossbow);
+        game.shoot_crossbow();
+        assert!(game.held().is_none());
+        assert_eq!(game.stats.get("used", CROSSBOW), 0);
+        assert_eq!(game.stats.get("used", "minecraft:air"), 1);
+
+        let mut crossbow = ItemStack::new(CROSSBOW, 1);
+        crossbow.data_mut().charged = vec![ItemStack::new(ARROW, 1)];
+        *game.held_mut() = Some(crossbow);
+        game.shoot_crossbow();
+        assert!(game.held().is_some());
+        assert_eq!(game.stats.get("used", CROSSBOW), 1);
+        assert_eq!(game.stats.get("used", "minecraft:air"), 1);
     }
 
     /// `AbstractArrow(type, owner, level, ...)` and

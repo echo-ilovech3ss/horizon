@@ -151,11 +151,18 @@ pub(super) struct CoreTables {
     pub(super) environment: Environment,
     pub(super) collision: Arc<BlockCollisionRegistry<'static>>,
 }
+pub(super) type BehaviourSources = (
+    serde_json::Value,
+    Vec<horizon_client::blocks::GameplayProjection>,
+);
 /// The block facts and the tables read from them.
 pub(super) struct GameplayTables {
-    pub(super) behaviour_json: serde_json::Value,
+    /// The parsed `block-behaviours.json` and the gameplay projection, kept
+    /// for `rest.behaviours` when the block facts were decoded from the
+    /// sources. `None` when they came from the snapshot: the behaviours then
+    /// load by themselves, from their own snapshot or the sources.
+    pub(super) behaviour_sources: Option<BehaviourSources>,
     pub(super) facts: BlockFacts,
-    pub(super) gameplay_projection: Vec<horizon_client::blocks::GameplayProjection>,
     pub(super) light: LightTables,
     pub(super) motion: MotionResources,
 }
@@ -339,16 +346,32 @@ pub(super) fn gameplay_tables(
     progress: &Progress,
 ) -> std::result::Result<GameplayTables, String> {
     let facts_step = startup::step("core.block_facts");
-    // Read whole, then parsed from the buffer: `serde_json::from_reader`
-    // pulls through a `BufReader` and is measurably slower on a file this
-    // size than one read plus `from_slice`, which is how `BlockFacts` next
-    // door already reads its own. Same value either way.
-    let behaviour_json: serde_json::Value =
-        horizon_world::json_file::read(&root.join("block-behaviours.json"))
-            .map_err(|e| e.to_string())?;
-    let (facts, gameplay_projection) =
-        BlockFacts::load_with_projection(root, assets.registry, &behaviour_json, parallel)
-            .map_err(|e| e.to_string())?;
+    // The game folder's snapshot when it matches this build and these
+    // sources: parsing the two documents below is most of this step.
+    let (facts, behaviour_sources) = match BlockFacts::load_snapshot(root, assets.registry) {
+        Some(facts) => (facts, None),
+        None => {
+            // Stamps of the sources before they are read, so the background
+            // snapshot store can skip its write if they change under the
+            // load (metadata only; the hash stays on the store's thread).
+            let stamps_before =
+                horizon_world::level::data::snapshots::source_stamps(root).ok();
+            // Read whole, then parsed from the buffer: `serde_json::from_reader`
+            // pulls through a `BufReader` and is measurably slower on a file this
+            // size than one read plus `from_slice`, which is how `BlockFacts` next
+            // door already reads its own. Same value either way.
+            let behaviour_json: serde_json::Value =
+                horizon_world::json_file::read(&root.join("block-behaviours.json"))
+                    .map_err(|e| e.to_string())?;
+            let (facts, gameplay_projection) =
+                BlockFacts::load_with_projection(root, assets.registry, &behaviour_json, parallel)
+                    .map_err(|e| e.to_string())?;
+            if let Some(stamps_before) = &stamps_before {
+                facts.store_snapshot(root, assets.registry, stamps_before);
+            }
+            (facts, Some((behaviour_json, gameplay_projection)))
+        }
+    };
     drop(facts_step);
     progress.set(2);
     let (light, motion) = std::thread::scope(|scope| {
@@ -416,9 +439,8 @@ pub(super) fn gameplay_tables(
     Ok(GameplayTables {
         light: light?,
         motion: motion?,
-        behaviour_json,
+        behaviour_sources,
         facts,
-        gameplay_projection,
     })
 }
 
@@ -680,9 +702,8 @@ pub(super) fn load_resources(
         visibility,
         gameplay:
             GameplayTables {
-                behaviour_json,
+                behaviour_sources,
                 facts,
-                gameplay_projection,
                 light,
                 motion,
             },
@@ -801,8 +822,7 @@ pub(super) fn load_resources(
                     &resource_root,
                     &resources,
                     &assets,
-                    &behaviour_json,
-                    &gameplay_projection,
+                    behaviour_sources.as_ref(),
                     entity_models.as_deref(),
                     item_defaults.as_ref(),
                     visibility,
@@ -832,8 +852,7 @@ pub(super) fn load_resources(
             &resolved,
             &resources,
             &assets,
-            &behaviour_json,
-            &gameplay_projection,
+            behaviour_sources.as_ref(),
             entity_models.as_deref(),
             item_defaults.as_ref(),
             visibility,
@@ -853,15 +872,19 @@ pub(super) fn load_resources(
     let prepared_at = Instant::now();
     let (game_cpu, renderer_cpu) = if menu {
         let (game_cpu, renderer_cpu) = std::thread::scope(|scope| {
-            let textures = Step::spawn(scope, parallel, "textures", || {
-                startup::time("handoff.renderer_textures", || {
-                    prepare_renderer_textures(&pack)
+            // A role with no window never uploads these textures (a server
+            // prepares none); `build_renderer` prepares its own when handed none.
+            let textures = (!headless).then(|| {
+                Step::spawn(scope, parallel, "textures", || {
+                    startup::time("handoff.renderer_textures", || {
+                        prepare_renderer_textures(&pack)
+                    })
                 })
             });
             let game_cpu = startup::time("handoff.game_cpu", || {
                 GameCpuResources::load(&resolved, entity_models.as_deref())
             });
-            (game_cpu, textures.join())
+            (game_cpu, textures.map(|textures| textures.join()))
         });
         let game_cpu = match game_cpu {
             Ok(game_cpu) => game_cpu,
@@ -876,7 +899,7 @@ pub(super) fn load_resources(
             "Horizon: handoff CPU resources prepared on worker in {} ms",
             prepared_at.elapsed().as_millis()
         );
-        (Some(game_cpu), Some(renderer_cpu))
+        (Some(game_cpu), renderer_cpu)
     } else {
         (None, None)
     };
@@ -923,9 +946,11 @@ pub(super) fn write_prepared_files(root: PathBuf) {
     if prepared_files::open(&root).is_some() || !root.join("horizon-resources.json").is_file() {
         return;
     }
+    let pending = horizon_core::background_writes::begin();
     let spawned = horizon_guest_stack::builder()
         .name("Prepared data file".into())
         .spawn(move || {
+            let _pending = pending;
             horizon_threads::idle_current();
             let started = Instant::now();
             match prepared_files::write(&root) {
@@ -943,4 +968,52 @@ pub(super) fn write_prepared_files(root: PathBuf) {
             horizon_core::prepared_files::FILE_NAME
         );
     }
+}
+
+/// `--warm-cache`: the loads a start does that keep a snapshot in the game folder's
+/// `.horizon-cache` (the behaviours, the registry, the block facts, the network recipes and
+/// `horizon-data.bin`), then wait for the writers that run beside them. A snapshot that is
+/// valid for this build and these sources is read, not written again.
+pub(super) fn prepare_caches(
+    options: &Options,
+    settings: &Settings,
+    vanilla_root: PathBuf,
+    started: Instant,
+) -> Result<()> {
+    let selected_root = packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &options.mods)
+        .or_else(|_| mods::content_root(&vanilla_root, &options.mods))?;
+    let loaded = load_resources(
+        selected_root,
+        pack_finders::data_packs(&options.mods),
+        None,
+        &vanilla_root,
+        settings,
+        started,
+        false,
+        mods::LoadRole::startup(options.execution_role),
+        &Progress::new(),
+        &mut |_, _| {},
+    )?;
+    // Finish the data file first: `sync_data` fingerprints the resources root for the
+    // recipe snapshot's key, top-level files included, so a `horizon-data.bin` created
+    // afterwards would invalidate the snapshot just written and the next start would
+    // build it again. An existing file skips the write, as on an ordinary start.
+    write_prepared_files(vanilla_root);
+    let data_file_done =
+        horizon_core::background_writes::wait_idle(std::time::Duration::from_secs(300));
+    // The data a world's first entry reads, where the recipe snapshot is made.
+    lan::sync::sync_data(
+        &loaded.root,
+        &loaded.resources.core.item_data,
+        &horizon_world::loot::PackOverlay::NONE,
+    )?;
+    // A writer still pending after five minutes fails the run: the launcher discards this
+    // process's output and checks only its exit status, so a warning here would read as a
+    // prepared cache. Snapshots already written stay written.
+    if !data_file_done
+        || !horizon_core::background_writes::wait_idle(std::time::Duration::from_secs(300))
+    {
+        return Err("some cache files were still being written after five minutes".into());
+    }
+    Ok(())
 }

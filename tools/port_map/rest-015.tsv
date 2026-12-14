@@ -136,20 +136,20 @@ ScoreboardCommand.setRenderType	port	crates/horizon-client/src/scoreboard_cmd.rs
 ScoreboardCommand.removeObjective	port	crates/horizon-client/src/scoreboard_cmd.rs::scoreboard	objectives remove branch
 ScoreboardCommand.addObjective	port	crates/horizon-client/src/scoreboard_cmd.rs::scoreboard	objectives add branch
 SeedCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	seed literal; the seed text is the seed arm of execute_command
-ServerPackCommand.register	missing		minor: no /serverpack literal
-ServerPackCommand.sendToAllConnections	missing		minor: no pack packets are sent to connected clients by any command
-ServerPackCommand.pushPack	missing		minor: no push; ResourcePackPush exists only in horizon-protocol
-ServerPackCommand.popPack	missing		minor: no pop; ResourcePackPop exists only in horizon-protocol
+ServerPackCommand.register	port	crates/horizon-command/src/vanilla.rs::registered_with_features	serverpack literal (dev builds, LEVEL_GAMEMASTERS) with push <url> [<uuid> [<hash>]] and pop <uuid>
+ServerPackCommand.sendToAllConnections	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	gap: minor: the packet goes to every player in play over the hub, the acting player's copy queued with their other packets; connections still in the configuration state, the host's own local player and the no-host single-player case get nothing, where vanilla iterates every accepted Connection
+ServerPackCommand.pushPack	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	push arm: name-UUID of the url when no uuid is given, empty hash, not required, no prompt; a hash over 40 UTF-16 units fails before anything is sent
+ServerPackCommand.popPack	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	pop arm: ResourcePackPop naming the given uuid
 SetBlockCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	setblock literal with destroy, keep, replace and strict
 SetBlockCommand.setBlock	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_setblock	destroy, keep, replace, strict and block entity NBT
 SetPlayerIdleTimeoutCommand.register	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::execute_command	the node (the literal, its permission level and the `minutes` argument from 0) comes from the data generator's commands.json through lan/commands.rs, which lists `setidletimeout` as dedicated-only; this branch is its execute
 SetPlayerIdleTimeoutCommand.setIdleTimeout	port	crates/horizon-gameplay/src/commands/profiles.rs::setidle_timeout	the minutes go to the live sweep and to server.properties; the reply names them, or says the timeout is off, and the result is the minute count
 SetSpawnCommand.setSpawn	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_spawnpoint	forced spawn per target, overworld spawn or respawn anchor by dimension
 SetWorldSpawnCommand.setSpawn	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_setworldspawn	world spawn with angle and the fallback respawn update
-SpawnArmorTrimsCommand.register	missing		minor: no /spawn_armor_trims literal (test command for trim patterns)
-SpawnArmorTrimsCommand.spawnArmorTrim	missing		minor: no armor stands are spawned for trim patterns
-SpawnArmorTrimsCommand.spawnArmorTrims	missing		minor: no armor stands are spawned for trim patterns
-SpawnArmorTrimsCommand.findEquippableItemsWithAssets	missing		minor: no scan of equippable armor items for trims
+SpawnArmorTrimsCommand.register	port	crates/horizon-command/src/vanilla.rs::registered_with_features	spawn_armor_trims literal (dev builds, LEVEL_GAMEMASTERS) with *_lag_my_game and a trim_pattern <pattern>
+SpawnArmorTrimsCommand.spawnArmorTrim	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spawn_armor_trims	one pattern: its material plane of stands around the executing player; an unregistered pattern fails with Invalid pattern before anything spawns
+SpawnArmorTrimsCommand.spawnArmorTrims	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spawn_armor_trims	grid sorted by vanilla's pattern/material orders (unknown entries first), first item's stands named in the material's colour; gap: pattern/material lists and descriptions are read from the resources' data folders, not the server registries, so a world datapack's own trim entries are not spawned
+SpawnArmorTrimsCommand.findEquippableItemsWithAssets	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spawn_armor_trims	items with a humanoid-armor equippable slot and an equipment asset, in item registry order
 SpreadPlayersCommand.spreadPlayers	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	spreads targets around the centre with spread distance, max range and max height
 SpreadPlayersCommand.getNumberOfTeams	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	team count via team_of in respectTeams mode
 SpreadPlayersCommand.spreadPositions	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	collision loop with the 10000-iteration cap, clamp and safe-spot check

@@ -2,8 +2,8 @@
 //! (`Wolf.hurtArmor`), and a piece that breaks goes out as the body slot's
 //! break event, which each client answers with `LivingEntity.breakItem`.
 use super::*;
-use crate::mobs::Who;
 use crate::mobs::sensor_scan_tests::kind;
+use crate::mobs::{DamageKind, Who};
 use horizon_core::geometry::Vec3;
 use std::sync::Arc;
 
@@ -23,6 +23,8 @@ fn thorns() -> Damage {
         attacker: Some(Who::Player),
         from: None,
         attacker_species: None,
+        direct: false,
+        direct_on_fire: false,
     }
 }
 
@@ -159,6 +161,148 @@ fn a_hit_the_armour_does_not_take_cracks_it_silently() {
         "no crack sound: {:?}",
         m.outbox
     );
+}
+
+/// `Wolf.actuallyHurt` compares the crackiness before `hurtAndBreak` with the
+/// slot's after: a hit that breaks a piece already past a crack step drops it
+/// to `NONE`, so the crack sound and twenty scutes still play, after the
+/// break event `hurtAndBreak` reports.
+#[test]
+fn a_hit_that_breaks_a_cracked_piece_still_cracks() {
+    let mut test_level = crate::health::TestLevel::new(0);
+    let level = &mut test_level.level();
+    let mut m = wolf();
+    m.health = 40.0;
+    m.extra.set_body_damage(10);
+    assert!(
+        m.damage(level, 60.0, Damage::of(DamageKind::MobAttack)),
+        "the hit landed"
+    );
+    assert_eq!(m.extra.body_id(), None, "10 + 60 breaks it");
+    let break_at = m
+        .outbox
+        .iter()
+        .position(|e| matches!(e, MobEvent::EquipmentBroke { .. }))
+        .expect("the body slot's break event");
+    let crack_at = m
+        .outbox
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                MobEvent::Sound("item.wolf_armor.crack", ..)
+                    | MobEvent::SourcedSound("item.wolf_armor.crack", ..)
+            )
+        })
+        .unwrap_or_else(|| panic!("crackiness fell from LOW to NONE: {:?}", m.outbox));
+    assert!(
+        break_at < crack_at,
+        "hurtAndBreak reports the break before actuallyHurt reads the emptied slot"
+    );
+    assert!(
+        m.outbox.iter().any(|e| matches!(
+            e,
+            MobEvent::ItemParticles {
+                item: "minecraft:armadillo_scute",
+                count: 20,
+                ..
+            }
+        )),
+        "twenty scutes: {:?}",
+        m.outbox
+    );
+}
+
+/// A pristine piece broken by one hit reads `NONE` before and after, so no
+/// crackiness change plays: silent, and no scutes.
+#[test]
+fn a_hit_that_breaks_a_pristine_piece_does_not_crack() {
+    let mut test_level = crate::health::TestLevel::new(0);
+    let level = &mut test_level.level();
+    let mut m = wolf();
+    m.health = 40.0;
+    assert!(
+        m.damage(level, 64.0, Damage::of(DamageKind::MobAttack)),
+        "the hit landed"
+    );
+    assert_eq!(m.extra.body_id(), None, "64 breaks a pristine piece");
+    assert!(
+        !m.outbox.iter().any(|e| matches!(
+            e,
+            MobEvent::Sound("item.wolf_armor.crack", ..)
+                | MobEvent::SourcedSound("item.wolf_armor.crack", ..)
+                | MobEvent::ItemParticles {
+                    item: "minecraft:armadillo_scute",
+                    ..
+                }
+        )),
+        "no crackiness change: {:?}",
+        m.outbox
+    );
+}
+
+/// `#bypasses_wolf_armor` leaves freeze and dry-out to the wolf's health,
+/// while the untyped `generic` is in no bypass tag and a `MobAttack` alike is
+/// taken by the armour whole. The wear a bypassed hit leaves follows
+/// `LivingEntity.hurtArmor`'s own gate: freeze is in `#bypasses_armor`, so
+/// `getDamageAfterArmorAbsorb` never asks and the piece keeps whole; dry-out
+/// is not, so it wears `max(1, 8 / 4)`.
+#[test]
+fn freeze_and_dry_out_bypass_the_armour_but_generic_does_not() {
+    let mut test_level = crate::health::TestLevel::new(0);
+    let level = &mut test_level.level();
+    for (kind, worn) in [(DamageKind::Freeze, 0), (DamageKind::DryOut, 2)] {
+        let mut m = wolf();
+        m.health = 20.0;
+        assert!(m.damage(level, 8.0, Damage::of(kind)), "the hit landed");
+        assert!(m.health < 20.0, "{kind:?} reached the health: {}", m.health);
+        assert_eq!(m.extra.body_damage(), worn, "{kind:?} wear");
+    }
+    let mut m = wolf();
+    m.health = 20.0;
+    assert!(
+        m.damage(level, 8.0, Damage::of(DamageKind::Generic)),
+        "the hit landed"
+    );
+    assert_eq!(m.health, 20.0, "the armour took the generic hit whole");
+    assert_eq!(m.extra.body_damage(), 8, "ceil(8) on the armour itself");
+    // The invulnerability bypasses and a named type in the wolf-armor tag are
+    // never absorbed either.
+    for kind in [
+        DamageKind::OutOfWorld,
+        DamageKind::GenericKill,
+        DamageKind::Named(crate::mobs::NamedDamage::new(
+            "example:acid",
+            crate::mobs::NamedDamage::BYPASSES_WOLF_ARMOR,
+        )),
+    ] {
+        assert!(
+            !super::armor_absorbs(&wolf(), &Damage::of(kind)),
+            "{kind:?} bypasses the armour"
+        );
+    }
+    assert!(
+        super::armor_absorbs(&wolf(), &Damage::of(DamageKind::MobAttack)),
+        "an ordinary hit is absorbed"
+    );
+}
+
+/// A `generic` hit past the `i32` cap is absorbed now that it bypasses
+/// nothing, so its `ceil` saturates at `i32::MAX`: already-worn armour must
+/// break on it, not overflow `before + amount` (a debug panic).
+#[test]
+fn a_huge_absorbed_hit_breaks_the_armour_instead_of_overflowing() {
+    let mut test_level = crate::health::TestLevel::new(0);
+    let level = &mut test_level.level();
+    let mut m = wolf();
+    m.health = 20.0;
+    m.extra.set_body_damage(1);
+    assert!(
+        m.damage(level, 2147483648.0, Damage::of(DamageKind::Generic)),
+        "the hit landed"
+    );
+    assert_eq!(m.extra.body_id(), None, "the piece breaks");
+    assert_eq!(m.health, 20.0, "the armour took the hit whole");
 }
 
 /// `Wolf.getHurtSound` is `WOLF_ARMOR_DAMAGE` while the armour takes the hit,

@@ -138,6 +138,66 @@ fn far_scan_passes_more_than_a_ticks_worth_of_waiting_columns() {
 }
 
 #[test]
+fn completed_far_reads_send_before_the_large_ring_wraps() {
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut queue = Vec::new();
+    requeue_ring(&mut queue, &Default::default(), (0, 0), 8, 24);
+    let first = queue[0];
+    let mut chunk = Chunk::empty(first.0, first.1);
+    chunk.lit = true;
+    let encoder = ChunkEncoder::new(
+        [(Arc::<str>::from("minecraft:air"), false)],
+        &horizon_protocol::registry::Builtin::default(),
+        &[],
+        &[],
+    );
+    let body = encoder.body_alone(&chunk);
+    let (mut hub, rx) = far_hub(move |x, z| ((x, z) == first).then(|| body.clone()));
+    hub.guests.update(0, |g| g.far_queue = queue);
+    send_chunks(&mut hub, &mut world);
+    assert!(received(&rx).is_empty());
+
+    // Let the disk read finish between ticks, without advancing the player's scan.
+    hub.far.as_mut().unwrap().finish_reads();
+    send_chunks(&mut hub, &mut world);
+    let packets = received(&rx);
+    assert_eq!(packets.len(), 1);
+    assert_eq!((packets[0].x, packets[0].z), first);
+}
+
+#[test]
+fn saved_columns_beyond_the_read_limit_fill_the_gap_before_the_scan_wraps() {
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut queue = Vec::new();
+    requeue_ring(&mut queue, &Default::default(), (0, 0), 8, 24);
+    let gap = queue[..64].to_vec();
+    let encoder = ChunkEncoder::new(
+        [(Arc::<str>::from("minecraft:air"), false)],
+        &horizon_protocol::registry::Builtin::default(),
+        &[],
+        &[],
+    );
+    let (mut hub, rx) = far_hub(move |x, z| {
+        let mut chunk = Chunk::empty(x, z);
+        chunk.lit = true;
+        Some(encoder.body_alone(&chunk))
+    });
+    hub.guests.update(0, |g| {
+        g.far_queue = queue;
+        g.chunks_per_tick = 16.0;
+    });
+    let mut delivered = Vec::new();
+    for _ in 0..8 {
+        hub.guests.update(0, |g| g.unacknowledged = 0);
+        send_chunks(&mut hub, &mut world);
+        delivered.extend(received(&rx).into_iter().map(|p| (p.x, p.z)));
+        hub.far.as_mut().unwrap().finish_reads();
+    }
+    let missing: Vec<_> = gap.iter().filter(|pos| !delivered.contains(pos)).collect();
+    assert!(missing.is_empty(), "skipped saved columns: {missing:?}");
+}
+
+#[test]
 fn missing_far_column_retries_after_a_change_without_player_movement() {
     let available = Arc::new(AtomicBool::new(false));
     let ready = available.clone();
@@ -211,4 +271,64 @@ fn wrapped_far_scan_removes_only_sent_columns_and_keeps_the_near_quota() {
         [(13, 0), (14, 0)]
     );
     assert!(hub.guests[0].far_queue.is_empty());
+}
+
+#[test]
+fn wrapped_far_batch_resumes_at_the_next_unsent_column() {
+    let (mut hub, rx) = far_hub(|_, _| None);
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    hub.guests.update(0, |g| {
+        g.far_queue = (12..18).map(|x| (x, 0)).collect();
+        g.far_cursor = 3;
+    });
+    for x in [13, 16] {
+        lit(&mut world, (x, 0));
+    }
+    for (ready, expected) in [
+        (&[][..], vec![13, 16]),
+        (&[12, 14, 15, 17], vec![14, 15]),
+        (&[], vec![12, 17]),
+    ] {
+        for &x in ready {
+            lit(&mut world, (x, 0));
+        }
+        hub.guests.update(0, |g| g.unacknowledged = 0);
+        send_chunks(&mut hub, &mut world);
+        assert_eq!(
+            received(&rx).iter().map(|p| p.x).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    assert!(hub.guests[0].far_queue.is_empty());
+}
+
+#[test]
+fn rapid_moves_across_large_views_deliver_each_ready_chunk_once() {
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.ticks = 3;
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    for x in -4..=4 {
+        lit(&mut world, (x, 0));
+    }
+    // All nine columns stay in range as the nearest end changes each tick.
+    for (center, expected) in [
+        (24, vec![4, 3, 2]),
+        (-24, vec![-4, -3, -2]),
+        (16, vec![1, 0, -1]),
+        (-16, vec![]),
+    ] {
+        hub.guests.update(0, |g| {
+            g.view_distance = 32;
+            g.position[0] = f64::from(center * 16);
+            g.position[2] = 0.0;
+            g.chunks_per_tick = 3.0;
+            g.unacknowledged = 0;
+        });
+        send_chunks(&mut hub, &mut world);
+        assert_eq!(
+            received(&rx).iter().map(|p| p.x).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    assert_eq!(hub.guests[0].sent_chunks.len(), 9);
 }

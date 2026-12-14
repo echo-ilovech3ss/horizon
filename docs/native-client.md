@@ -310,7 +310,11 @@ selects a separately prepared pin. `--only VERSION...` selects releases while
 still checking pinned constants. `--check` writes no tracked files and fails if
 any output differs; regeneration itself downloads nothing. This checks
 report-derived IDs; gameplay still needs its parity harnesses. When bumping the
-pin, regenerate these files and review the mappings with its reports.
+pin, regenerate these files and review the mappings with its reports. That
+regeneration also rewrites the data component table: `item::component` is the
+generated `data_component_type` module of `pinned_ids.rs` (every component in
+report order, with its `NAMES` table), so a bump that registers, renames or
+renumbers components shows up there rather than in a hand-typed list.
 
 ### Agent control (`horizon-ctl` and MCP)
 
@@ -431,7 +435,10 @@ argument `mcp` (`--socket PATH` before `mcp` to pick a socket).
 `$HORIZON_CONTROL`, else `$XDG_RUNTIME_DIR/horizon-control.sock` (without a runtime
 directory and with a temporary directory every user shares, as `/tmp`,
 `horizon-<uid>/horizon-control.sock` in it, a folder only that user may open), or
-`--control-socket PATH` (`horizon-ctl --socket PATH`). Windows has no Unix
+`--control-socket PATH` (`horizon-ctl --socket PATH`). The socket file is made owner-only
+(0600) whatever the umask, and its folder must be this user's (or root's) and not
+world-writable without the sticky bit, so neither a permissive umask nor a shared
+folder exposes the console it carries. Windows has no Unix
 sockets: there the game listens on a random `127.0.0.1` port and writes
 `{"transport":"tcp","port":N,"token":"..."}` to the endpoint path
 (`%TEMP%\horizon-control.json` by default), readable only by its user; the

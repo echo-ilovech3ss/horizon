@@ -67,9 +67,9 @@ impl Game<'_> {
         }
         targets.retain(|(who, _)| {
             !matches!(who, Who::Mob(id)
-                if self.armor_stands.iter().any(|a| {
-                    a.id == *id && a.no_physics.unwrap_or(a.marker || a.no_gravity)
-                }))
+            if self.armor_stands.iter().any(|a| {
+                a.id == *id && a.no_physics.unwrap_or(a.marker || a.no_gravity)
+            }))
         });
     }
     /// A projectile's hit on armor stand `id`: `ArmorStand.hurtServer` for the
@@ -84,7 +84,7 @@ impl Game<'_> {
         }
         let damage_type = match p.kind {
             ProjectileKind::Arrow { .. } => "minecraft:arrow",
-            ProjectileKind::Trident => "minecraft:trident",
+            ProjectileKind::Trident { .. } => "minecraft:trident",
             // `DamageSources.fireball`: `unattributed_fireball` without an owner.
             ProjectileKind::SmallFireball | ProjectileKind::LargeFireball { .. } => {
                 if p.owner.is_some() {
@@ -184,8 +184,12 @@ mod tests {
                 a.no_physics = no_physics;
                 a
             };
-            game.armor_stands
-                .extend([stand(1, false, None), stand(2, true, None), stand(3, false, Some(true)), stand(4, true, Some(false))]);
+            game.armor_stands.extend([
+                stand(1, false, None),
+                stand(2, true, None),
+                stand(3, false, Some(true)),
+                stand(4, true, Some(false)),
+            ]);
             let targets = |game: &Game<'_>| {
                 game.armor_stands
                     .iter()

@@ -32,6 +32,49 @@ impl InterpolatedSampler {
         })
     }
 
+    fn sample_corners(&self, remainder: [i32; 3], corners: &[f32]) -> f32 {
+        let alpha: [f32; 3] =
+            std::array::from_fn(|i| remainder[i] as f32 / self.cell_size[i] as f32);
+        // Samples use Y-innermost storage; interpolation blends X, Y, Z.
+        let xy0 = lerp(
+            alpha[1],
+            lerp(alpha[0], corners[0], corners[2]),
+            lerp(alpha[0], corners[1], corners[3]),
+        );
+        let xy1 = lerp(
+            alpha[1],
+            lerp(alpha[0], corners[4], corners[6]),
+            lerp(alpha[0], corners[5], corners[7]),
+        );
+        lerp(alpha[2], xy0, xy1)
+    }
+
+    fn sample_sparse_pointwise(
+        &self,
+        context: &mut SamplerContext,
+        output: &mut [f32],
+        volume: DensityVolume,
+    ) -> Result<(), SampleError> {
+        // Keep only the last cell so sparse requests never sample the gaps.
+        let mut cached_origin = None;
+        let mut corners = [0.0; 8];
+        visit(volume, |index, position| {
+            let remainder = std::array::from_fn(|i| position[i].rem_euclid(self.cell_size[i]));
+            if remainder == [0; 3] {
+                output[index] = self.input.sample_value(context, position)?;
+                return Ok(());
+            }
+            let origin = std::array::from_fn(|i| position[i].wrapping_sub(remainder[i]));
+            if cached_origin != Some(origin) {
+                let cell = DensityVolume::new([2; 3], origin, self.cell_size)?;
+                self.input.sample_volume(context, &mut corners, cell)?;
+                cached_origin = Some(origin);
+            }
+            output[index] = self.sample_corners(remainder, &corners);
+            Ok(())
+        })
+    }
+
     fn sample_block_volume(
         &self,
         context: &mut SamplerContext,
@@ -56,7 +99,30 @@ impl InterpolatedSampler {
             self.cell_size,
         )?;
         context.with_buffer(coarse.size(), |context, samples| {
-            if !self.samples_from_lattice(context, samples, coarse)? {
+            if let Some(mut tiles) = context.tiles.take() {
+                // Nested interpolators belong to the original coarse evaluation,
+                // never to the tiled graph. Reuse only this exact sampler.
+                let key = std::ptr::from_ref(self).addr();
+                if tiles.get(key).is_none() {
+                    let mut values = vec![0.0; tiles.coarse.size()];
+                    if !self.samples_from_lattice(context, &mut values, tiles.coarse)? {
+                        self.input
+                            .sample_volume(context, &mut values, tiles.coarse)?;
+                    }
+                    tiles.corners.push((key, values));
+                }
+                let values = tiles.get(key).unwrap();
+                let offset = tiles.coarse.index_of_block(minimum).unwrap();
+                let [sx, sy, _] = tiles.coarse.sizes();
+                let len = coarse.sizes()[1];
+                for (dst, col) in samples
+                    .chunks_exact_mut(len)
+                    .zip([0, sy, sx * sy, (sx + 1) * sy])
+                {
+                    dst.copy_from_slice(&values[offset + col..][..len]);
+                }
+                context.tiles = Some(tiles);
+            } else if !self.samples_from_lattice(context, samples, coarse)? {
                 self.input.sample_volume(context, samples, coarse)?;
             }
             if self.fill_whole_cells(output, volume, coarse, samples) {
@@ -466,6 +532,35 @@ fn lerp(alpha: f32, first: f32, second: f32) -> f32 {
     first + alpha * (second - first)
 }
 impl DensitySampler for InterpolatedSampler {
+    fn cell_range(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        _: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        if cell.sizes() != self.cell_size.map(|s| s as usize) {
+            return None;
+        }
+        let Some(tiles) = &context.tiles else {
+            return Some(Interval::NAI);
+        };
+        let samples = tiles.get(std::ptr::from_ref(self).addr())?;
+        let offset = tiles.coarse.index_of_block(cell.minimum())?;
+        let [sx, sy, _] = tiles.coarse.sizes();
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for column in [0, sy, sx * sy, (sx + 1) * sy] {
+            for &value in &samples[offset + column..][..2] {
+                if !value.is_finite() {
+                    return Some(Interval::NAI);
+                }
+                lo = lo.min(value);
+                hi = hi.max(value);
+            }
+        }
+        Some(Interval::new(lo, hi).ok()?.widened())
+    }
+
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -483,20 +578,7 @@ impl DensitySampler for InterpolatedSampler {
         )?;
         context.with_buffer(8, |context, corners| {
             self.input.sample_volume(context, corners, volume)?;
-            let alpha: [f32; 3] =
-                std::array::from_fn(|i| remainder[i] as f32 / self.cell_size[i] as f32);
-            // Samples use Y-innermost storage; interpolation blends X, Y, Z.
-            let xy0 = lerp(
-                alpha[1],
-                lerp(alpha[0], corners[0], corners[2]),
-                lerp(alpha[0], corners[1], corners[3]),
-            );
-            let xy1 = lerp(
-                alpha[1],
-                lerp(alpha[0], corners[4], corners[6]),
-                lerp(alpha[0], corners[5], corners[7]),
-            );
-            Ok(lerp(alpha[2], xy0, xy1))
+            Ok(self.sample_corners(remainder, corners))
         })
     }
     fn sample_volume(
@@ -512,6 +594,9 @@ impl DensitySampler for InterpolatedSampler {
                     && volume.minimum()[i].rem_euclid(self.cell_size[i]) == 0
             }) {
                 return self.input.sample_volume(context, output, volume);
+            }
+            if self.pointwise_input {
+                return self.sample_sparse_pointwise(context, output, volume);
             }
             return visit(volume, |index, position| {
                 output[index] = self.sample_value(context, position)?;
@@ -570,6 +655,65 @@ impl DensitySampler for InterpolatedSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_pointwise_interpolation_reuses_corners_without_changing_bits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct CountingDensity(AtomicUsize);
+
+        impl DensitySampler for CountingDensity {
+            fn sample_value(
+                &self,
+                _: &mut SamplerContext,
+                [x, y, z]: [i32; 3],
+            ) -> Result<f32, SampleError> {
+                Ok((x * x + y * y * 31 - z * x) as f32 / 7.0)
+            }
+
+            fn sample_volume(
+                &self,
+                context: &mut SamplerContext,
+                output: &mut [f32],
+                volume: DensityVolume,
+            ) -> Result<(), SampleError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                visit(volume, |index, pos| {
+                    output[index] = self.sample_value(context, pos)?;
+                    Ok(())
+                })
+            }
+
+            fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+                Some(Vec::new())
+            }
+        }
+
+        let child = Arc::new(CountingDensity::default());
+        let sampler = InterpolatedSampler::new(child.clone(), 4, 8).unwrap();
+        let mut context = SamplerContext::sparse();
+        // Includes an aligned point, negative coordinates and a Y cell boundary.
+        let volume = DensityVolume::new([2, 9, 1], [-4, -2, 0], [3, 1, 1]).unwrap();
+        let mut expected = vec![0; volume.size()];
+        visit(volume, |index, pos| {
+            expected[index] = sampler.sample_value(&mut context, pos)?.to_bits();
+            Ok(())
+        })
+        .unwrap();
+        let scalar_fills = child.0.swap(0, Ordering::Relaxed);
+
+        let mut actual = vec![0.0; volume.size()];
+        sampler
+            .sample_volume(&mut context, &mut actual, volume)
+            .unwrap();
+        assert_eq!(
+            actual.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(scalar_fills, 17);
+        assert_eq!(child.0.load(Ordering::Relaxed), 4);
+    }
 
     /// An input with a different value at every block: ordinary values of very
     /// different magnitudes, and now and then a NaN, an infinity, a signed zero or

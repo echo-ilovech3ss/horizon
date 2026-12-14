@@ -193,10 +193,41 @@ impl Game<'_> {
                 (g.conn, g.uuid, moved)
             })
             .collect();
+        // The host's identity, for the views below: while a guest is swapped
+        // in, the host is in neither the body in place nor the guest list,
+        // so a hurt record naming the host by entity id resolves through
+        // `guest_view_host` (`hurt_mob_who`).
+        let host_identity = if self.lan_acting_uuid.is_none() && !self.lan_acting_fake {
+            match (self.level.player_uuid, self.player.as_ref()) {
+                (Some(uuid), Some(p)) => u32::try_from(p.entity_id).ok().map(|id| (uuid, id)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut views = Vec::new();
         for (conn, uuid, moved) in conns {
-            if let Some(Some(v)) = self.guest_player_view(conn, Self::player_view) {
-                views.push((conn, guest_view(v, uuid, moved)));
+            let previous_host = self.guest_view_host;
+            self.guest_view_host = host_identity;
+            let view = self.guest_player_view(conn, Self::player_view);
+            self.guest_view_host = previous_host;
+            if let Some(Some(v)) = view {
+                let mut v = guest_view(v, uuid, moved);
+                // The light guest view reads the acting player's team; name
+                // the guest's own, as `player_may_harm` asks it, so a pet's
+                // `canHarmPlayer` sees the guest owner's team.
+                if let Some(name) = self
+                    .lan
+                    .as_ref()
+                    .and_then(|host| host.hub.guest(conn))
+                    .map(|g| g.name.clone())
+                {
+                    v.team =
+                        self.score.board.players_team(&name).map(|t| {
+                            (std::sync::Arc::from(t.name.as_str()), t.allow_friendly_fire)
+                        });
+                }
+                views.push((conn, v));
             }
         }
         views
@@ -390,6 +421,53 @@ impl Game<'_> {
         }
     }
 
+    /// [`Self::each_guest_hit_except`] for what reaches only the players whose box
+    /// meets `area`: the same guests in the same (row) order for every guest `f` can change, with the guests whose
+    /// box cannot meet `area` (`Guest::bounds`, read from the hub's box index, `GuestList::each_meeting`) left out
+    /// before their turn is entered. `f` must do nothing to a player whose box does not meet `area`. The guest whose
+    /// turn is running keeps its place whatever its row says (its body is the one in play). A mace's smash entered every
+    /// guest of the level.
+    pub(super) fn each_guest_hit_meeting_except(
+        &mut self,
+        area: Aabb,
+        except: Option<u32>,
+        mut f: impl FnMut(&mut Self),
+    ) {
+        let acting = self.lan_acting;
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let guests = &host.hub.guests;
+        let mut rows: Vec<usize> = Vec::new();
+        guests.each_meeting(area, |i, _| rows.push(i));
+        let acting_row = acting.and_then(|conn| guests.connection_index(conn));
+        if let Some(i) = acting_row {
+            rows.push(i);
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let enters = |g: &horizon_client::lan::guest::Guest| {
+            host.hub.here(g) && g.loaded && !g.dead && Some(g.conn) != except
+        };
+        let conns: Vec<u32> = rows
+            .into_iter()
+            .map(|i| &guests[i])
+            .filter(|g| enters(g))
+            .map(|g| g.conn)
+            .collect();
+        // A guest left out is one whose box does not meet the area (the acting guest is always in).
+        debug_assert!(
+            guests
+                .iter()
+                .filter(|g| enters(g) && !conns.contains(&g.conn))
+                .all(|g| !g.bounds().intersects(area)),
+            "a guest left out of the area's loop meets it"
+        );
+        for conn in conns {
+            self.guest_hit_by(conn, &mut f);
+        }
+    }
+
     /// Mob events aimed at a guest, run as that guest (`guest_hit_by`).
     pub(super) fn lan_guest_mob_events(&mut self, events: &mut Vec<(u32, u32, MobEvent)>) {
         if events.is_empty() {
@@ -422,23 +500,17 @@ impl Game<'_> {
     }
 
     /// The guests' boxes for the blocks entities trigger (pressure plates,
-    /// tripwires, detector rails): `Entity.checkInsideBlocks` and
-    /// `Level.getEntities` see every player in the level, but not spectators
-    /// (`Entity.isIgnoringBlockTriggers`).
+    /// tripwires, detector rails) and block-placement obstruction:
+    /// `Entity.checkInsideBlocks`, `Level.getEntities`, and
+    /// `EntityGetter.isUnobstructed` see every non-removed player in the level
+    /// except spectators (`Entity.isIgnoringBlockTriggers`,
+    /// `EntitySelector.NO_SPECTATORS`), including dead players during their 20
+    /// death ticks until `LivingEntity.tickDeath` removes their body.
     pub(super) fn lan_block_trigger_boxes(&self) -> Vec<([f64; 3], [f64; 3])> {
         let Some(host) = self.lan.as_ref() else {
             return Vec::new();
         };
-        host.hub
-            .guests
-            .simulation_iter()
-            .filter(|g| host.hub.here(g) && g.loaded && !g.dead && !g.spectator())
-            .map(|g| {
-                let b = g.bounds();
-                let (lo, hi) = (b.min_position(), b.max_position());
-                ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z])
-            })
-            .collect()
+        guest_block_trigger_boxes(&host.hub.guests, &host.hub.config.dimension)
     }
     /// The same guests' cast fishing hooks, for `GameLevel::trigger_projectiles`.
     pub(super) fn lan_hook_triggers(&self, out: &mut Vec<(Aabb, bool)>) {
@@ -479,6 +551,47 @@ impl Game<'_> {
             .filter(|g| host.hub.here(g) && g.loaded && !g.dead && !g.spectator())
             .map(|g| (Who::Mob(g.entity_id as u32), guest_bounds(g)))
             .collect()
+    }
+
+    /// Whether `lan_projectile_targets` lists any guest.
+    pub(super) fn lan_has_projectile_targets(&self) -> bool {
+        self.lan.as_ref().is_some_and(|host| {
+            host.hub
+                .guests
+                .iter()
+                .any(|g| host.hub.here(g) && g.loaded && !g.dead && !g.spectator())
+        })
+    }
+
+    /// Whether `tick_projectiles_now` gathers the guests' boxes at the first projectile that asks for them
+    /// (`lan_projectile_guest_cells`) instead of before its loop. Nothing in that loop writes a guest (its hits
+    /// are handled after it) unless a mod hears the projectiles' section steps (`entity_section_scope`, the
+    /// loop's only call out), so the boxes are the ones the loop started with. A pass whose projectiles ask for
+    /// no player's box (stuck arrows, projectiles outside the ticking area) gathered every player's box and a
+    /// grid of them for nothing.
+    pub(super) fn lan_projectile_guests_lazy(&self) -> bool {
+        #[cfg(test)]
+        if EAGER_PROJECTILE_GUESTS.get() {
+            return false;
+        }
+        self.entity_section_scope().is_none()
+    }
+
+    /// `targets` followed by the guests' boxes (`lan_projectile_targets`), and their cells: what a projectile
+    /// that meets players is handed from.
+    pub(super) fn lan_projectile_guest_cells(
+        &self,
+        targets: &[(Who, Aabb)],
+    ) -> (
+        Vec<(Who, Aabb)>,
+        horizon_client::projectile_reach::TargetCells,
+    ) {
+        #[cfg(test)]
+        PROJECTILE_GUESTS_GATHERED.set(PROJECTILE_GUESTS_GATHERED.get() + 1);
+        let mut all = targets.to_vec();
+        all.extend(self.lan_projectile_targets());
+        let cells = horizon_client::projectile_reach::TargetCells::new(&all);
+        (all, cells)
     }
 
     /// A projectile that hit a guest: its hit runs as theirs. False when
@@ -573,6 +686,7 @@ pub(super) struct Present {
     pub height: f32,
     pub creative: bool,
     pub spectator: bool,
+    pub adventure: bool,
     pub alive: bool,
     /// Trial Omen, else Bad Omen, among the guest's effects.
     pub omen: Option<horizon_client::mobs::trial_spawner::Omen>,
@@ -602,6 +716,7 @@ impl Game<'_> {
                     height: g.dimensions().height,
                     creative: g.creative(),
                     spectator: g.spectator(),
+                    adventure: g.game_mode == horizon_core::game_mode::GameMode::Adventure.id(),
                     alive: !g.dead,
                     omen: omen_of(effects),
                 }
@@ -634,6 +749,21 @@ pub(super) fn guest_bounds(g: &horizon_client::lan::guest::Guest) -> Aabb {
     g.bounds()
 }
 
+fn guest_block_trigger_boxes(
+    guests: &horizon_client::lan::guest_list::GuestList,
+    dimension: &str,
+) -> Vec<([f64; 3], [f64; 3])> {
+    guests
+        .simulation_iter()
+        .filter(|g| g.placed_in(dimension) && g.loaded && g.body_present() && !g.spectator())
+        .map(|g| {
+            let b = g.bounds();
+            let (lo, hi) = (b.min_position(), b.max_position());
+            ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z])
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,11 +771,17 @@ mod tests {
     #[test]
     fn a_guests_view_keeps_who_hurt_them_and_who_they_hurt() {
         let mut v = view(0.0, false);
-        v.hurt_by = Some((Who::Mob(7), 90));
-        v.last_hurt = Some((Who::Mob(8), 95));
+        v.hurt_by = Some((horizon_client::mobs::HurtWho::Mob(7), 90));
+        v.last_hurt = Some((horizon_client::mobs::HurtWho::Mob(8), 95));
         let seen = guest_view(v, 5, [1.0, 0.0, 0.0]);
-        assert_eq!(seen.hurt_by, Some((Who::Mob(7), 90)));
-        assert_eq!(seen.last_hurt, Some((Who::Mob(8), 95)));
+        assert_eq!(
+            seen.hurt_by,
+            Some((horizon_client::mobs::HurtWho::Mob(7), 90))
+        );
+        assert_eq!(
+            seen.last_hurt,
+            Some((horizon_client::mobs::HurtWho::Mob(8), 95))
+        );
         assert!(seen.remote);
         assert_eq!(seen.velocity, Vec3::new(1.0, 0.0, 0.0));
     }
@@ -675,6 +811,7 @@ mod tests {
             gold_armor: false,
             hurt_by: None,
             last_hurt: None,
+            team: None,
             velocity: Vec3::ZERO,
             yaw: 0.0,
             sprinting: false,
@@ -851,6 +988,81 @@ mod tests {
         golem.extra.angry_at = None;
         assert_eq!(player_for(&golem, None, &guests, Some(7)), Some(8));
     }
+
+    #[test]
+    fn dead_lan_guests_remain_block_triggers_until_body_removal() {
+        use horizon_client::lan::{
+            Joined, PlayerSender,
+            guest::{Guest, SPECTATOR},
+            guest_list::GuestList,
+        };
+        use horizon_protocol::packets::configuration::ClientInformation;
+        use std::sync::{Arc, atomic::AtomicI32, mpsc};
+
+        let make_guest = |conn: u32, x: f64| {
+            let (tx, _rx) = mpsc::channel();
+            let mut guest = Guest::new(
+                Joined {
+                    conn,
+                    uuid: conn as u128,
+                    name: format!("Guest{conn}"),
+                    properties: Vec::new(),
+                    info: ClientInformation::new(2),
+                    brand: "test".into(),
+                    sender: PlayerSender::new(tx, Arc::default()),
+                    latency: Arc::new(AtomicI32::new(0)),
+                    address: "127.0.0.1:25565".parse().unwrap(),
+                    expected: false,
+                },
+                conn as i32,
+                [x, 64.0, 0.5],
+                0,
+            );
+            guest.placed = true;
+            guest.loaded = true;
+            guest
+        };
+
+        let mut guests = GuestList::default();
+        // Alive non-spectator guest.
+        guests.push(make_guest(1, 1.5));
+        // Dead non-spectator guest at death tick 0 (body still present).
+        let mut dying_start = make_guest(2, 10.5);
+        dying_start.health = 0.0;
+        dying_start.dead = true;
+        dying_start.death_time = 0;
+        guests.push(dying_start);
+        // Dead non-spectator guest at death tick 19 (last tick before removal).
+        let mut dying_last = make_guest(3, 20.5);
+        dying_last.health = 0.0;
+        dying_last.dead = true;
+        dying_last.death_time = 19;
+        guests.push(dying_last);
+        // Dead non-spectator guest at death tick 20 (body removed).
+        let mut removed = make_guest(4, 30.5);
+        removed.health = 0.0;
+        removed.dead = true;
+        removed.death_time = 20;
+        guests.push(removed);
+        // Dead spectator guest at death tick 0 (spectators ignore block triggers).
+        let mut dead_spectator = make_guest(5, 40.5);
+        dead_spectator.health = 0.0;
+        dead_spectator.dead = true;
+        dead_spectator.death_time = 0;
+        dead_spectator.game_mode = SPECTATOR;
+        guests.push(dead_spectator);
+        // Alive spectator guest.
+        let mut alive_spectator = make_guest(6, 50.5);
+        alive_spectator.game_mode = SPECTATOR;
+        guests.push(alive_spectator);
+
+        let boxes = guest_block_trigger_boxes(&guests, "minecraft:overworld");
+        let centers: Vec<i32> = boxes
+            .iter()
+            .map(|(lo, hi)| ((lo[0] + hi[0]) * 0.5).floor() as i32)
+            .collect();
+        assert_eq!(centers, vec![1, 10, 20]);
+    }
 }
 
 /// A condition of the light view; in a test, one the test has switched off (`SKIP`, a bit a
@@ -875,6 +1087,13 @@ thread_local! {
     /// Test only: for each view, the connection and whether the light path made it.
     pub(super) static VIEWS: std::cell::RefCell<Vec<(u32, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Test only: set, this thread's projectile passes gather the guests' boxes before their loop (the
+    /// reference the lazy gathering is compared with).
+    pub(in crate::game) static EAGER_PROJECTILE_GUESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Test only: how many times this thread's projectile passes gathered the guests' boxes.
+    pub(in crate::game) static PROJECTILE_GUESTS_GATHERED: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

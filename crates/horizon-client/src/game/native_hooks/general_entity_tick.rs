@@ -6,7 +6,9 @@ impl Game<'_> {
     /// .tickNonPassenger`'s `entity.tick()` for a row the type registry owns,
     /// its rider subtree ticked after it. Read and change the row's data
     /// through its attachments; a part hears only the type it is attached
-    /// to. Vanilla families never reach this call. Server-side.
+    /// to. A mob of a type copied from a vanilla template reaches it after
+    /// its template's tick (`mobs/creatures/template_tick.rs`); vanilla's own
+    /// types never do. Server-side.
     pub(in crate::game) fn native_general_entity_tick(
         &mut self,
         kind: &str,

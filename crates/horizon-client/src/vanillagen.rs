@@ -77,6 +77,9 @@ pub struct VanillaTerrain {
     saved_checked: std::sync::Mutex<
         crate::fast_hash::FxHashMap<String, crate::fast_hash::FxHashMap<(i32, i32), i32>>,
     >,
+    /// Held by an exploration map's search from its skip check to the reference it adds: two regions that make a
+    /// map at once never point both at the same start (`getMaxReferences` is one).
+    map_search: std::sync::Mutex<()>,
     /// The world preset the terrain was generated with (`minecraft:normal`
     /// unless a saved world says otherwise); far decoration uses it too.
     preset: String,
@@ -347,6 +350,10 @@ impl VanillaTerrain {
     pub fn sea_level(&self) -> i32 {
         self.generator.sea_level()
     }
+    /// Whether this terrain was built by `FlatLevelSource` (`minecraft:flat`).
+    pub fn is_flat(&self) -> bool {
+        self.flat
+    }
     /// Whether the terrain is the noise's: not a superflat world's layers or a mod's chunk
     /// generator's terrain, whose `spawnOriginalMobs` places nothing and whose far ring is not
     /// the noise's.
@@ -462,6 +469,7 @@ impl VanillaTerrain {
         preset: &str,
         dimension: &str,
     ) -> crate::Result<Self> {
+        let flat = generator.is_flat();
         let TerrainResources {
             data: _,
             dir,
@@ -543,13 +551,14 @@ impl VanillaTerrain {
             seed,
             referenced: Default::default(),
             saved_checked: Default::default(),
+            map_search: Default::default(),
             reference_file: Default::default(),
             saved_references: Default::default(),
             preset: preset.to_owned(),
             dimension: dimension.to_owned(),
             last_proto: std::sync::atomic::AtomicU64::new(0),
             created: std::time::Instant::now(),
-            flat: false,
+            flat,
             mod_terrain: false,
             scratch_generator: Default::default(),
         })
@@ -785,6 +794,7 @@ impl VanillaTerrain {
         if !skip_known {
             return self.locate(names, from, radius);
         }
+        let _search = self.map_search.lock().unwrap_or_else(|e| e.into_inner());
         let saved = self
             .saved_references
             .lock()
@@ -1288,6 +1298,14 @@ impl ChunkGenerator for VanillaTerrain {
     fn is_decorated(&self, proto: &Proto) -> bool {
         matches!(proto.downcast_ref::<VanillaProto>(), Some(VanillaProto::Ready(c)) if c.is_decorated())
     }
+    /// A chunk whose generation threw (`proto`): the streamer keeps the column
+    /// ungenerated and asks for it again rather than writing an empty one.
+    fn generated(&self, proto: &Proto) -> bool {
+        matches!(
+            proto.downcast_ref::<VanillaProto>(),
+            Some(VanillaProto::Ready(_))
+        )
+    }
     fn proto_status(&self, proto: &Proto) -> Option<horizon_world::chunk_status::ChunkStatus> {
         let VanillaProto::Ready(chunk) = proto.downcast_ref::<VanillaProto>()? else {
             return None;
@@ -1467,6 +1485,10 @@ impl ChunkGenerator for VanillaTerrain {
         let proto = proto.downcast::<VanillaProto>().expect("vanilla proto");
         let mut chunk = match *proto {
             VanillaProto::Ready(c) => c,
+            // Unreachable since failed proto chunks stopped reaching a finish
+            // job (`ChunkGenerator::generated`): the empty column this makes is
+            // what used to be saved for a chunk whose generation failed. Kept as
+            // the last resort of a generator bound to this method alone.
             VanillaProto::Failed(x, z) => return Chunk::with_layout(x, z, self.layout()),
         };
         // A mod's shape goes on before the chunk is lit, saved or sent: nobody sees it without.

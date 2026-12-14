@@ -213,6 +213,63 @@ impl Recipes {
 pub(crate) mod tests;
 
 impl Recipes {
+    /// `Recipe.matches` then `assemble` for one recipe against a grid already
+    /// read both ways: None when it does not match, Some(None) when it matches
+    /// with nothing to make.
+    fn try_recipe(
+        ctx: &Context,
+        vanilla: Option<&Input>,
+        vanilla_stacks: Option<&InputStacks>,
+        mod_input: Option<&CraftingGrid>,
+        recipe: &Recipe,
+    ) -> Option<Option<ItemStack>> {
+        match recipe {
+            Recipe::Mod(recipe) => mod_input.and_then(|input| recipe.assemble_owned(input.clone())),
+            _ => vanilla.zip(vanilla_stacks).and_then(|(input, stacks)| {
+                Self::assemble_if_matches(ctx, input, stacks.as_slice(), recipe)
+            }),
+        }
+    }
+
+    /// `RecipeManager.getRecipeFor(CRAFTING, input, level, recipeHint)`: the
+    /// hint (a recipe id, with or without `minecraft:`) when it matches the
+    /// grid, otherwise the first match, as `find_for`.
+    pub fn find_hinted(
+        &self,
+        context: &LoopContext,
+        crafter: Crafter,
+        grid: &[Option<ItemStack>],
+        size: usize,
+        hint: Option<&str>,
+        map_scale: &dyn Fn(i32) -> Option<u8>,
+    ) -> Option<(&str, ItemStack)> {
+        let hinted = hint.and_then(|hint| {
+            let bare = hint.strip_prefix("minecraft:").unwrap_or(hint);
+            self.crafting.iter().find(|(n, _)| n == hint || n == bare)
+        });
+        if let Some((id, recipe)) = hinted {
+            let vanilla = Input::of_rect(grid, size, size, size);
+            let vanilla_stacks = vanilla.as_ref().map(InputStacks::from_input);
+            let mod_input = snapshot_dimensions(grid, size, size, size);
+            let ctx = Context {
+                recipes: self,
+                context,
+                map_scale,
+            };
+            let result = Self::try_recipe(
+                &ctx,
+                vanilla.as_ref(),
+                vanilla_stacks.as_ref(),
+                mod_input.as_ref(),
+                recipe,
+            );
+            if let Some(output) = result {
+                return output.map(|output| (id.as_str(), output));
+            }
+        }
+        self.find_for(context, crafter, grid, size, map_scale)
+    }
+
     /// Lookup preserves the dimensions supplied to recipe_for, including rectangles.
     #[allow(clippy::too_many_arguments)]
     pub fn find_with_dimensions(
@@ -244,17 +301,13 @@ impl Recipes {
         let choosing = crate::native_client_hooks::crafting_recipe_choice_listens();
         let mut matches: Vec<(&str, ItemStack)> = Vec::new();
         for (id, recipe) in &self.crafting {
-            let result = match recipe {
-                Recipe::Mod(recipe) => input
-                    .as_ref()
-                    .and_then(|input| recipe.assemble_owned(input.clone())),
-                _ => vanilla
-                    .as_ref()
-                    .zip(vanilla_stacks.as_ref())
-                    .and_then(|(input, stacks)| {
-                        Self::assemble_if_matches(&ctx, input, stacks.as_slice(), recipe)
-                    }),
-            };
+            let result = Self::try_recipe(
+                &ctx,
+                vanilla.as_ref(),
+                vanilla_stacks.as_ref(),
+                input.as_ref(),
+                recipe,
+            );
             match result {
                 Some(Some(output)) if choosing => matches.push((id.as_str(), output)),
                 Some(output) if matches.is_empty() => {

@@ -23,10 +23,7 @@ impl Game<'_> {
             if let Some(boat) = self.boats.iter().find(|boat| boat.id == vehicle_id) {
                 Some(self.boat_mob_dismount(boat, rider))
             } else if let Some(mount) = vehicle {
-                Some(
-                    self.horse_dismount_mobs(mount, rider)
-                        .unwrap_or_else(|| super::mounts::on_top(mount)),
-                )
+                Some(self.mount_mob_dismount(mount, rider).0)
             } else {
                 self.cart_dismount_mob(vehicle_id, rider)
             }
@@ -272,10 +269,9 @@ impl Game<'_> {
     /// `Entity.getDismountLocationForPassenger`. A player leaves a boat ahead of them or on top
     /// of it, a cart beside or on top of it, a strider by vanilla's search, a happy ghast on
     /// top, and any other mob beside or on top of it. A mob leaves a boat as a player does, a
-    /// cart by vanilla's search, a horse, camel or llama at its side or feet, and any other mob
-    /// on top: vanilla's searches for `Animal` and the strider don't reach mobs yet, and those
-    /// for horses and `Animal` don't reach players. Nothing rides anything else, so
-    /// there it is the top of the box. Reads only: no `mob_ride` or dismount veto is asked and
+    /// cart by vanilla's search, a horse, camel, llama or strider by the vehicle's own
+    /// search, any other animal beside it, and any other mob on top. Nothing rides anything
+    /// else, so there it is the top of the box. Reads only: no `mob_ride` or dismount veto is asked and
     /// the passenger's pose stays. `None` for a stale handle, a passenger other than a player
     /// or a mob, a player with no motion state, or a vehicle whose box Horizon does not keep.
     pub(super) fn entity_dismount_location(
@@ -480,6 +476,9 @@ impl Game<'_> {
         {
             return false;
         }
+        // `HappyGhast.addPassenger`: the goggles go down for the first rider
+        // aboard, before the rider joins (any rider kind, player or mob).
+        self.happy_ghast_goggles_down(vehicle_id);
         match rider {
             Target::Player => {
                 match vehicle {
@@ -671,6 +670,8 @@ impl Game<'_> {
                 };
                 row.mount = None;
                 self.resident_entities.general.mount_writes += 1;
+                // `HappyGhast.removePassenger` for the row getting off.
+                self.happy_ghast_passenger_left(vehicle);
             }
             _ => return false,
         }
@@ -1123,6 +1124,61 @@ mod tests {
             game.held_out.pop();
             assert!(game.entity_start_riding(rider, vehicle, true));
             assert_eq!(game.mobs[0].extra.mount, Some(51));
+        });
+    }
+
+    /// `HappyGhast.addPassenger` / `removePassenger` by a mod's `startRiding`
+    /// and `stopRiding`: the first mob passenger aboard puts the goggles
+    /// down, a second aboard plays nothing, the first of two getting off
+    /// plays nothing, and the last one off puts them up.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mods_start_riding_goggles_only_for_the_first_on_and_last_off() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let ghast = add_mob(game, 61, "minecraft:happy_ghast", Vec3::new(0.5, 64.0, 0.5));
+            let pig = add_mob(game, 62, "minecraft:pig", Vec3::new(1.5, 64.0, 0.5));
+            let cow = add_mob(game, 63, "minecraft:cow", Vec3::new(2.5, 64.0, 0.5));
+            let heard = |game: &Game, what: &str| {
+                game.audio
+                    .capture
+                    .as_ref()
+                    .map_or(0, |sounds| {
+                        sounds.iter().filter(|s| s.event.ends_with(what)).count()
+                    })
+            };
+            let clear = |game: &mut Game| {
+                if let Some(c) = game.audio.capture.as_mut() {
+                    c.clear();
+                }
+            };
+            game.audio.capture = Some(Vec::new());
+            assert!(game.entity_start_riding(pig, ghast, true), "the first mob boards");
+            assert_eq!(
+                heard(game, "harness_goggles_down"),
+                1,
+                "goggles down for the first rider"
+            );
+            clear(game);
+            assert!(game.entity_start_riding(cow, ghast, true), "the second mob boards");
+            assert_eq!(
+                heard(game, "harness_goggles_down"),
+                0,
+                "no goggles down for a later rider"
+            );
+            clear(game);
+            assert!(game.entity_stop_riding(pig), "the first rider gets off");
+            assert_eq!(
+                heard(game, "harness_goggles_up"),
+                0,
+                "no goggles up while a rider stays"
+            );
+            clear(game);
+            assert!(game.entity_stop_riding(cow), "the last rider gets off");
+            assert_eq!(
+                heard(game, "harness_goggles_up"),
+                1,
+                "goggles up when the last rider leaves"
+            );
         });
     }
 
@@ -1580,16 +1636,17 @@ mod tests {
             lay_floor(game);
             let at = Vec3::new(0.5, 64.0, 0.5);
             let rider = add_mob(game, 100, "minecraft:zombie", at);
-            // On top of every mob with no rule of its own, the floor beside it free or not: an
-            // `Animal` and a strider included, whose vanilla searches mobs don't use yet.
-            for (id, name, height) in [
-                (101, "minecraft:cow", 1.4),
-                (102, "minecraft:strider", 1.7),
-                (103, "minecraft:spider", 0.9),
-                (104, "minecraft:happy_ghast", 4.0),
+            // Beside an animal and ahead of a strider, by their own searches
+            // along the mob rider's facing; on top of a mob with no rule of
+            // its own, and of a happy ghast.
+            for (id, name, expected) in [
+                (101, "minecraft:cow", [-0.5, 64.0, 0.5]),
+                (102, "minecraft:strider", [0.5, 64.0, 1.5]),
+                (103, "minecraft:spider", [0.5, 64.0 + 0.9, 0.5]),
+                (104, "minecraft:happy_ghast", [0.5, 64.0 + 4.0, 0.5]),
             ] {
                 let vehicle = add_mob(game, id, name, at);
-                assert_near(get_off(game, rider, vehicle), [0.5, 64.0 + height, 0.5]);
+                assert_near(get_off(game, rider, vehicle), expected);
             }
             // At a right-handed rider's right, `(1.3964844 + 0.6 + 1e-5) / 2` from a horse's centre.
             let index = game.mobs.iter().position(|m| m.id == 100).unwrap();

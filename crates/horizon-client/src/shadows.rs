@@ -492,6 +492,8 @@ mod tests {
             None,
             |_| {},
         );
+        // The flag follows the effect at sync (`updateDataBeforeSync`).
+        crate::mobs::ai::update_data_before_sync(&mut potion);
         let mobs = [seen, flagged, potion];
         let casters: Vec<_> = mob_casters(&mobs, 0.5).collect();
         assert_eq!(

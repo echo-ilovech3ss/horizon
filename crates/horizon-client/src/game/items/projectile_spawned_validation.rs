@@ -14,6 +14,13 @@ pub(super) fn requirements_supported(value: &Value) -> bool {
                 })
         }
         Some("minecraft:random_chance") => true,
+        // Tested against the projectile's ORIGIN (its position) with no
+        // captured place: only a position predicate (or none) can be
+        // answered there. Any other field would fail closed in the check
+        // itself — and pass under an inversion — so it refuses admission.
+        Some("minecraft:location_check") => value["predicate"]
+            .as_object()
+            .is_some_and(|p| p.keys().all(|k| k == "position")),
         Some("minecraft:all_of" | "minecraft:any_of") => value["terms"]
             .as_array()
             .is_some_and(|terms| terms.iter().all(requirements_supported)),

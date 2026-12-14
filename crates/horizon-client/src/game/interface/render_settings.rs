@@ -297,6 +297,7 @@ impl Game<'_> {
         self.kept_block_entities.get_mut().clear();
         // Mods' dynamic textures keep their names: only their pixels go up again.
         self.dynamic_textures.forget_uploads();
+        horizon_client::title_edition::reset_live_uploads();
         horizon_client::ui_theme::reset_atlas();
     }
 
@@ -309,6 +310,25 @@ impl Game<'_> {
     /// settings are applied again.
     pub(super) fn adopt_renderer(&mut self, renderer: Renderer) {
         self.adopt(renderer, false);
+    }
+
+    /// First launch only (`options.txt` was absent at startup): pick the safe
+    /// initial preset for this machine's hardware tier. Called where startup
+    /// installs the first renderer, before `apply_settings`, so the preset is
+    /// the settings the session starts with; never from `adopt`, where a later
+    /// renderer rebuild would overwrite choices the player already made. The
+    /// pending flag is consumed here every time, override or not.
+    pub(super) fn apply_first_launch_preset(&mut self) {
+        if !crate::game::take_first_launch() || self.options.distance_override.is_some() {
+            return;
+        }
+        if let Some(r) = self.renderer.as_ref() {
+            horizon_client::graphics::apply_first_launch_tier(
+                r.hardware_tier(),
+                &mut self.settings,
+            );
+            self.settings.save(&Self::options_path());
+        }
     }
 
     /// `adopt_renderer`; with `world_kept`, a renderer that took the old one's sections and far

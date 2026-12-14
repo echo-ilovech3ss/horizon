@@ -44,7 +44,7 @@ fn a_runtime_arrays_length_is_the_buffers() {
     let hud = HudBatch::scratch(SIZE);
     let mut frame = fixture_frame(&hud);
     frame.title = false;
-    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {});
+    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {});
     // 32 bytes of floats: 8 entries, 8 / 32 = 0.25.
     let p = pixels[0];
     assert!(p[0].abs_diff(64) <= 1, "{p:?}, notes {:?}", post.notes);

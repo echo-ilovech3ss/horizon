@@ -525,8 +525,9 @@ pub fn remove(m: &mut Mob) -> Option<Holder> {
 /// `PathfinderMob.closeRangeLeashBehaviour`: walk to within two blocks of
 /// the holder unless panicking.
 fn close_range(m: &mut Mob, w: &MobWorld, holder: &HolderState) {
-    // HappyGhast.shouldStayCloseToLeashHolder is false at either age.
-    if m.ai.panicking || m.species() == Species::HappyGhast {
+    // `shouldStayCloseToLeashHolder` is false for the happy ghast (at either
+    // age) and for the allay: neither walks to within two blocks of the holder.
+    if m.ai.panicking || matches!(m.species(), Species::HappyGhast | Species::Allay) {
         return;
     }
     let d = Vec3::new(
@@ -913,6 +914,71 @@ mod tests {
                 cow.velocity.x > 0.0,
                 "the actual holder must still pull the cow"
             );
+        });
+    }
+
+    /// `Allay.shouldStayCloseToLeashHolder` is false, like the happy ghast's:
+    /// a leashed allay more than two blocks from its holder is not given a
+    /// navigation move toward it, where a cow at the same distance is.
+    #[test]
+    #[ignore = "daily"]
+    fn an_allay_does_not_close_to_its_leash_holder() {
+        use super::super::path::{Path, PathNode, PathType};
+        use std::sync::Arc;
+        crate::mobs::world::with_test_world(&[], |world, types| {
+            let new = |id, kind: &str, position| {
+                Mob::new(
+                    id,
+                    Arc::new(types.types[&format!("minecraft:{kind}")].clone()),
+                    position,
+                    0.0,
+                )
+            };
+            let holder = new(2, "cow", Vec3::new(0.5, 64.0, 0.5));
+            let others = [holder.seen(None, &crate::items::Items::empty())];
+            let mut w = world.clone();
+            w.others = &others;
+            for kind in ["allay", "cow"] {
+                let mut mob = new(1, kind, Vec3::new(4.5, 64.0, 0.5));
+                mob.extra.leash = Some(Holder::Mob(holder.id));
+                mob.ai.nav.path = Some(Path {
+                    nodes: vec![PathNode {
+                        x: 8,
+                        y: 64,
+                        z: 8,
+                        kind: PathType::Open,
+                    }],
+                    next: 0,
+                    target: [8, 64, 8],
+                    dist_to_target: 0.0,
+                    reached: true,
+                });
+                mob.ai.nav.speed_modifier = 7.0;
+                let mut events = Vec::new();
+                tick(&mut mob, &w, &mut events);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, MobEvent::LeashBreak { .. })),
+                    "{kind}: the lead stays on"
+                );
+                if kind == "allay" {
+                    assert_eq!(
+                        mob.ai.nav.path.as_ref().map(|p| p.target),
+                        Some([8, 64, 8]),
+                        "an allay keeps its navigation: no move to within two blocks"
+                    );
+                    assert_eq!(mob.ai.nav.speed_modifier, 7.0);
+                } else {
+                    // The cow's close-range move ran: its path search either
+                    // replaced the preset path or refused it (path cleared).
+                    assert!(
+                        mob.ai.nav.path.as_ref().map(|p| p.target) != Some([8, 64, 8])
+                            || mob.ai.nav.speed_modifier == follow_speed(&mob),
+                        "a cow walks to within two blocks of its holder"
+                    );
+                }
+            }
         });
     }
 

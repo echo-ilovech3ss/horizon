@@ -17,7 +17,7 @@ pub(super) const ACCESSIBILITY_HELP_LINK: &str = "https://aka.ms/MinecraftJavaAc
 
 pub(super) const CONTROL_HELP: &[&str] = &[
     "options-get [KEY...]           options.txt values by key, with their type, range or choices",
-    "options-set KEY VALUE          set an option (enums by name, keys as key.keyboard.w, lists as JSON), apply and save it",
+    "options-set KEY VALUE          set an option (enums by name, keys as key.keyboard.w, lists as JSON; pickedShaderPack: a pack file or id; horizon-graphics.txt keys as that file writes them), apply and save it",
 ];
 
 impl Game<'_> {
@@ -57,6 +57,31 @@ impl Game<'_> {
                 }
                 Ok(Some(json!({ "options": options })))
             }
+            // The picked shader pack is horizon-graphics.txt's, not options.txt's: set it through
+            // the Shader Packs screen's path (a file in shaderpacks/, a pack id, or empty for none).
+            "options-set" if words.get(1) == Some(&"pickedShaderPack") => {
+                // From the line, as the value below: a file's name keeps its spaces.
+                let picked = line
+                    .trim_start()
+                    .strip_prefix("options-set")
+                    .and_then(|rest| rest.trim_start().strip_prefix("pickedShaderPack"))
+                    .map_or("", str::trim)
+                    .to_owned();
+                let (key, _) =
+                    horizon_client::shader_pack_list::resolve(&Self::shader_packs_dir(), &picked);
+                let events = self
+                    .ui
+                    .options
+                    .pick_shader_pack(&mut self.settings, key.clone());
+                self.handle_option_events(events)?;
+                self.ui_wait.clicked();
+                Ok(Some(json!({
+                    "ok": true,
+                    "key": "pickedShaderPack",
+                    "option": key,
+                    "file": horizon_client::graphics::FILE,
+                })))
+            }
             "options-set" => {
                 let key = words.get(1).ok_or("options-set KEY VALUE")?;
                 // The value runs to the end of the line (lists, server names).
@@ -67,6 +92,9 @@ impl Game<'_> {
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .ok_or("options-set KEY VALUE: missing the value")?;
+                if !horizon_client::options_file::keys().contains(key) {
+                    return self.set_graphics_option(key, value).map(Some);
+                }
                 let narrator = self.settings.narrator();
                 let reduced = self.settings.reduced_debug_info;
                 self.settings = self.settings.with_option(key, value)?;
@@ -92,6 +120,20 @@ impl Game<'_> {
             }
             _ => Ok(None),
         }
+    }
+    /// `options-set` for a key options.txt doesn't have: Horizon's own graphics settings
+    /// (`horizon-graphics.txt`), routed through the Graphics settings screen's side effects
+    /// (`graphics_ui::set_key`) and `Event::Changed`.
+    fn set_graphics_option(&mut self, key: &str, value: &str) -> Result<Value> {
+        horizon_client::graphics_ui::set_key(&mut self.settings, key, value)?;
+        self.handle_option_events(vec![Event::Changed])?;
+        self.ui_wait.clicked();
+        Ok(json!({
+            "ok": true,
+            "key": key,
+            "option": value,
+            "file": horizon_client::graphics::FILE,
+        }))
     }
     /// This player's `options.txt`: in the game folder, or in `--player-dir` when several
     /// players share one (`logging::set_player_dir`).
@@ -608,7 +650,12 @@ impl Game<'_> {
     }
     /// Settings that Horizon applies beyond render distance, volume and GUI scale.
     pub(super) fn apply_ui_settings(&mut self) {
-        horizon_client::parallel::set_setting(self.settings.horizon.parallel_tick);
+        // A dedicated server has no window settings: its Parallel Tick is `server.toml`'s
+        // (`HORIZON_PARALLEL_TICK`), and the default Off here would undo its `auto` each time a
+        // level opens.
+        if self.options.dedicated.is_none() {
+            horizon_client::parallel::set_setting(self.settings.horizon.parallel_tick);
+        }
         if horizon_client_render::mipmap::set_dither_cutouts(
             self.settings.horizon.dither_cutout_mips,
         ) {
@@ -1045,6 +1092,32 @@ mod resize_state_tests {
             gui_size: horizon_client::window::GuiSize::new([1280, 960], 100, false).size,
         };
         assert!(!larger_limit.differs_from(&mut last));
+    }
+}
+
+#[cfg(test)]
+mod parallel_tick_tests {
+    /// A dedicated server keeps the Auto its `server.toml` asked for: applying the (window)
+    /// settings, as opening a world or a level does, leaves it, where a client's settings apply.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dedicated_server_keeps_its_auto_over_the_settings() {
+        crate::game::in_own_process(
+            "game::options::parallel_tick_tests::a_dedicated_server_keeps_its_auto_over_the_settings",
+            || {
+                crate::game::native_entity_refs::tests::with_game(|game| {
+                    use horizon_client::graphics::ParallelTickMode;
+                    game.settings.horizon.parallel_tick = ParallelTickMode::Off;
+                    horizon_client::parallel::set_setting(ParallelTickMode::Auto);
+                    game.options.dedicated = Some(Vec::new());
+                    game.apply_ui_settings();
+                    assert_eq!(horizon_client::parallel::status().0, "auto", "the server's Auto");
+                    game.options.dedicated = None;
+                    game.apply_ui_settings();
+                    assert_eq!(horizon_client::parallel::status().0, "off", "a window's setting");
+                });
+            },
+        );
     }
 }
 

@@ -93,7 +93,7 @@ fn player_dimensions_validate_identity_on_both_server_roles() {
                 .unwrap()
                 .hub
                 .update_guest(12, |guest| {
-                    guest.dimension = "minecraft:overworld".to_owned();
+                    guest.dimension = "minecraft:overworld".into();
                 })
                 .unwrap();
             let player = game.player(12).unwrap();
@@ -135,7 +135,7 @@ fn player_dimensions_validate_identity_on_both_server_roles() {
                 .unwrap()
                 .hub
                 .update_guest(12, |guest| {
-                    guest.dimension = "minecraft:the_nether".to_owned();
+                    guest.dimension = "minecraft:the_nether".into();
                 })
                 .unwrap();
             assert_eq!(
@@ -151,7 +151,7 @@ fn player_dimensions_validate_identity_on_both_server_roles() {
                 .unwrap()
                 .hub
                 .update_guest(12, |guest| {
-                    guest.dimension = "test:pocket".to_owned();
+                    guest.dimension = "test:pocket".into();
                 })
                 .unwrap();
             assert_eq!(
@@ -1044,7 +1044,7 @@ fn level_players_exclude_guests_in_other_levels() {
         let host = game.lan.as_mut().unwrap();
         let elsewhere = host.hub.guests.connection_index(13).unwrap();
         host.hub.guests.update(elsewhere, |guest| {
-            guest.dimension = "minecraft:the_nether".to_owned();
+            guest.dimension = "minecraft:the_nether".into();
         });
         assert_eq!(level_uuids(game), [99, 12]);
         game.as_guest(12, |game| assert_eq!(level_uuids(game), [12]))
@@ -1649,7 +1649,7 @@ fn run_command_refuses_a_player_whose_level_is_parked() {
                 .as_mut()
                 .unwrap()
                 .hub
-                .update_guest(13, |guest| guest.dimension = dimension.to_owned())
+                .update_guest(13, |guest| guest.dimension = dimension.into())
                 .unwrap();
         };
         let has_stick = |game: &mut super::Game<'_>| {
@@ -2041,5 +2041,53 @@ fn an_interrupted_swap_takes_both_records_out_of_play_at_the_outer_turns_end() {
                 );
             }
         });
+    });
+}
+
+/// `InstrumentItem.play`'s `INSTRUMENT_PLAY` game event, posted by
+/// `use_instrument` while the host runs a guest's use (`handleUseItem`), is
+/// heard by the host world's sculk sensors at the guest.
+#[test]
+#[ignore = "daily"]
+fn a_guests_goat_horn_reaches_a_host_sculk_sensor() {
+    use horizon_client::{containers::BlockEntity, items::ItemStack};
+
+    with_guests(|game| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+        game.block_ticks
+            .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+            .unwrap();
+        game.run_command("forceload add 0 0");
+        game.run_command("fill 0 60 0 15 66 15 stone");
+        game.run_command("setblock 3 64 4 minecraft:sculk_sensor strict");
+        game.sculk_prepare();
+        game.sculk_sync_index();
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(12, |guest| {
+                guest.inventory[0] = Some(ItemStack::new("minecraft:goat_horn", 1));
+            })
+            .unwrap();
+        assert!(
+            game.guest_use_item(12, 0, crate::game::Hand::Main, None)
+                .unwrap_or(false),
+            "the guest's horn use consumed"
+        );
+        let Some(BlockEntity::Sculk(sensor)) = game.world.block_entities.get(&(3, 64, 4))
+        else {
+            panic!("sensor must exist");
+        };
+        let heard = sensor
+            .vibration
+            .selector
+            .current
+            .map(|(info, _)| info.event);
+        assert_eq!(heard, Some("minecraft:instrument_play"));
     });
 }

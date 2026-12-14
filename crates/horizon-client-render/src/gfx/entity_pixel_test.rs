@@ -738,7 +738,7 @@ pub fn render_pack(
         [SIZE; 2],
         [SIZE; 2],
         &[],
-        &mut |_, _, _, _| {},
+        &mut |_, _, _, _, _| {},
     );
     let (color, read) = (screen.texture(), SIZE * 4);
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -791,6 +791,7 @@ fn probe_frame(hud: &HudBatch) -> super::Frame<'_> {
         sky: crate::environment::Sky::default(),
         distance: 12.0,
         detail_distance: 12.0,
+        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         cave_culling: false,

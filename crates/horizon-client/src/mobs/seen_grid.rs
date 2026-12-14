@@ -11,7 +11,9 @@ const CELL: f64 = 4.0;
 /// Snapshot indices by the column holding each box's minimum corner.
 #[derive(Default)]
 pub struct SeenGrid {
-    cells: FxHashMap<(i32, i32), Vec<u32>>,
+    cells: FxHashMap<(i32, i32), u32>,
+    lists: Vec<Vec<u32>>,
+    active_lists: usize,
     cell_of: Vec<(i32, i32)>,
     /// The widest box (along x or z) the grid has held: no box reaches
     /// further than this past its minimum corner.
@@ -35,13 +37,43 @@ impl SeenGrid {
     /// The boxes of the snapshot's entries, in order.
     pub fn new(boxes: impl Iterator<Item = Aabb>) -> Self {
         let mut grid = Self::default();
+        grid.rebuild(boxes);
+        grid
+    }
+    /// Rebuild the grid for a new tick's boxes, reusing the hash map and per-cell `Vec<u32>`
+    /// pool so steady-state ticks make zero heap allocations.
+    pub fn rebuild(&mut self, boxes: impl Iterator<Item = Aabb>) {
+        self.cells.clear();
+        for list in &mut self.lists[..self.active_lists] {
+            list.clear();
+        }
+        self.active_lists = 0;
+        self.cell_of.clear();
+        self.reach = 0.0;
+        self.entries = 0;
+        let cells = &mut self.cells;
+        let lists = &mut self.lists;
+        let active_lists = &mut self.active_lists;
         for (i, b) in boxes.enumerate() {
             let at = corner(b);
-            grid.reach = grid.reach.max(width(b));
-            grid.cells.entry(at).or_default().push(i as u32);
-            grid.cell_of.push(at);
+            self.reach = self.reach.max(width(b));
+            let list_idx = *cells.entry(at).or_insert_with(|| {
+                let idx = *active_lists;
+                *active_lists += 1;
+                if idx == lists.len() {
+                    lists.push(Vec::new());
+                }
+                idx as u32
+            }) as usize;
+            lists[list_idx].push(i as u32);
+            self.cell_of.push(at);
         }
-        grid
+        if self.cell_of.is_empty() && self.lists.len() > 2048 {
+            self.cells.shrink_to_fit();
+            self.lists.clear();
+            self.lists.shrink_to_fit();
+            self.cell_of.shrink_to_fit();
+        }
     }
     /// The widest box and the entries it has, for a grid of part of its entries that must meet
     /// the same entries in the same order (the server's parallel mob tick).
@@ -67,12 +99,23 @@ impl SeenGrid {
         if old == at {
             return;
         }
-        if let Some(list) = self.cells.get_mut(&old)
-            && let Ok(k) = list.binary_search(&(i as u32))
-        {
-            list.remove(k);
+        if let Some(&old_idx) = self.cells.get(&old) {
+            let list = &mut self.lists[old_idx as usize];
+            if let Ok(k) = list.binary_search(&(i as u32)) {
+                list.remove(k);
+            }
         }
-        let list = self.cells.entry(at).or_default();
+        let lists = &mut self.lists;
+        let active_lists = &mut self.active_lists;
+        let new_idx = *self.cells.entry(at).or_insert_with(|| {
+            let idx = *active_lists;
+            *active_lists += 1;
+            if idx == lists.len() {
+                lists.push(Vec::new());
+            }
+            idx as u32
+        }) as usize;
+        let list = &mut lists[new_idx];
         let idx = match list.binary_search(&(i as u32)) {
             Ok(k) | Err(k) => k,
         };
@@ -113,8 +156,8 @@ impl SeenGrid {
         };
         for x in lo.0..=hi.0 {
             for z in lo.1..=hi.1 {
-                if let Some(list) = self.cells.get(&(x, z))
-                    && list.iter().copied().any(&mut hit)
+                if let Some(&idx) = self.cells.get(&(x, z))
+                    && self.lists[idx as usize].iter().copied().any(&mut hit)
                 {
                     return true;
                 }
@@ -151,15 +194,16 @@ impl SeenGrid {
         let mut overflow = false;
         for x in lo.0..=hi.0 {
             for z in lo.1..=hi.1 {
-                if let Some(list) = self.cells.get(&(x, z))
-                    && !list.is_empty()
-                {
-                    if num_slices < slices.len() {
-                        slices[num_slices] = list.as_slice();
-                        num_slices += 1;
-                    } else {
-                        overflow = true;
-                        out.extend_from_slice(list);
+                if let Some(&idx) = self.cells.get(&(x, z)) {
+                    let list = &self.lists[idx as usize];
+                    if !list.is_empty() {
+                        if num_slices < slices.len() {
+                            slices[num_slices] = list.as_slice();
+                            num_slices += 1;
+                        } else {
+                            overflow = true;
+                            out.extend_from_slice(list);
+                        }
                     }
                 }
             }
@@ -455,5 +499,39 @@ mod tests {
             }
         }
         assert!(scanned > 0 && scanned < 500, "{scanned} of 500 scanned");
+    }
+
+    #[test]
+    fn rebuild_steady_state_reuses_pool_and_matches_fresh_grid() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |range: f64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * range
+        };
+        let boxes: Vec<Aabb> = (0..400)
+            .map(|_| boxed(next(40.0) - 20.0, 64.0, next(40.0) - 20.0, 0.6))
+            .collect();
+        let mut grid = SeenGrid::default();
+        grid.rebuild(boxes.iter().copied());
+        let cells_cap = grid.cells.capacity();
+        let lists_len = grid.lists.len();
+        let lists_ptr = grid.lists.as_ptr();
+        let cell_of_ptr = grid.cell_of.as_ptr();
+
+        let fresh = SeenGrid::new(boxes.iter().copied());
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for _ in 0..10 {
+            grid.rebuild(boxes.iter().copied());
+            assert_eq!(grid.cells.capacity(), cells_cap);
+            assert_eq!(grid.lists.len(), lists_len);
+            assert_eq!(grid.lists.as_ptr(), lists_ptr);
+            assert_eq!(grid.cell_of.as_ptr(), cell_of_ptr);
+            let area = boxed(next(30.0) - 15.0, 64.0, next(30.0) - 15.0, 6.0);
+            assert_eq!(
+                grid.candidates(area, &mut a),
+                fresh.candidates(area, &mut b)
+            );
+            assert_eq!(a, b);
+        }
     }
 }

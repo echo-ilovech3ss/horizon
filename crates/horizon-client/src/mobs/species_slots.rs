@@ -7,31 +7,40 @@ use super::{Seen, Species};
 pub struct SpeciesSlots {
     order: Vec<u32>,
     starts: Vec<u32>,
+    next: Vec<u32>,
 }
 
 impl SpeciesSlots {
     /// Counting sort of the snapshot's slots by species.
     pub fn new(snapshot: &[Seen]) -> Self {
+        let mut slots = Self::default();
+        slots.rebuild(snapshot);
+        slots
+    }
+    /// Rebuild in place, reusing backing buffers across ticks.
+    pub fn rebuild(&mut self, snapshot: &[Seen]) {
         let kinds = snapshot
             .iter()
             .map(|s| s.species as usize + 1)
             .max()
             .unwrap_or(0);
-        let mut starts = vec![0u32; kinds + 1];
+        self.starts.clear();
+        self.starts.resize(kinds + 1, 0);
         for s in snapshot {
-            starts[s.species as usize + 1] += 1;
+            self.starts[s.species as usize + 1] += 1;
         }
         for i in 0..kinds {
-            starts[i + 1] += starts[i];
+            self.starts[i + 1] += self.starts[i];
         }
-        let mut next = starts.clone();
-        let mut order = vec![0u32; snapshot.len()];
+        self.next.clear();
+        self.next.extend_from_slice(&self.starts);
+        self.order.clear();
+        self.order.resize(snapshot.len(), 0);
         for (slot, s) in snapshot.iter().enumerate() {
-            let at = &mut next[s.species as usize];
-            order[*at as usize] = slot as u32;
+            let at = &mut self.next[s.species as usize];
+            self.order[*at as usize] = slot as u32;
             *at += 1;
         }
-        Self { order, starts }
     }
     /// The slots holding `species`, ascending.
     #[inline]

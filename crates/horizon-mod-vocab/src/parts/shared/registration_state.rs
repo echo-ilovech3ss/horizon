@@ -36,6 +36,7 @@ pub(crate) struct Installed {
     pub(crate) resolved_items: OnceLock<horizon_mod_runtime::registry_keys::Names>,
     pub(crate) resolved_game_events: OnceLock<horizon_mod_runtime::registry_keys::Names>,
     pub(crate) resolved_entity_types: OnceLock<horizon_mod_runtime::registry_keys::Names>,
+    pub(crate) resolved_menus: std::sync::RwLock<Option<horizon_mod_runtime::registry_keys::Names>>,
     pub(crate) resolved_blocks: OnceLock<horizon_mod_runtime::block_definitions::Blocks>,
     pub(crate) particles: OnceLock<horizon_mod_runtime::registry_keys::Particles>,
     /// The ticket controllers the mods registered; a [`TicketController`]'s slot indexes it.
@@ -43,10 +44,12 @@ pub(crate) struct Installed {
     pub(crate) arm_poses: Vec<crate::client::arm_pose::PoseInfo>,
     pub(crate) structure_types: Vec<crate::world::structure_type::StructureTypeInfo>,
     pub(crate) dimensions: Vec<crate::world::dimension::DimensionInfo>,
+    pub(crate) preset_spawn_centers: Vec<(Box<str>, Arc<dyn crate::PresetSpawnCenter>)>,
     pub(crate) chunk_generators: Vec<crate::world::chunk_generator::ChunkGeneratorInfo>,
     /// `(level, generator)` of each `replace_level_generator`, the generator's full id.
     pub(crate) level_generators: Vec<(Box<str>, Box<str>)>,
     pub(crate) biome_sources: Vec<crate::world::biome_source::BiomeSourceInfo>,
+    pub(crate) biome_mapper_types: Vec<crate::world::biome_source::BiomeMapperTypeInfo>,
     pub(crate) density_function_types: Vec<crate::world::density_function::DensityFunctionTypeInfo>,
     pub(crate) feature_types: Vec<crate::world::feature_type::FeatureTypeInfo>,
     /// Loading warnings, by owning mod id, in registration order.

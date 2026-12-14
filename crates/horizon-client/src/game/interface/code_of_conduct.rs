@@ -162,6 +162,7 @@ impl Game<'_> {
                 r.session.accept_code_of_conduct();
             }
             if self.player.is_some() && self.screen == Screen::Playing {
+                self.audio.resume();
                 self.capture(true);
             }
         }

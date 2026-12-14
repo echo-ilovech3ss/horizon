@@ -71,9 +71,11 @@ impl PartRegistrar {
             arm_poses,
             structure_types,
             dimensions,
+            preset_spawn_centers,
             chunk_generators,
             level_generators,
             biome_sources,
+            biome_mapper_types,
             density_function_types,
             feature_types,
             refused
@@ -115,6 +117,11 @@ mod tests {
     }
 
     struct Refuses;
+    impl crate::BiomeMapperType for Refuses {
+        fn decode(&self, _: &str) -> Result<std::sync::Arc<dyn crate::BiomeMapper>, String> {
+            unreachable!("a refused mapper must never be installed")
+        }
+    }
     impl Hooks for Refuses {
         fn subscribed(&self) -> &'static [Option<crate::HookId>] {
             &[]
@@ -122,17 +129,27 @@ mod tests {
         fn register(&self, r: &mut dyn Registrar, cx: &RegistrationContext) {
             r.declare_fluid("before");
             r.declare_biome_region("rejected", region()).unwrap();
+            #[cfg(not(target_arch = "wasm32"))]
+            r.register_biome_mapper_type("rejected", Refuses);
             let kind = r
                 .block_entity_type("callback")
                 .blocks(&[])
                 .transform(|data: &crate::Compound, _: crate::StructureTransform| Ok(data.clone()))
                 .build();
             r.block_entity_part(&kind, Callback).unwrap();
+            r.register_preset_spawn_center("islands", Center);
             cx.refuse("bootstrap failed: café\nmissing bridge");
             cx.refuse("ignored");
             r.declare_fluid("foreign:after");
         }
     }
+    struct Center;
+    impl crate::PresetSpawnCenter for Center {
+        fn center(&self, _: i64, _: &crate::Compound) -> Option<[i32; 2]> {
+            Some([0, 0])
+        }
+    }
+
     struct Healthy;
     impl Hooks for Healthy {
         fn subscribed(&self) -> &'static [Option<crate::HookId>] {
@@ -140,6 +157,7 @@ mod tests {
         }
         fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
             r.declare_fluid("soup");
+            r.register_preset_spawn_center("islands", Center);
             r.declare_biome_region("kept", region()).unwrap();
         }
     }
@@ -257,7 +275,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("healthy", "healthy:kept", 5), ("later", "later:kept", 5)]
         );
+        assert_eq!(
+            registrar
+                .preset_spawn_centers
+                .iter()
+                .map(|(id, _)| id.as_ref())
+                .collect::<Vec<_>>(),
+            ["healthy:islands", "later:islands"]
+        );
         assert!(registrar.block_entity_types.is_empty());
+        assert!(registrar.biome_mapper_types.is_empty());
         assert!(registrar.block_entity_transforms.is_empty());
         assert!(registrar.parts.block_entity_kinds.is_empty());
         let keys = registrar.registry_keys.borrow();

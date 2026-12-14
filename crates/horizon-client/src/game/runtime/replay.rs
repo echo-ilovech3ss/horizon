@@ -1051,6 +1051,7 @@ impl Game<'_> {
         self.camera_type = horizon_client::camera::CameraType::FirstPerson;
         self.title = None;
         self.screen = Screen::Playing;
+        self.audio.resume();
         self.capture(false);
         self.dragging = false;
         // After the resets: a screen the snapshot opens (a workstation's) stays open.
@@ -1089,6 +1090,9 @@ impl Game<'_> {
         let closed = true;
         self.capture(false);
         if standalone {
+            // The replay's synthetic connection goes: no detached menu
+            // from it may outlive it.
+            self.mod_screen_detached_menu = None;
             if let Some(mut remote) = self.remote.take() {
                 remote.session.disconnect();
             }

@@ -197,6 +197,13 @@ impl<T> Sender<T> {
         }
         self.take(&mut state, charge, false)
     }
+    /// Whether a value owning `owned_bytes` could ever be reserved: its charge is within the
+    /// whole capacity, so refusing it is only pressure that releases can end.
+    pub fn fits(&self, owned_bytes: usize) -> bool {
+        owned_bytes
+            .checked_add(message_overhead::<T>())
+            .is_some_and(|charge| charge <= self.0.capacity)
+    }
     /// Like [`Self::reserve`], but waits until released charges make room. Waits
     /// without a deadline, so the consumer must keep receiving and dropping leases.
     /// `Full` here means the charge exceeds the whole capacity and could never fit;

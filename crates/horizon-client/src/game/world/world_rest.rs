@@ -17,8 +17,7 @@ pub(super) fn load_world_rest(
     resource_root: &horizon_assets::resource_source::ResourceRoot,
     resources: &Resources,
     assets: &Assets,
-    behaviour_json: &serde_json::Value,
-    gameplay_projection: &[horizon_client::blocks::GameplayProjection],
+    behaviour_sources: Option<&resource_load::BehaviourSources>,
     entity_models: Option<&horizon_client::mobs::EntityModelDocument>,
     item_defaults: &horizon_world::item_defaults::ItemDefaults,
     visibility: horizon_world::block_render::FaceVisibility,
@@ -82,7 +81,17 @@ pub(super) fn load_world_rest(
     };
     let load_behaviours = || {
         startup::time("rest.behaviours", || {
-            Behaviours::load_with_gameplay(registry, root, behaviour_json, gameplay_projection)
+            match behaviour_sources {
+                Some((behaviour_json, gameplay_projection)) => Behaviours::load_with_gameplay(
+                    registry,
+                    root,
+                    behaviour_json,
+                    gameplay_projection,
+                ),
+                // The block facts came from their snapshot: the behaviours
+                // take theirs, or read the sources themselves.
+                None => Behaviours::load(registry, root),
+            }
         })
     };
     let load_block_entity_render = || -> Result<_> {

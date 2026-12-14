@@ -96,6 +96,7 @@ impl Game<'_> {
             speed: [0.0; 3],
             count: 0,
             randomization: 0,
+            force: false,
         });
     }
 
@@ -257,7 +258,12 @@ impl Game<'_> {
             return;
         }
         let sweep = self.sweep_attack_position(scale, crit, &target_kind);
-        let (knockback, knockback_attack) = self.extra_knockback(&target_kind, scale);
+        let victim = self.mobs[index].position;
+        let (knockback, knockback_attack) = self.extra_knockback(
+            &target_kind,
+            Some([victim.x, victim.y, victim.z]),
+            scale,
+        );
         let player = self.player.as_ref();
         let from = player.map(|p| [p.position.x, p.position.y, p.position.z]);
         if knockback_attack {
@@ -379,6 +385,7 @@ impl Game<'_> {
                     speed: [0.2; 3],
                     count: (actual * 0.5) as u32 as i32,
                     randomization: 0,
+                    force: false,
                 });
             }
             self.remember_mob_player_credit(self.mobs[index].id);
@@ -475,7 +482,8 @@ impl Game<'_> {
         // enchantment damage: checked before the mace's smash bonus is added.
         let damaging = amount > 0.0 || enchant_bonus * scale > 0.0;
         // Item.getAttackDamageBonus (a mace's smash), before the critical hit.
-        amount += self.smash_damage_bonus(target_kind);
+        let origin = victim.and_then(|id| self.entity_origin(id));
+        amount += self.smash_damage_bonus(target_kind, origin);
         let vanilla_crit = living && self.critical_attack(scale);
         let mut crit = vanilla_crit;
         let mut multiplier = if vanilla_crit { 1.5 } else { 1.0 };

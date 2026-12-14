@@ -210,10 +210,7 @@ impl Control {
     fn send(&self, line: &str) -> Result<mpsc::Receiver<String>, String> {
         let (reply, response) = mpsc::channel();
         self.0
-            .send(Request {
-                line: line.to_owned(),
-                reply,
-            })
+            .send(Request::new(line.to_owned(), reply))
             .map_err(|_| "the game has exited".to_owned())?;
         Ok(response)
     }

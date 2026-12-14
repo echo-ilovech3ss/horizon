@@ -209,6 +209,55 @@ mod tests {
         });
     }
 
+    /// A paused saddled horse steered by its rider takes no rider input
+    /// while it eats: the pause is an `isImmobile` reason of its own, so
+    /// `aiStep` zeroes the inputs instead of stepping the mount's rider
+    /// step. Unpaused, the same eating horse steps and its rider's forward
+    /// input lands, immobile for its goals all the same.
+    #[test]
+    #[ignore = "daily"]
+    fn a_paused_ridden_horse_takes_no_rider_input_while_it_eats() {
+        use horizon_client::mobs::equine::Rider;
+        with_game(|game| {
+            level(game);
+            let horse = add(game, 40, "minecraft:horse", Vec3::new(3.5, 65.0, 3.5));
+            {
+                let m = mob_mut(game, horse);
+                m.extra.set_saddled(true);
+                m.extra.flag = true;
+                m.rider = Some(Rider {
+                    forward: 1.0,
+                    ..Default::default()
+                });
+            }
+            assert!(horizon_client::mobs::equine::controlled(mob(game, horse)));
+            tick(game, 1);
+            assert!(
+                mob(game, horse).ai.zza > 0.5,
+                "the rider's input lands while it eats: {}",
+                mob(game, horse).ai.zza
+            );
+            assert_eq!(horse.set_ai_paused(game, true), Ok(()));
+            let m = mob_mut(game, horse);
+            m.ai.xxa = 0.7;
+            m.ai.zza = 0.8;
+            m.ai.jumping = true;
+            tick(game, 1);
+            let m = mob(game, horse);
+            assert_eq!(
+                (m.ai.xxa, m.ai.zza, m.ai.jumping),
+                (0.0, 0.0, false),
+                "paused: no step, and the rider's input is zeroed"
+            );
+            assert_eq!(horse.set_ai_paused(game, false), Ok(()));
+            tick(game, 1);
+            assert!(
+                mob(game, horse).ai.zza > 0.5,
+                "resumed: the rider steers it again"
+            );
+        });
+    }
+
     /// A long pause on an established path does not count towards the
     /// navigation timeout (`doStuckDetection`): the resumed pig keeps it.
     #[test]

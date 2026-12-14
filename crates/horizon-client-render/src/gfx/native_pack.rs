@@ -1,7 +1,6 @@
 //! One of Horizon's own shader packs while it runs (docs/shaders.md): the frame its stages
 //! read, its sky, material, entity and post stages, and the timer of their passes.
 
-use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::Mat4;
@@ -44,6 +43,33 @@ use super::native_shadow::{NativeShadow, ShadowGrid};
 use super::native_sky::NativeSky;
 use super::pack_timing::PassTiming;
 use super::rt::scene::{RayScene, Traced};
+
+/// Runs `create` and returns its validation error, if any, or the backend's (a shader the
+/// driver's compiler refuses is an internal error). A panic while it runs is an error too:
+/// naga's backends turn a module they cannot write into a panic as the driver gets the pipeline
+/// (#3525), which a pack's program must not turn into a crash.
+pub(super) fn checked<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Result<T, String> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let value = crate::crash::contain(create);
+    let internal = pollster::block_on(internal.pop());
+    match pollster::block_on(validation.pop()).or(internal) {
+        Some(e) => {
+            // The details are in the error's description or its sources.
+            let mut message = match &e {
+                wgpu::Error::Validation { source, .. } => format!("{source:?}"),
+                e => e.to_string(),
+            };
+            let mut source = std::error::Error::source(&e);
+            while let Some(s) = source {
+                message = format!("{message}: {s}");
+                source = s.source();
+            }
+            Err(message)
+        }
+        None => value.map_err(|panic| format!("the shader compiler failed: {panic}")),
+    }
+}
 
 pub struct NativePack {
     pub frame: NativeFrame,
@@ -154,6 +180,20 @@ fn chosen_cells(
         values.get(*index as usize)?.parse().ok()
     });
     chosen.unwrap_or(d.cells)
+}
+
+/// `[sky] sun_path_rotation`, or the value its `sun_path_rotation_option` holds, in degrees.
+fn chosen_sun_path_rotation(
+    s: &horizon_shader_api::manifest::Stage,
+    options: &[horizon_shader_api::manifest::PackOption],
+    constants: &[(String, f64)],
+) -> f32 {
+    let chosen = s.sun_path_rotation_option.as_ref().and_then(|id| {
+        let option = options.iter().find(|o| o.id == *id)?;
+        let (_, value) = constants.iter().find(|(k, _)| k == id)?;
+        option.kind.number(*value)
+    });
+    chosen.map_or(s.sun_path_rotation.unwrap_or(0.0), |v| v as f32)
 }
 
 /// `[shadow]` with the option values `constants`: none while its `option` is off, else the
@@ -364,26 +404,24 @@ impl NativePack {
         // is refused with that error instead of a validation panic in the renderer. A stage
         // the backend can't translate (OpenGL and a depth `textureLoad`, #18349) is an
         // internal error, which a validation scope lets through: each scope takes both.
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let built = Self::build(
-            device,
-            queue,
-            terrain,
-            report,
-            constants,
-            (lights, sources),
-            cancel,
-        );
-        let internal = pollster::block_on(internal.pop());
-        let refused = internal.or(pollster::block_on(validation.pop()));
+        let built = checked(device, || {
+            Self::build(
+                device,
+                queue,
+                terrain,
+                report,
+                constants,
+                (lights, sources),
+                cancel,
+            )
+        });
         if cancel.load(Ordering::Relaxed) {
             return Err(BuildError::Cancelled);
         }
-        match (built, refused) {
-            (Ok(built), None) => Ok(built),
-            (Ok(_), Some(e)) => Err(BuildError::Refused(e.to_string())),
-            (Err(e), _) => Err(e),
+        match built {
+            Ok(Ok(built)) => Ok(built),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(BuildError::Refused(e)),
         }
     }
 
@@ -416,13 +454,16 @@ impl NativePack {
             lights,
             terrain.pbr,
             terrain.linear,
-        );
-        let sun_path_rotation = report
-            .sky
-            .as_ref()
-            .and_then(|s| s.sun_path_rotation)
-            .unwrap_or(0.0);
+        )?;
+        let sun_path_rotation = report.sky.as_ref().map_or(0.0, |s| {
+            chosen_sun_path_rotation(s, &report.manifest.options, constants)
+        });
         frame.set_sun_path_rotation(sun_path_rotation);
+        // `[sky] moon_period`, unless its option is off.
+        frame.set_moon_period(report.sky.as_ref().and_then(|s| {
+            s.moon_period
+                .filter(|_| option_on(constants, s.moon_period_option.as_ref()))
+        }));
         // One buffer of light sources for every stage of a `[ray_tracing] lights = true` pack
         // whose files name them, on a device that traces: the passes' bind groups take it as
         // they are made. Its sources and worker wait for a pass that reads them (below).
@@ -555,7 +596,16 @@ impl NativePack {
                     report.manifest.sky.as_ref(),
                     &frame,
                 );
-                NativeSky::new(device, globals, (&frame, kept), stage, constants, format)
+                let scale = report.manifest.sky.as_ref().and_then(|s| s.scale);
+                NativeSky::new(
+                    device,
+                    globals,
+                    (&frame, kept),
+                    stage,
+                    constants,
+                    format,
+                    scale,
+                )
             })
             .transpose()?;
         check_cancelled(cancel)?;
@@ -726,11 +776,16 @@ impl NativePack {
         if let (Some(r), Some(_)) = (&mut self.frame.ray_lights, &scene) {
             r.update(queue, frame.camera, (lights, min_y), light_revision);
         }
-        let Some(t) = &mut self.timing else {
-            return false;
-        };
-        t.begin(device, queue);
-        self.sky.is_some() && t.recording() && sky_visible && frame.skybox
+        // A small sky (`[sky] scale`) is drawn in a pass of its own, as is a timed frame's sky.
+        let small = (self.sky.as_mut())
+            .and_then(|s| s.small.as_mut())
+            .map(|s| s.world = size)
+            .is_some();
+        let timed = self.timing.as_mut().is_some_and(|t| {
+            t.begin(device, queue);
+            t.recording()
+        });
+        self.sky.is_some() && (timed || small) && sky_visible && frame.skybox
     }
 
     /// Binds the water mirror the renderer drew this frame, and outside the title screen
@@ -828,6 +883,7 @@ impl NativePack {
             // GPU culling doesn't list the sections `[displacement]`'s grid takes quads from.
             displacement: self.displacement.is_some(),
             material: self.material.is_some(),
+            mesh_terrain: self.material.as_ref().is_some_and(NativeMaterial::has_mesh),
             replaces_sky: self.sky.is_some(),
             hides_clouds: !self.vanilla_clouds,
             // `[sky]`'s sun, moon and stars are left out only where its stage draws its own.
@@ -880,24 +936,27 @@ pub(super) fn sky_turn(tilt: f32, end_sky: bool) -> Mat4 {
 /// The bytes of the frame's first `count` sun and moon vertices, turned by [`sky_turn`].
 pub(super) fn celestial_bytes<'a>(
     tilt: f32,
-    frame: &super::Frame<'a>,
+    frame: &'a super::Frame<'a>,
     count: usize,
-) -> Cow<'a, [u8]> {
-    turned(sky_turn(tilt, frame.end_sky), &frame.celestial[..count])
+    scratch: &'a mut Vec<Vertex>,
+) -> &'a [u8] {
+    turned(
+        sky_turn(tilt, frame.end_sky),
+        &frame.celestial[..count],
+        scratch,
+    )
 }
 
-fn turned(turn: Mat4, bodies: &[Vertex]) -> Cow<'_, [u8]> {
+fn turned<'a>(turn: Mat4, bodies: &'a [Vertex], scratch: &'a mut Vec<Vertex>) -> &'a [u8] {
     if turn == Mat4::IDENTITY {
-        return Cow::Borrowed(bytemuck::cast_slice(bodies));
+        return bytemuck::cast_slice(bodies);
     }
-    let bodies: Vec<Vertex> = bodies
-        .iter()
-        .map(|v| Vertex {
-            pos: turn.transform_vector3(v.pos.into()).into(),
-            ..*v
-        })
-        .collect();
-    Cow::Owned(bytemuck::cast_slice(&bodies).to_vec())
+    scratch.clear();
+    scratch.extend(bodies.iter().map(|v| Vertex {
+        pos: turn.transform_vector3(v.pos.into()).into(),
+        ..*v
+    }));
+    bytemuck::cast_slice(scratch)
 }
 
 #[cfg(test)]
@@ -978,22 +1037,71 @@ file = \"material.wgsl\"
     /// Without a pack the sky is not turned and the sun and moon go up as they are; a turn
     /// moves each vertex and keeps the rest of it.
     #[test]
+    fn chosen_sun_path_rotation_reads_int_and_choice_options() {
+        let parse = |extra: &str| {
+            horizon_shader_api::Manifest::parse(&format!(
+                "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\
+                 [sky]\nfile = \"sky.wgsl\"\nsun_path_rotation = 10.0\n\
+                 sun_path_rotation_option = \"tilt\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        let int_m = parse(
+            "[[options]]\nid = \"tilt\"\nname = \"Tilt\"\ntype = \"int\"\n\
+             min = -90\nmax = 90\ndefault = 0\n",
+        );
+        let sky = int_m.sky.as_ref().unwrap();
+        assert_eq!(
+            super::chosen_sun_path_rotation(sky, &int_m.options, &[("tilt".into(), -35.0)]),
+            -35.0
+        );
+        // Missing constant falls back to the manifest's static `sun_path_rotation`.
+        assert_eq!(
+            super::chosen_sun_path_rotation(sky, &int_m.options, &[]),
+            10.0
+        );
+
+        let choice_m = parse(
+            "[[options]]\nid = \"tilt\"\nname = \"Tilt\"\ntype = \"choice\"\n\
+             values = [\"0\", \"25\", \"-40\"]\ndefault = \"0\"\n",
+        );
+        let sky = choice_m.sky.as_ref().unwrap();
+        assert_eq!(
+            super::chosen_sun_path_rotation(sky, &choice_m.options, &[("tilt".into(), 2.0)]),
+            -40.0
+        );
+    }
+
+    #[test]
     fn the_sun_and_moon_turn_only_with_a_tilt() {
         use crate::mesher::Vertex;
-        use std::borrow::Cow;
         assert_eq!(sky_turn(0.0, false), glam::Mat4::IDENTITY);
         let mut sun = <Vertex as bytemuck::Zeroable>::zeroed();
         sun.pos = [0.0, 1.0, 0.0];
         sun.color = 7;
         let bodies = [sun];
-        assert!(matches!(
-            turned(glam::Mat4::IDENTITY, &bodies),
-            Cow::Borrowed(_)
-        ));
-        let tilted = turned(super::super::pack_uniforms::tilt_matrix(90.0), &bodies);
-        let moved: Vec<Vertex> = bytemuck::pod_collect_to_vec(&tilted);
+        let mut scratch = Vec::new();
+        let unturned = turned(glam::Mat4::IDENTITY, &bodies, &mut scratch);
+        assert_eq!(unturned.as_ptr(), bodies.as_ptr().cast::<u8>());
+        assert!(scratch.is_empty());
+        let tilted = turned(
+            super::super::pack_uniforms::tilt_matrix(90.0),
+            &bodies,
+            &mut scratch,
+        );
+        let moved: Vec<Vertex> = bytemuck::pod_collect_to_vec(tilted);
         assert!((moved[0].pos[1]).abs() < 1e-6 && (moved[0].pos[2].abs() - 1.0).abs() < 1e-6);
         assert_eq!(moved[0].color, 7);
+        // Steady-state reuse preserves scratch allocation.
+        let cap = scratch.capacity();
+        let ptr = scratch.as_ptr();
+        let _ = turned(
+            super::super::pack_uniforms::tilt_matrix(45.0),
+            &bodies,
+            &mut scratch,
+        );
+        assert_eq!(scratch.capacity(), cap);
+        assert_eq!(scratch.as_ptr(), ptr);
     }
 
     /// A device with OpenGL's minimum 16 sampled textures per stage refuses a pack whose
@@ -1002,31 +1110,77 @@ file = \"material.wgsl\"
     #[test]
     fn a_pack_the_backend_refuses_is_an_error_not_a_panic() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((device, queue)) = limited_device() else {
             return;
         };
-        let mut limits = adapter.limits();
-        limits.max_sampled_textures_per_shader_stage = 16;
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                required_limits: limits,
-                ..Default::default()
-            }))
-        else {
-            return;
-        };
-        let (globals, empty) = terrain_layouts(&device);
-        let report = pack("");
-        let built = NativePack::new(
-            &device,
-            &queue,
-            &terrain_shape(&globals, &empty),
-            report,
-            &[],
-            Default::default(),
+        let built = test_pack(&device, &queue, 10, 0, None);
+        let error = built.err().expect("the pack should be refused");
+        assert!(
+            error.contains("max_sampled_textures_per_shader_stage"),
+            "{error}"
         );
-        assert!(built.is_err(), "the pack should be refused");
+    }
+
+    #[test]
+    fn custom_textures_respect_the_device_limit_without_poisoning_the_next_pack() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = limited_device() else {
+            return;
+        };
+        // The frame has nine textures. Seven globals fit exactly; adding a custom
+        // texture exceeds the combined pipeline limit. Eight custom textures also
+        // exceed the frame group's limit even without globals. A valid pack still loads.
+        for (globals, textures, requested) in [(7, 0, 16), (7, 1, 17), (0, 8, 17), (7, 0, 16)] {
+            let built = test_pack(&device, &queue, globals, textures, None);
+            if requested == 16 {
+                assert!(built.is_ok(), "{}", built.err().unwrap());
+            } else {
+                let error = built.err().expect("an oversized pack must return Err");
+                assert!(
+                    error.contains("max_sampled_textures_per_shader_stage"),
+                    "{error}"
+                );
+                assert!(error.contains("17") && error.contains("16"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn post_targets_count_toward_the_sampled_texture_limit() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = limited_device() else {
+            return;
+        };
+        // Eight built-in post textures, seven custom textures and one target fit.
+        // A second target must be refused, even when the shader does not sample it.
+        for targets in [1, 2, 1] {
+            let built = test_pack(&device, &queue, 0, 7, Some(targets));
+            if targets == 1 {
+                assert!(built.is_ok(), "{}", built.err().unwrap());
+            } else {
+                let error = built.err().expect("too many post textures must return Err");
+                assert!(
+                    error.contains("max_sampled_textures_per_shader_stage"),
+                    "{error}"
+                );
+                assert!(error.contains("17") && error.contains("16"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_compiler_panic_is_an_error_and_leaves_the_scopes_usable() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, _queue)) = limited_device() else {
+            return;
+        };
+        let outer = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result: Result<(), String> = super::checked(&device, || panic!("test shader compiler"));
+        let error = result.unwrap_err();
+        assert!(error.starts_with("the shader compiler failed:"), "{error}");
+        assert!(error.contains("test shader compiler"), "{error}");
+        assert_eq!(super::checked(&device, || 42).unwrap(), 42);
+        assert!(pollster::block_on(outer.pop()).is_none());
     }
 
     /// The check passes 16 quarter-size `[[post]]` outputs and the pass that draws the picture
@@ -1399,7 +1553,116 @@ file = \"material.wgsl\"
             weather_groups: [empty, empty],
             pbr: None,
             looks: None,
+            mesh: None,
         }
+    }
+
+    fn limited_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("skipping native pack GPU test: no adapter");
+            return None;
+        };
+        let mut limits = adapter.limits();
+        limits.max_sampled_textures_per_shader_stage = 16;
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_limits: limits,
+                ..Default::default()
+            }))
+        else {
+            eprintln!("skipping native pack GPU test: no device");
+            return None;
+        };
+        Some((device, queue))
+    }
+
+    fn test_pack(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        globals_count: u32,
+        textures: u32,
+        post_targets: Option<u32>,
+    ) -> Result<(NativePack, Vec<String>), String> {
+        use horizon_shader_api::{MANIFEST, Pack, check};
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty,
+            count: None,
+        };
+        let mut entries = vec![entry(
+            0,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        )];
+        entries.extend((1..=globals_count).map(|binding| {
+            entry(
+                binding,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            )
+        }));
+        let globals = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &entries,
+        });
+        let empty = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[],
+        });
+        let mut terrain = terrain_shape(&globals, &empty);
+        terrain.pbr = None;
+        let mut manifest =
+            String::from("schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n");
+        let mut files = std::collections::BTreeMap::new();
+        if let Some(targets) = post_targets {
+            for i in 0..=targets {
+                let name = format!("post_{i}.wgsl");
+                manifest.push_str(&format!("[[post]]\nfile = \"{name}\"\n"));
+                if i < targets {
+                    manifest.push_str(&format!("output = \"target_{i}\"\n"));
+                }
+                files.insert(
+                    name,
+                    b"fn post(input: PostInput) -> vec4<f32> { return input.color; }".to_vec(),
+                );
+            }
+        } else {
+            manifest.push_str("[sky]\nfile = \"sky.wgsl\"\n");
+            files.insert(
+                "sky.wgsl".to_owned(),
+                b"fn sky(input: SkyInput) -> vec4<f32> { return input.color; }".to_vec(),
+            );
+        }
+        for i in 0..textures {
+            manifest.push_str(&format!(
+                "[[textures]]\nid = \"custom_{i}\"\nfile = \"texture_{i}.png\"\n"
+            ));
+        }
+        files.insert(MANIFEST.to_owned(), manifest.into_bytes());
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[255; 4])
+                .unwrap();
+        }
+        for i in 0..textures {
+            files.insert(format!("texture_{i}.png"), png.clone());
+        }
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        NativePack::new(device, queue, &terrain, report, &[], Default::default())
     }
 
     /// A pack whose terrain takes the quads' looks (`TerrainShape::looks`): its material,
@@ -1908,6 +2171,7 @@ file = \"material.wgsl\"
             weather_groups: [&empty, &empty],
             pbr: None,
             looks: None,
+            mesh: None,
         };
         let build = |entity: &str| {
             let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\

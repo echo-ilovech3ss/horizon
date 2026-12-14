@@ -317,6 +317,66 @@ fn attribute_bases_survive_a_save_and_reload() {
     assert_eq!(back.health.health(), 40.0);
 }
 
+/// `ServerPlayer.readAdditionalSaveData`: the saved
+/// `spawn_extra_particles_on_fall` comes back on the live body at login, so
+/// an explosion launch saved mid-flight still throws its extra particles;
+/// absent, it reads false, and a later respawn does not restore it again.
+/// `getBooleanOr` tests the byte value: an int 256 reads false, 257 true,
+/// both through `read_player` and through the raw-tag fallback on the body.
+#[test]
+#[ignore = "daily"]
+fn saved_spawn_extra_particles_on_fall_restores_the_live_flag() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        eprintln!("skipped: prepared resources unavailable");
+        return;
+    };
+    let resources = &v.motion;
+    use horizon_core::nbt::Tag;
+    let cases: [(Option<Tag>, bool, &str); 5] = [
+        (Some(Tag::Byte(1)), true, "byte 1"),
+        (Some(Tag::Byte(0)), false, "byte 0"),
+        (Some(Tag::Int(256)), false, "int 256"),
+        (Some(Tag::Int(257)), true, "int 257"),
+        (None, false, "absent"),
+    ];
+    for (saved, expected, label) in &cases {
+        let mut entries = Vec::new();
+        if let Some(b) = saved {
+            entries.push(("spawn_extra_particles_on_fall", b.clone()));
+        }
+        let tag = Tag::compound(entries);
+        let mut level = crate::save::Level::default();
+        level.read_player(&tag);
+        level.player_extra = Some(tag.clone());
+        let mut body = PlayerMotion::new(resources, Vec3::ZERO).unwrap();
+        let mut pending = true;
+        body.load_saved_state_once(&mut pending, &level).unwrap();
+        assert_eq!(
+            body.spawn_extra_particles_on_fall, *expected,
+            "saved={label}"
+        );
+        body.spawn_extra_particles_on_fall = !expected;
+        body.load_saved_state_once(&mut pending, &level).unwrap();
+        assert_eq!(
+            body.spawn_extra_particles_on_fall, !expected,
+            "saved={label}: login only"
+        );
+        // The raw-tag fallback (`player_fall_particles` never spoken): the
+        // same byte-value read straight from the saved compound.
+        let raw = crate::save::Level {
+            player_extra: Some(tag.clone()),
+            ..Default::default()
+        };
+        let mut body = PlayerMotion::new(resources, Vec3::ZERO).unwrap();
+        let mut pending = true;
+        body.load_saved_state_once(&mut pending, &raw).unwrap();
+        assert_eq!(
+            body.spawn_extra_particles_on_fall, *expected,
+            "saved={label}: raw fallback"
+        );
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn auto_jump_detects_collidable_entities() {
@@ -892,6 +952,86 @@ fn the_damage_pass_taking_the_early_passes_cells_ends_as_two_sweeps_do() {
     assert!(
         shared_total > 0,
         "the damage pass took the early pass's cells"
+    );
+}
+
+/// A server's player that stands still in air has its block sweeps left out once one
+/// found nothing around it, and a block that appears in its box (a cactus) is felt on the very next tick: the player
+/// ends every tick exactly as with the sweeps run, and the sweeps are really left out (`QUIET_SKIPPED`) while only
+/// air is around it.
+#[test]
+#[ignore = "daily"]
+fn a_standing_players_block_sweeps_left_out_end_as_the_swept_ones_do() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let run = |off: bool| {
+        super::QUIET_OFF.set(off);
+        let result = {
+            let mut scene = World::test_scene(assets, render, 1).unwrap();
+            let stone = assets.registry.default_state("minecraft:stone").unwrap();
+            let cactus = assets.registry.default_state("minecraft:cactus").unwrap();
+            scene.set(20, 3, 20, stone).unwrap();
+            let at = Vec3::new(20.5, 4.0, 20.5);
+            let mut player = PlayerMotion::new(resources, at).unwrap();
+            super::QUIET_SKIPPED.set(0);
+            let mut seen = Vec::new();
+            for tick in 0..8_i64 {
+                // From tick 4 a cactus stands in the player's box.
+                if tick == 4 {
+                    scene.set(20, 5, 20, cactus).unwrap();
+                }
+                scene.random.set_seed(7 + tick);
+                let mut w = MotionWorld {
+                    tag_items: None,
+                    block_registries: None,
+                    loop_context: crate::test_resources::server_loop_context(),
+                    damage_hooks: &crate::health::DamageHooks::NONE,
+                    entities: &[],
+                    player: &mut player,
+                    scene: &mut scene,
+                    assets,
+                    collision_binding: binding,
+                    resources,
+                    health: &resources.health,
+                };
+                w.player.health.advance_clock();
+                w.server_stuck_in_blocks(at).unwrap();
+                w.server_block_damage(at).unwrap();
+                seen.push(format!(
+                    "{tick}: hp {} velocity {:?} fall {} frozen {} fire {} events {:?}",
+                    player.health.health(),
+                    player.velocity,
+                    player.fall_distance,
+                    player.ticks_frozen,
+                    player.fire_ticks,
+                    player.events,
+                ));
+                player.events.clear();
+            }
+            (seen, super::QUIET_SKIPPED.get())
+        };
+        super::QUIET_OFF.set(false);
+        result
+    };
+    let (swept, skipped_off) = run(true);
+    let (quiet, skipped) = run(false);
+    assert_eq!(skipped_off, 0, "with the shortcut off every sweep is run");
+    assert!(
+        skipped >= 4,
+        "the sweeps of the standing player are left out: {skipped}"
+    );
+    assert_eq!(quiet, swept);
+    assert!(
+        swept[3].contains("hp 20 "),
+        "nothing hurt it before the cactus: {}",
+        swept[3]
+    );
+    assert!(
+        !swept[4].contains("hp 20 "),
+        "the cactus is felt at once: {}",
+        swept[4]
     );
 }
 
@@ -3385,20 +3525,17 @@ fn a_glider_wears_on_the_twentieth_glide_tick() {
     );
     assert_eq!(w.player.fall_fly_ticks, 20);
 }
-/// #9817: `LivingEntity.travelInAir`: a client (`level.isClientSide()`) whose
-/// chunk below is not loaded skips gravity and falls at 0.1 a tick
-/// (above `getMinY`), before the 0.98 vertical drag.
+/// `ClientLevel.hasChunk` always returns `true`, so `LivingEntity.travelInAir`
+/// applies normal gravity on both client and server over an unloaded chunk.
 #[test]
 #[ignore = "daily"]
-fn a_client_over_an_unloaded_chunk_falls_at_a_tenth() {
+fn a_player_over_an_unloaded_chunk_falls_under_gravity() {
     let Some(v) = crate::test_fixtures::vanilla() else {
         return;
     };
     let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
-    for (client_side, want) in [
-        (true, -0.1 * f64::from(0.98_f32)),
-        (false, -0.0784000015258789),
-    ] {
+    let want = -0.0784000015258789;
+    for client_side in [true, false] {
         let mut scene = World::test_scene(assets, render, 2).unwrap();
         // Far outside the test scene's chunks.
         let at = Vec3::new(10_000.5, 20.0, 10_000.5);

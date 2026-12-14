@@ -9,6 +9,15 @@ struct Params {
     jittered: mat4x4<f32>,
     current: mat4x4<f32>,
     previous: mat4x4<f32>,
+    // The world warp (`Globals.world_warp`): moving things are drawn bent this frame.
+    world_warp: array<vec4<f32>, 2>,
+    // Where they were drawn last frame through a warp (gfx/world_warp.rs `WarpedMotion`): the
+    // previous position moved to the previous camera, bent and projected as that frame did.
+    unproject: mat4x4<f32>,
+    previous_view_proj: mat4x4<f32>,
+    offset: vec4<f32>,
+    warp: array<vec4<f32>, 2>,
+    previous_warp: array<vec4<f32>, 2>,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -37,9 +46,15 @@ const NEW: u32 = 2u;
     var out: Out;
     out.uv = uv;
     out.flags = flags;
-    out.clip = params.jittered * vec4(position, 1.0);
-    out.current = params.current * vec4(position, 1.0);
-    out.previous = params.previous * vec4(previous, 1.0);
+    let now = horizon_warp(position, params.world_warp);
+    out.clip = params.jittered * vec4(now, 1.0);
+    out.current = params.current * vec4(now, 1.0);
+    if params.warp[0].x != 0.0 || params.previous_warp[0].x != 0.0 {
+        let there = previous + params.offset.xyz;
+        out.previous = params.previous_view_proj * vec4(horizon_warp(there, params.previous_warp), 1.0);
+    } else {
+        out.previous = params.previous * vec4(previous, 1.0);
+    }
     return out;
 }
 

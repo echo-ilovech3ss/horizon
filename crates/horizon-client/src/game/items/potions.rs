@@ -6,6 +6,7 @@
 mod cloud_particle;
 use super::{
     Game, Screen,
+    combat::PlayerCredit,
     dragon::{Breath, FightPlayer, FightWho},
     item_draw::owner_at,
     remote_projectiles::cloud_client_tick,
@@ -13,6 +14,8 @@ use super::{
 };
 use horizon_assets::item_model::DisplayContext;
 use horizon_client::health::DamageLevel;
+use horizon_client::join_seq::{JoinSeq, RestoreOrder};
+use horizon_client::lan::playerdata::ints_uuid;
 use horizon_client::{
     block_entity_render::vertex_light,
     brewing,
@@ -32,6 +35,8 @@ use horizon_core::{
     random::{EntityRandom, LegacyRandom, RandomSource},
 };
 use mod_api::{EffectApplicable, EffectTickChange, EntityRef, LivingRef, PlayerFood};
+
+use self::cloud_tick::{admit, used};
 
 /// Per-cloud settings; natural lingering clouds keep their creation defaults.
 pub(super) struct CloudSettings {
@@ -57,11 +62,11 @@ impl CloudSettings {
 #[derive(Clone, Debug)]
 pub(super) struct ThrownPotion {
     /// Its entity id once a server's clients track it (0 until then).
-    id: u32,
+    pub(super) id: u32,
     stack: ItemStack,
     /// The position before the last tick, for drawing between ticks.
-    previous: Vec3,
-    position: Vec3,
+    pub(super) previous: Vec3,
+    pub(super) position: Vec3,
     velocity: Vec3,
     age: u32,
     /// `Projectile.getOwner`'s display name: the player who threw it (none
@@ -279,7 +284,12 @@ pub(super) fn potion_cloud_to_nbt(c: &Breath, uuid: [i32; 4], raw: Option<&Tag>)
     tag
 }
 
+#[path = "potions/cloud_tick.rs"]
+mod cloud_tick;
 pub(in crate::game) use cloud_particle::particle_options;
+pub(in crate::game) use cloud_tick::CloudDoses;
+#[cfg(feature = "upstream-parallel-mobs")]
+pub(in crate::game) use cloud_tick::EntityTags;
 /// An entity a cloud has affected (`AreaEffectCloud.victims`).
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Victim {
@@ -427,12 +437,20 @@ impl Game<'_> {
 /// box at the hit point to an entity's box grown by the hit margin
 /// (`ProjectileUtil.computeMargin`), for entities that meet the potion's box
 /// grown by (4, 2, 4); none when it is 16 or more.
-fn splash_distance_sqr(at: Vec3, age: u32, bounds: Aabb) -> Option<f64> {
-    let potion = Aabb::new(
+/// The potion's box at `at`.
+fn splash_box(at: Vec3) -> Aabb {
+    Aabb::new(
         Vec3::new(at.x - 0.125, at.y, at.z - 0.125),
         Vec3::new(at.x + 0.125, at.y + 0.25, at.z + 0.125),
-    );
-    if !potion.inflate(Vec3::new(4.0, 2.0, 4.0)).intersects(bounds) {
+    )
+}
+/// The area a splash at `at` reaches (`getBoundingBox().inflate(4, 2, 4)`): a box that does not meet it is not hit.
+fn splash_area(at: Vec3) -> Aabb {
+    splash_box(at).inflate(Vec3::new(4.0, 2.0, 4.0))
+}
+fn splash_distance_sqr(at: Vec3, age: u32, bounds: Aabb) -> Option<f64> {
+    let potion = splash_box(at);
+    if !splash_area(at).intersects(bounds) {
         return None;
     }
     let margin = ((f64::from(age) - 2.0) / 20.0).clamp(0.0, 0.3);
@@ -614,6 +632,10 @@ impl Game<'_> {
 /// `level.addFreshEntity` makes a level entity like a summoned one, so
 /// selectors and `/data` find it (#13201).
 pub(super) fn thrown_projectile(stack: ItemStack, position: Vec3, by_player: bool) -> Projectile {
+    // `ThrownExperienceBottle(level, owner, stack)` keeps the stack it was
+    // thrown as (`ThrowableItemProjectile.setItem`); a potion keeps its in
+    // its kind.
+    let carried = stack.clone();
     let kind = match &*stack.item {
         "minecraft:experience_bottle" => ProjectileKind::ExperienceBottle,
         item => {
@@ -621,8 +643,63 @@ pub(super) fn thrown_projectile(stack: ItemStack, position: Vec3, by_player: boo
             ProjectileKind::Potion(Box::new(stack), lingering)
         }
     };
-    Projectile::new(kind, position, by_player.then_some(Who::Player))
+    let mut p = Projectile::new(kind, position, by_player.then_some(Who::Player));
+    if matches!(p.kind, ProjectileKind::ExperienceBottle) {
+        p.set_thrown_stack(&carried);
+    }
+    p
 }
+/// The player's equipment slots in `EquipmentSlot.VALUES` order, for
+/// `EnchantmentHelper.runIterationOnEquipment` (body and saddle hold
+/// nothing a player wears).
+const PLAYER_EQUIPMENT_SLOTS: [&str; 6] = ["mainhand", "offhand", "feet", "legs", "chest", "head"];
+
+/// `EquipmentSlotGroup.test` / `Enchantment.matchingSlot`: whether an
+/// enchantment's slot group `group` covers `slot`.
+fn slot_group_covers(group: &str, slot: &str) -> bool {
+    match group {
+        "any" => true,
+        "hand" => slot == "mainhand" || slot == "offhand",
+        "armor" => matches!(slot, "feet" | "legs" | "chest" | "head" | "body"),
+        _ => group == slot,
+    }
+}
+
+/// Whether any `damage_protection` effect on the equipment reads the
+/// location (a `location_check` anywhere in its requirements): vanilla
+/// recomputes `getDamageProtection` per hit against the live level, so a
+/// cached table would go stale when the player crosses where that check
+/// changes; such equipment bypasses the cache instead.
+pub(super) fn protection_reads_location(
+    equipment: &[Option<ItemStack>],
+    enchantments: &horizon_items::enchant::Enchantments,
+) -> bool {
+    fn reads_location(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Array(a) => a.iter().any(reads_location),
+            serde_json::Value::Object(o) => {
+                o.get("type").and_then(serde_json::Value::as_str)
+                    == Some("minecraft:location_check")
+                    || o.get("condition").and_then(serde_json::Value::as_str)
+                        == Some("minecraft:location_check")
+                    || o.values().any(reads_location)
+            }
+            _ => false,
+        }
+    }
+    equipment.iter().flatten().any(|stack| {
+        stack.all_enchantments().iter().any(|(id, _)| {
+            enchantments.get(id).is_some_and(|def| {
+                def.effects["minecraft:damage_protection"]
+                    .as_array()
+                    .is_some_and(|effects| {
+                        effects.iter().any(|e| reads_location(&e["requirements"]))
+                    })
+            })
+        })
+    })
+}
+
 /// Whether armor protects as the armor its protection was last worked out for: the same
 /// items, counts and components. The damage (wear) is left out: `getDamageProtection`
 /// reads only the enchantments, and every hit wears the armor.
@@ -659,6 +736,8 @@ pub(super) struct PotionState {
 
     /// Enchantment attribute modifiers on the player: (attribute, id, amount, operation).
     pub(super) enchant_modifiers: Vec<(String, String, f64, String)>,
+    /// The clouds' mob doses due in this tick's mob loop.
+    pub(super) cloud_doses: cloud_tick::CloudDoses,
 }
 
 impl PotionState {
@@ -959,6 +1038,7 @@ impl Game<'_> {
                 speed: [1.0; 3],
                 count: 1,
                 randomization: 0,
+                force: false,
             });
         }
         self.audio
@@ -1688,18 +1768,42 @@ impl Game<'_> {
     /// `EnchantmentHelper.getDamageProtection` after equipment changes. This
     /// does not tick effects or clear absorption while a hit is in progress.
     pub(in crate::game) fn refresh_armor_protection(&mut self) {
-        // EnchantmentHelper.getDamageProtection per damage type, recomputed on armor change: a
-        // change of the enchantments, not the wear every hit puts on the armor.
-        if !self
-            .potions
-            .protection_for
-            .as_ref()
-            .is_some_and(|(generation, cached)| {
-                *generation == self.damage_tag_generation
-                    && same_protection_armor(cached, &self.armor)
-            })
+        // `EnchantmentHelper.runIterationOnEquipment`: every
+        // `EquipmentSlot.VALUES` the player has (mainhand, offhand, feet,
+        // legs, chest, head), each enchantment only in a slot group it
+        // works in (`Enchantment.matchingSlot`) — a protection enchantment
+        // on the held sword counts, and one held out of its slot does not.
+        // Recomputed on an equipment change: a change of the enchantments,
+        // not the wear every hit puts on the armor.
+        let equipment: Vec<Option<ItemStack>> = vec![
+            self.inventory[self.selected].clone(),
+            self.offhand.clone(),
+            self.armor[3].clone(),
+            self.armor[2].clone(),
+            self.armor[1].clone(),
+            self.armor[0].clone(),
+        ];
+        // A location-gated effect reads where the player stands now, so
+        // its table is never served from the cache (see
+        // `protection_reads_location`).
+        let gated = protection_reads_location(&equipment, &self.stations().enchantments);
+        if gated
+            || !self
+                .potions
+                .protection_for
+                .as_ref()
+                .is_some_and(|(generation, cached)| {
+                    *generation == self.damage_tag_generation
+                        && same_protection_armor(cached, &equipment)
+                })
         {
-            let armor: Vec<Option<ItemStack>> = self.armor.to_vec();
+            // `Enchantment.damageContext`: ORIGIN (and its captured place)
+            // is the player's position, so a location-gated protection
+            // effect reads the level it lands in.
+            let place = self
+                .player
+                .as_ref()
+                .map(|p| self.loot_place_at([p.position.x, p.position.y, p.position.z], None));
             let mut table = Vec::new();
             let e = &self.stations().enchantments;
             let mut random = horizon_core::random::LegacyRandom::new(0);
@@ -1708,26 +1812,39 @@ impl Game<'_> {
                     items: Some(self.items()),
                     damage_type: Some(&def.name),
                     this: Some("minecraft:player"),
+                    origin: place.as_ref().and_then(|p| p.origin),
+                    place: place.as_ref(),
                     ..Default::default()
                 };
-                let total: f32 = armor
-                    .iter()
-                    .flatten()
-                    .map(|s| {
-                        e.modify_value(
-                            Some(s),
+                let mut total = 0.0f32;
+                for (stack, slot) in equipment.iter().zip(PLAYER_EQUIPMENT_SLOTS) {
+                    let Some(stack) = stack else { continue };
+                    for (id, level) in stack.all_enchantments().iter() {
+                        let Some(enchantment) = e.get(id) else {
+                            continue;
+                        };
+                        if !enchantment
+                            .slots
+                            .iter()
+                            .any(|group| slot_group_covers(group, slot))
+                        {
+                            continue;
+                        }
+                        total += e.modify_value_with(
+                            id,
+                            *level,
                             "minecraft:damage_protection",
                             &ctx,
                             &mut random,
                             0.0,
-                        )
-                    })
-                    .sum();
+                        );
+                    }
+                }
                 if total > 0.0 {
                     table.push((def.name.clone(), total));
                 }
             }
-            self.potions.protection_for = Some((self.damage_tag_generation, armor));
+            self.potions.protection_for = Some((self.damage_tag_generation, equipment));
             if let Some(p) = self.player.as_mut() {
                 p.status.protection = table;
             }
@@ -1941,7 +2058,7 @@ impl Game<'_> {
                 [at.x.floor() + 0.5, at.y.floor() + 0.5, at.z.floor() + 0.5]
             };
             let thrower = owner.is_some().then_some(Who::Player);
-            self.projectile_landed_event(id, thrower, heard);
+            self.projectile_landed_by(id, thrower, guest, heard);
             let item = stack.item.to_string();
             // A potion a dispenser threw has nobody to name.
             let owner = PotionOwner {
@@ -1976,9 +2093,42 @@ impl Game<'_> {
         self.breath_clouds.push(cloud);
         Some(id)
     }
+    /// `AreaEffectCloud.readAdditionalSaveData` on an existing resident cloud
+    /// (`EntityDataAccessor.setData`): reuses `potion_cloud_from_nbt` to update
+    /// position, motion, age, duration, radius, and potion settings/effects
+    /// without inventing potion settings for dragon-breath clouds or dropping
+    /// entity ID, join order, attachment lifetime, dragon flag, victim history,
+    /// or thrower/source/guest attribution.
+    pub(in crate::game) fn merge_potion_cloud_nbt(&mut self, id: u32, tag: &Tag) -> bool {
+        let Some(index) = self.breath_clouds.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        let Some((_, fresh)) = potion_cloud_from_nbt(tag) else {
+            return false;
+        };
+        self.breath_clouds.update(index, |cloud| {
+            cloud.at = fresh.at;
+            cloud.motion = fresh.motion;
+            cloud.radius = fresh.radius;
+            cloud.age = fresh.age;
+            cloud.duration = fresh.duration;
+            if let (Some(potion), Some(fresh_potion)) = (cloud.potion.as_mut(), fresh.potion) {
+                potion.settings = fresh_potion.settings;
+                potion.effects = fresh_potion.effects;
+                potion.hidden = fresh_potion.hidden;
+                potion.ambient = fresh_potion.ambient;
+                potion.radius_per_tick = fresh_potion.radius_per_tick;
+                potion.color = fresh_potion.color;
+                potion.custom_particle = fresh_potion.custom_particle;
+            }
+        });
+        true
+    }
     /// `AreaEffectCloud.tick` for the lingering potions' clouds: the client
     /// tick's particles, then the server tick.
-    fn tick_potion_clouds(&mut self) {
+    pub(in crate::game) fn tick_potion_clouds(&mut self) {
+        // What a tick that stopped before its mobs left is not dosed late.
+        self.potions.cloud_doses.due.clear();
         if self.breath_clouds.iter().all(|c| c.potion.is_none()) {
             return;
         }
@@ -1991,22 +2141,23 @@ impl Game<'_> {
             .into_iter()
             .filter(|p| p.alive && !p.spectator)
             .collect();
+        let first_mob = self.mobs.iter().map(|m| m.join).min();
         let mut clouds = self.breath_clouds.lift();
         #[cfg(test)]
-        super::entity::taken_pass_tests::after_take(self);
+        crate::game::entity::taken_pass_tests::after_take(self);
+        // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
         let mut expired: Vec<u32> = Vec::new();
         clouds.retain_mut(|c| {
             let keep = c.potion.is_none()
                 || !ticking(c.at[0].floor() as i32, c.at[2].floor() as i32)
-                || self.tick_potion_cloud(c, &players);
+                || self.tick_potion_cloud(c, &players, first_mob);
             if !keep {
                 expired.push(c.id);
             }
             keep
         });
-        self.breath_clouds
-            .restore(clouds, horizon_client::join_seq::RestoreOrder::SpawnsFirst);
+        self.breath_clouds.restore(clouds, RestoreOrder::SpawnsFirst);
         // A cloud that expired on its own takes its `noPhysics` write with it.
         for id in expired {
             self.forget_entity(id);
@@ -2014,8 +2165,14 @@ impl Game<'_> {
     }
     /// `AreaEffectCloud.serverTick`: configured lifetime/radius changes and
     /// five-tick doses, with each victim's configured reapplication delay.
-    /// False once the cloud is gone.
-    fn tick_potion_cloud(&mut self, c: &mut Breath, players: &[FightPlayer]) -> bool {
+    /// The mobs' doses of a cloud a mob joined before (`first_mob`) wait for
+    /// its place in the mob loop ([`CloudDoses`]). False once the cloud is gone.
+    fn tick_potion_cloud(
+        &mut self,
+        c: &mut Breath,
+        players: &[FightPlayer],
+        first_mob: Option<JoinSeq>,
+    ) -> bool {
         // `Entity.baseTick`: an `AreaEffectCloud` is fire-immune, so a positive
         // loaded `Fire` is cleared on its first tick (a load keeps it as given).
         if let Some(raw) = self.persist.raw.get_mut(&c.id) {
@@ -2030,10 +2187,11 @@ impl Game<'_> {
                 Vec3::new(c.at[0] + r, c.at[1] + 0.5, c.at[2] + r),
             );
             if self.bounds_in_water(bounds)
-                && let Some(Tag::Compound(raw)) = self.persist.raw.get_mut(&c.id)
+                && let Some(horizon_core::nbt::Tag::Compound(raw)) =
+                    self.persist.raw.get_mut(&c.id)
                 && raw.contains_key(&"fall_distance".into())
             {
-                raw.insert("fall_distance".into(), Tag::Double(0.0_f64.to_bits()));
+                raw.insert("fall_distance".into(), horizon_core::nbt::Tag::Double(0.0_f64.to_bits()));
             }
         }
         c.age = c.age.wrapping_add(1);
@@ -2074,66 +2232,69 @@ impl Game<'_> {
             Vec3::new(c.at[0] - r, c.at[1], c.at[2] - r),
             Vec3::new(c.at[0] + r, c.at[1] + 0.5, c.at[2] + r),
         );
-        let mut inside = Vec::new();
-        for p in players.iter().filter(|p| p.bounds.intersects(area)) {
-            inside.push((Victim::Player(p.who), p.position.x, p.position.z));
-        }
         let effects = potion.effects.clone();
-        // Only mobs that at least one of the cloud's effects can affect are
-        // taken (`allEffects.stream().anyMatch(entity::canBeAffected)`), so
-        // the others neither become victims nor use up its radius.
-        let candidates: Vec<(u32, String, f64, f64)> = self
-            .mobs
-            .iter()
-            .filter(|m| m.alive() && m.bounds().intersects(area))
-            .map(|m| (m.id, m.kind.id.clone(), m.position.x, m.position.z))
-            .collect();
-        for (mob_id, kind, x, z) in candidates {
-            let affected = effects
-                .iter()
-                .any(|(id, ..)| self.can_be_affected(Some(mob_id as i32), &kind, id));
+        let mut inside = Vec::new();
+        // Players are taken like the mobs below: only when at least one of
+        // the cloud's effects can affect them
+        // (`allEffects.stream().anyMatch(entity::canBeAffected)`), so a
+        // player none can affect neither becomes a victim nor uses up its
+        // radius. A guest is asked as itself, as `cloud_affect` asks.
+        for p in players.iter().filter(|p| p.bounds.intersects(area)) {
+            let mut affected = false;
+            self.as_fight_player(p.who, |g| {
+                affected = effects
+                    .iter()
+                    .any(|(id, ..)| g.can_be_affected(None, "minecraft:player", id));
+            });
             if affected {
-                inside.push((Victim::Mob(mob_id), x, z));
+                inside.push((Victim::Player(p.who), p.position.x, p.position.z));
+            }
+        }
+        if first_mob.is_some_and(|first| first < c.join) && !self.cloud_dose_needs_mods(&potion.effects)
+        {
+            // A mob joined before this cloud: its mob doses wait for their place in the
+            // mob loop. The players' are given here, as `ServerPlayer.doTick` runs
+            // before the level's entities.
+            self.potions.cloud_doses.due.push((c.join, area));
+        } else {
+            // Only mobs that at least one of the cloud's effects can affect are
+            // taken (`cloud_mob_candidates`), so the others neither become
+            // victims nor use up its radius.
+            for (mob, x, z) in self.cloud_mob_candidates(&potion.effects, area) {
+                inside.push((Victim::Mob(mob), x, z));
             }
         }
         for (victim, x, z) in inside {
-            let (dx, dz) = (x - c.at[0], z - c.at[2]);
-            if potion.victims.iter().any(|(v, _)| *v == victim)
-                || dx * dx + dz * dz > f64::from(c.radius * c.radius)
-            {
+            if !admit(c, victim, x, z) {
                 continue;
             }
-            potion.victims.push((
-                victim,
-                c.age.wrapping_add(potion.settings.reapplication_delay),
-            ));
-            self.cloud_affect(
-                victim,
-                &effects,
-                (
-                    &potion.hidden,
-                    &potion.ambient,
-                    potion.settings.duration_scale,
-                ),
-                c.at,
-                &potion.source,
-                (potion.owner, potion.guest),
-            );
-            if potion.settings.radius_on_use != 0.0 {
-                c.radius += potion.settings.radius_on_use;
-                if c.radius < 0.5 {
-                    return false;
-                }
-                c.radius = c.radius.clamp(0.0, 32.0);
-            }
-            if potion.settings.duration_on_use != 0 && c.duration != -1 {
-                c.duration = c.duration.wrapping_add(potion.settings.duration_on_use);
-                if c.duration <= 0 {
-                    return false;
-                }
+            let Some(p) = c.potion.as_ref() else {
+                break;
+            };
+            let looks = (&p.hidden[..], &p.ambient[..], p.settings.duration_scale);
+            self.cloud_affect(victim, &p.effects, looks, c.at, &p.source, (p.owner, p.guest));
+            if !used(c) {
+                return false;
             }
         }
         true
+    }
+    /// Whether a mod would lose a decision or a notice if this cloud's mob doses waited for
+    /// their place in the mob loop. The loop's doses check the vanilla tags and tell a mod's
+    /// `onEffectAdded`/`onEffectStarted` after it, while `cloud_affect` asks
+    /// `mob_effect_applicable` and tells the start before the mob's next tick; a cloud whose
+    /// doses need either keeps them here, before the mobs, as it did before #12183.
+    fn cloud_dose_needs_mods(&self, effects: &[(&'static str, i32, i32)]) -> bool {
+        use mod_api::HookId;
+        if mod_api::__private::listened(HookId::MobEffectApplicable) {
+            return true;
+        }
+        // `onEffectAdded`/`onEffectStarted` are told for a content mod's effect alone.
+        (mod_api::__private::listened(HookId::OnEffectAdded)
+            || mod_api::__private::listened(HookId::MobEffectAdded))
+            && effects.iter().any(|(id, ..)| {
+                brewing::effect(id).is_some_and(|def| def.index >= brewing::EFFECTS.len())
+            })
     }
     /// `Creeper.spawnLingeringCloud`: an `AreaEffectCloud` of radius 2.5, wait time 10, duration 300,
     /// shrinking by `-radius / duration` a tick and by 0.5 for each entity it affects, applying
@@ -2175,8 +2336,10 @@ impl Game<'_> {
     }
     /// What a cloud puts on one entity: instant effects at half strength
     /// (`applyInstantaneousEffect` with 0.5), the others at the cloud's duration
-    /// scale (`PotionContents.forEachEffect`).
-    fn cloud_affect(
+    /// scale (`PotionContents.forEachEffect`). This is the path outside the mob
+    /// loop, where the mod hooks can be asked; the loop's own doses use the
+    /// vanilla tag checks (`affect_mob`) and tell their hooks after it.
+    pub(in crate::game) fn cloud_affect(
         &mut self,
         victim: Victim,
         effects: &[(&'static str, i32, i32)],
@@ -2245,9 +2408,7 @@ impl Game<'_> {
                                 {
                                     self.last_hurt_by_player.insert(
                                         mob,
-                                        super::combat::PlayerCredit(
-                                            horizon_client::lan::playerdata::ints_uuid(uuid),
-                                        ),
+                                        PlayerCredit(ints_uuid(uuid)),
                                     );
                                 }
                                 // What the mob's Resistance and absorption took goes to the
@@ -2605,8 +2766,24 @@ impl Game<'_> {
         }
         let duration_scale = f64::from(stack.potion_duration_scale());
         // Every player in range (`ThrownSplashPotion.applySplash` over
-        // `LivingEntity`s, the players among them).
-        self.for_each_player(|g| g.splash_on_player(&effects, at, age, owner, duration_scale));
+        // `LivingEntity`s, the players among them): only those whose box meets
+        // the potion's box grown by 4, 2, 4 can be reached (`splash_distance_sqr`);
+        // a margin on every side covers any difference between a guest row's box and
+        // its body's (a move this tick: 2; a pose the row announced before the body
+        // took it: both boxes stand on the same feet, so they differ by at most the
+        // larger one's reach, `Guest::body_extent`, which a scale or an `entity_size`
+        // listener can make more than the standing 1.8), `splash_on_player` tests exactly.
+        let largest = self.lan.as_ref().map_or(1.8, |host| {
+            host.hub
+                .guests
+                .iter()
+                .fold(1.8_f64, |m, g| m.max(g.body_extent()))
+        });
+        let margin = 2.0 + (largest - 1.8);
+        let reach = splash_area(at).inflate(Vec3::new(margin, margin, margin));
+        self.for_each_player_meeting(reach, |g| {
+            g.splash_on_player(&effects, at, age, owner, duration_scale)
+        });
         // Mobs take the instant effects (undead invert healing and harming).
         let undead = &self.stations().enchantments.entity_tags;
         let mut hits = Vec::new();
@@ -4005,6 +4182,10 @@ mod potion_contents_tests;
 #[cfg(test)]
 #[path = "potions/spectator_potion_tests.rs"]
 mod spectator_potion_tests;
+
+#[cfg(test)]
+#[path = "potions/cloud_dose_order_tests.rs"]
+mod cloud_dose_order_tests;
 
 #[cfg(test)]
 mod mob_absorption_max_tests {

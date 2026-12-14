@@ -91,6 +91,7 @@ impl Game<'_> {
         self.resident_entities.local_player.retire();
         self.player_state.attachments.retire();
         self.player = None;
+        self.native_camera_frame = None;
     }
 
     pub(super) fn bind_local_player_residency(&mut self) {
@@ -203,7 +204,7 @@ impl Game<'_> {
                     .map(|at| (at.owner, at.source))
                     .unwrap_or((
                         Owner {
-                            dimension: super::Dim::from_id(&guest.dimension).key(),
+                            dimension: super::Dim::from_name(guest.dimension).key(),
                             kind: Kind::Hook,
                         },
                         Source::Hook { caster: Some(conn) },

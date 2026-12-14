@@ -160,7 +160,9 @@ impl Game<'_> {
                 return true;
             }
             self.break_leash(id, true, false);
-            let was_empty = self.mobs[index].rider.is_none();
+            // `addPassenger`: the goggles sound is for the first rider aboard
+            // (`!isVehicle` before it joins), whoever rides already.
+            let was_empty = self.mount_passenger_count(id) == 0;
             // addPassenger: the rider is not standing on top, so no still
             // timeout.
             self.mobs[index].extra.counter = 0;
@@ -176,21 +178,116 @@ impl Game<'_> {
     }
     /// Getting off lands on top of it.
     pub(super) fn dismount_happy_ghast(&mut self, id: u32) {
-        // removePassenger: held still for half a second, and with no one
-        // aboard the ghast forgets its home.
+        // `HappyGhast.removePassenger`: held still for half a second either
+        // way, and with no one aboard (`!isVehicle` after the removal) the
+        // ghast forgets its home and the goggles go up.
+        let empty = self.mount_passenger_count(id) == 0;
         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
             m.extra.counter = 10;
-            m.ai.clear_home();
+            if empty {
+                m.ai.clear_home();
+            }
         }
         let Some(m) = self.mobs.iter().find(|m| m.id == id) else {
             return;
         };
         let top = super::mounts::on_top(m);
-        let up = happy_ghast::goggles(false, m);
+        let up = empty.then(|| happy_ghast::goggles(false, m)).flatten();
         if let Some(p) = self.player.as_mut() {
             p.position = top;
             p.velocity = Vec3::ZERO;
         }
+        let _ = self.handle_mob_events(up.into_iter().collect());
+    }
+    /// Every passenger aboard `vehicle`, whoever it is: mob riders, general
+    /// rows, armor stands, the riders only the saved-tree slots carry
+    /// (boats, carts, displays), every guest (the acting one included) and
+    /// the host. This is `Entity.isVehicle` for the goggles gates — unlike
+    /// `mount_passenger_count`, a boarding-capacity count that leaves the
+    /// acting player (and the host in its own turn) out and never sees a
+    /// general row, nobody aboard is left out here.
+    pub(in crate::game) fn aboard_passenger_count(&self, vehicle: u32) -> usize {
+        let mut aboard: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        // The stores that carry their riders' vehicle link directly. Their
+        // ids are kept whole so a live slot naming one of them is judged by
+        // the link, never by a slot a stopped ride left behind.
+        let mut direct: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for m in self.mob_objects() {
+            direct.insert(m.id);
+            if m.extra.mount == Some(vehicle) && !m.removed {
+                aboard.insert(m.id);
+            }
+        }
+        for row in &self.resident_entities.general.rows {
+            direct.insert(row.id);
+            if row.mount == Some(vehicle) {
+                aboard.insert(row.id);
+            }
+        }
+        for stand in &self.armor_stands {
+            direct.insert(stand.id);
+            if stand.vehicle == Some(vehicle) {
+                aboard.insert(stand.id);
+            }
+        }
+        // Riders only the slots carry (boats, carts, displays and the like).
+        if let Some(slots) = self.persist.passenger_slots.get(&vehicle) {
+            for slot in slots {
+                if let crate::game::persist::PassengerSlot::Live(id) = slot
+                    && !direct.contains(id)
+                    && self.passenger_present(*id)
+                {
+                    aboard.insert(*id);
+                }
+            }
+        }
+        // Every guest, the acting one included.
+        if let Some(host) = &self.lan {
+            for g in &host.hub.guests {
+                if self.guest_current_vehicle(g.conn) == Some(vehicle) {
+                    aboard.insert(g.entity_id as u32);
+                }
+            }
+        }
+        aboard.len() + usize::from(self.host_current_vehicle() == Some(vehicle))
+    }
+    /// `HappyGhast.addPassenger`: the goggles go down for the first passenger
+    /// aboard (`!isVehicle` before it joins), whoever rides — a player or a
+    /// mob, by click, `/ride` or a mod's `startRiding`. Call before the rider
+    /// is linked to `vehicle`; a click's own emission is in
+    /// [`Self::interact_happy_ghast`].
+    pub(in crate::game) fn happy_ghast_goggles_down(&mut self, vehicle: u32) {
+        let Some(m) = self.mobs.iter().find(|m| m.id == vehicle) else {
+            return;
+        };
+        if m.species() != Species::HappyGhast || self.aboard_passenger_count(vehicle) > 0 {
+            return;
+        }
+        let down = happy_ghast::goggles(true, m);
+        let _ = self.handle_mob_events(down.into_iter().collect());
+    }
+    /// `HappyGhast.removePassenger` for a mob (or general-row) rider getting
+    /// off: held still for half a second either way, and with no one aboard
+    /// (`!isVehicle` after the removal) the ghast forgets its home and the
+    /// goggles go up. Call after the rider is unlinked from `vehicle`; a
+    /// player's own getting-off is [`Self::dismount_happy_ghast`].
+    pub(in crate::game) fn happy_ghast_passenger_left(&mut self, vehicle: u32) {
+        let empty = self.aboard_passenger_count(vehicle) == 0;
+        let up = {
+            let Some(m) = self.mobs.iter_mut().find(|m| m.id == vehicle) else {
+                return;
+            };
+            if m.species() != Species::HappyGhast {
+                return;
+            }
+            m.extra.counter = 10;
+            if empty {
+                m.ai.clear_home();
+                happy_ghast::goggles(false, m)
+            } else {
+                None
+            }
+        };
         let _ = self.handle_mob_events(up.into_iter().collect());
     }
     /// `DriedGhastBlock.spawnGhastling`: a ghastling facing the way the block did.

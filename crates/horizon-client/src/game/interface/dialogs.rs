@@ -296,7 +296,19 @@ impl Game<'_> {
     }
 
     fn dialog_closed(&mut self) {
-        if self.player.is_some() && self.screen == super::Screen::Playing && self.title.is_none() {
+        if self.player.is_some()
+            && self.screen == super::Screen::Playing
+            && self.title.is_none()
+            && !self.screen_over_playing()
+        {
+            // `DialogScreen` closes to its previous screen: null here, so
+            // `Gui.setScreen(null)`'s resume and grab both apply. A dialog
+            // opened from a book leaves the book up (`close_book`'s guard):
+            // resuming here would unpause the world under it, and the next
+            // sound tick would not pause again (`pause`/`sound_paused` are
+            // already true). The book's own close resumes instead.
+            self.audio.resume();
+            self.sound_paused = self.pause;
             self.capture(true);
         }
     }
@@ -608,12 +620,14 @@ impl Game<'_> {
                             if widgets::narrating() {
                                 edit.message = label;
                             }
-                            edit.draw(batch, atlas, None);
+                            let hovered = edit.hovered_at(cursor) && in_area(cursor.1);
+                            edit.draw_hovered(batch, atlas, None, hovered);
                         }
                         Some(Some(Field::Multi(edit))) => {
                             [edit.x, edit.y, edit.width, edit.height] = rect;
                             edit.set_focused(focused);
-                            edit.draw(batch, atlas);
+                            let hovered = edit.hovered(cursor) && in_area(cursor.1);
+                            edit.draw_hovered(batch, atlas, hovered);
                             // MultiLineEditBox.updateWidgetNarration: as an EditBox.
                             widgets::narratable(|| {
                                 widgets::Narratable::edit_box(label, edit.value(), rect)

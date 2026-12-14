@@ -36,6 +36,10 @@ pub trait TerrainBlockStates {
 }
 
 pub trait TerrainAquifer {
+    /// Whether all non-positive densities give the same answer at a fixed position.
+    fn sign_only(&self) -> bool {
+        false
+    }
     fn compute_substance(
         &mut self,
         context: &mut SamplerContext,
@@ -54,6 +58,9 @@ pub trait TerrainAquifer {
     fn note_skipped(&mut self) {}
 }
 impl<P: FluidPicker> TerrainAquifer for DisabledAquifer<P> {
+    fn sign_only(&self) -> bool {
+        true
+    }
     fn compute_substance(
         &mut self,
         _: &mut SamplerContext,
@@ -846,8 +853,13 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     }
     chunk.ensure_heightmap(HeightmapType::OceanFloorWg);
     chunk.ensure_heightmap(HeightmapType::WorldSurfaceWg);
-    final_density.sample_volume(context, density, volume)?;
     let air_above = aquifer.air_above_y();
+    let limit = if aquifer.sign_only() {
+        i32::MIN
+    } else {
+        air_above.unwrap_or(i32::MAX)
+    };
+    context.sample_terrain(final_density, density, volume, limit)?;
     let default_props = chunk.blocks.properties.heightmap_state(default_block);
     // A non-air, non-fluid default block may be written as a run without asking
     // the aquifer or touching the heightmap below the run's top.

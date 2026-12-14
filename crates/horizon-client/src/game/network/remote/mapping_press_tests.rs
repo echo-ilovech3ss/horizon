@@ -227,6 +227,32 @@ fn a_screen_drops_the_clicks_and_holds_nothing() {
     });
 }
 
+/// On a server's client the screen-open tick keeps `missTime` at 10000
+/// (`Minecraft.tick`: `gui.screen() != null`), so a screen-close grab's
+/// first attack does nothing until the button is released and
+/// `continueAttack` clears it.
+#[test]
+#[ignore = "daily"]
+fn a_screen_close_grab_on_a_remote_client_blocks_the_first_attack() {
+    with_pressing_game(|game, packets, _| {
+        game.forced_hit = None;
+        game.screen = Screen::Paused;
+        game.remote_handle_input();
+        assert_eq!(game.clicks.miss_time, 10000);
+        // The screen closes and grabs the mouse, as `Gui.setScreen(null)` does.
+        game.screen = Screen::Playing;
+        game.capture(true);
+        assert_eq!(game.set_mapping_down("key.attack", true), Ok(()));
+        assert_eq!(game.click_mapping("key.attack"), Ok(()));
+        game.remote_handle_input();
+        assert_eq!(sent(packets), Vec::<String>::new(), "startAttack blocked");
+        assert!(game.clicks.miss_time > 0);
+        assert_eq!(game.set_mapping_down("key.attack", false), Ok(()));
+        game.remote_handle_input();
+        assert_eq!(game.clicks.miss_time, 0, "cleared on release");
+    });
+}
+
 /// A hotbar click selects its slot on the next tick, through the host as a mod calls it; the names
 /// are refused as the contract lists, and nothing is pressed with no player in a world.
 #[test]

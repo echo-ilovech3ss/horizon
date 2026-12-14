@@ -704,16 +704,30 @@ impl ServerAdvancements {
         let item = |n: &str| sync.id("minecraft:item", n);
         let slot = |n: &str| sync.id("minecraft:slot_display", n);
         let (input, material) = (&r["input"], &r["material"]);
-        let holder = |v: &Value| matches!(v, Value::String(_));
+        let holder = |v: &Value| {
+            v.is_string()
+                || v.as_array().is_some_and(|items| {
+                    !items.is_empty()
+                        && items.iter().all(|v| {
+                            v.as_str()
+                                .is_some_and(|id| item(&parse_or_keep(id)).is_some())
+                        })
+                })
+        };
         if !holder(input) || !holder(material) {
             return None;
         }
         // TransmuteResult: an item (or none: the input's own items), a count
-        // (1) and components, which this does not write.
+        // (1) and components, carried by the result display as its stack's
+        // patch (`TransmuteResult.resultDisplay` builds an
+        // `ItemStackSlotDisplay` from the template, components included).
         let result = &r["result"];
-        if result
-            .get("components")
-            .is_some_and(|c| !c.as_object().is_some_and(|o| o.is_empty()))
+        let template = crate::crafting::Template::parse(result);
+        let template_stack = template.as_ref().map(|t| t.create());
+        if template_stack.is_none()
+            && result
+                .get("components")
+                .is_some_and(|c| !c.as_object().is_some_and(|o| o.is_empty()))
         {
             return None;
         }
@@ -721,9 +735,9 @@ impl ServerAdvancements {
         let add = r["add_material_count_to_result"].as_bool().unwrap_or(false);
         let result_items: Vec<i32> = match horizon_world::loot::recipe_result_id(result) {
             Some(id) => vec![item(&id)?],
-            // Composite over the input's items, in the order clients get the tag.
-            None => match input.as_str()? {
-                tag if tag.starts_with('#') => {
+            // TransmuteRecipe.resultDisplay: one result per input item, in holder-set order.
+            None => match input {
+                Value::String(tag) if tag.starts_with('#') => {
                     let name = &tag[1..];
                     sync.tags
                         .registries
@@ -735,7 +749,12 @@ impl ServerAdvancements {
                         .ids
                         .clone()
                 }
-                one => vec![item(&parse_or_keep(one))?],
+                Value::String(one) => vec![item(&parse_or_keep(one))?],
+                Value::Array(items) => items
+                    .iter()
+                    .map(|v| item(&parse_or_keep(v.as_str()?)))
+                    .collect::<Option<_>>()?,
+                _ => return None,
             },
         };
         let (shapeless, tag, empty_stack) = (
@@ -763,10 +782,55 @@ impl ServerAdvancements {
             let count = if add { n as i32 + base } else { base };
             let stack = |w: &mut Writer, id: i32| {
                 w.varint(empty_stack);
-                w.varint(id);
-                w.varint(count);
-                w.varint(0);
-                w.varint(0);
+                match &template_stack {
+                    // The template's components ride in the patch, as an
+                    // advancement icon's do (`write_advancement`).
+                    Some(base) => {
+                        let mut net = super::guest::network_stack(
+                            &|name: &str| sync.id("minecraft:item", name).unwrap_or(0),
+                            &|registry: &str, name: &str| sync.id(registry, name),
+                            base,
+                        );
+                        // An explicitly assigned damage of 0 rides in the
+                        // template's patch (`Template.components`, before
+                        // decoding defaults); the synced stack drops a 0
+                        // damage field, so put the override back.
+                        let zero_damage = template
+                            .as_ref()
+                            .and_then(|t| t.components.as_ref())
+                            .is_some_and(|c| {
+                                matches!(
+                                    c.get("minecraft:damage"),
+                                    Some(
+                                        horizon_core::nbt::Tag::Int(0)
+                                            | horizon_core::nbt::Tag::Long(0)
+                                            | horizon_core::nbt::Tag::Byte(0)
+                                            | horizon_core::nbt::Tag::Short(0)
+                                    )
+                                )
+                            });
+                        if zero_damage
+                            && !net
+                                .added
+                                .iter()
+                                .any(|(k, _)| *k == horizon_protocol::item::component::DAMAGE)
+                        {
+                            net.added.push((
+                                horizon_protocol::item::component::DAMAGE,
+                                horizon_protocol::item::Component::Int(0),
+                            ));
+                        }
+                        net.item = id;
+                        net.count = count;
+                        horizon_protocol::item::Template::write(&net, w);
+                    }
+                    None => {
+                        w.varint(id);
+                        w.varint(count);
+                        w.varint(0);
+                        w.varint(0);
+                    }
+                }
             };
             match result["id"].as_str() {
                 Some(_) => stack(&mut w, result_items[0]),
@@ -1447,6 +1511,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// TransmuteRecipe.resultDisplay: the result template's components
+    /// ride in its stack's patch, instead of losing the whole entry. An
+    /// explicitly assigned damage of 0 is an override and rides too.
+    #[test]
+    fn a_transmute_recipe_reaches_the_book_with_its_result_components() {
+        let root = resources(
+            "transmute_components",
+            &[
+                (
+                    "oop",
+                    r#"{"type":"minecraft:crafting_transmute","input":"minecraft:raw_copper",
+                    "material":"minecraft:redstone","material_count":{"min":1,"max":1},
+                    "result":{"id":"minecraft:copper_ingot","components":{"minecraft:damage":5}}}"#,
+                ),
+                (
+                    "oop_zero",
+                    r#"{"type":"minecraft:crafting_transmute","input":"minecraft:raw_copper",
+                    "material":"minecraft:redstone","material_count":{"min":1,"max":1},
+                    "result":{"id":"minecraft:copper_ingot","components":{"minecraft:damage":0}}}"#,
+                ),
+            ],
+        );
+        let (sync, e) = entry(&root, "minecraft:oop");
+        let item = |n: &str| sync.id("minecraft:item", n).unwrap();
+        let mut result = Stack::new(item("minecraft:copper_ingot"), 1);
+        result.added = vec![(
+            horizon_protocol::item::component::DAMAGE,
+            horizon_protocol::item::Component::Int(5),
+        )];
+        assert_eq!(
+            e.display,
+            RecipeDisplay::Shapeless {
+                ingredients: vec![
+                    SlotDisplay::Tag(HolderSet::Items(vec![item("minecraft:raw_copper")])),
+                    SlotDisplay::Tag(HolderSet::Items(vec![item("minecraft:redstone")])),
+                ],
+                result: SlotDisplay::ItemStack(result),
+                station: SlotDisplay::Item(item("minecraft:crafting_table")),
+            }
+        );
+        // An explicit damage of 0 is an override, not an absent component.
+        let (_, zero) = entry(&root, "minecraft:oop_zero");
+        let mut zero_result = Stack::new(item("minecraft:copper_ingot"), 1);
+        zero_result.added = vec![(
+            horizon_protocol::item::component::DAMAGE,
+            horizon_protocol::item::Component::Int(0),
+        )];
+        assert_eq!(
+            zero.display,
+            RecipeDisplay::Shapeless {
+                ingredients: vec![
+                    SlotDisplay::Tag(HolderSet::Items(vec![item("minecraft:raw_copper")])),
+                    SlotDisplay::Tag(HolderSet::Items(vec![item("minecraft:redstone")])),
+                ],
+                result: SlotDisplay::ItemStack(zero_result),
+                station: SlotDisplay::Item(item("minecraft:crafting_table")),
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// ImbueRecipe.display: a 3×3 of four materials, the source kept to any
     /// potion, four materials again; the result is potion-wrapped, and the
     /// source sits in the middle of the placement.
@@ -1954,25 +2079,20 @@ mod tests {
             }
         }
         assert!(sent.len() > 1000, "{} entries sent", sent.len());
-        let item = |id: i32| {
+        let by_id = |reg: &str, id: i32| {
             sync.builtin
-                .get("minecraft:item")
+                .get(reg)
                 .and_then(|i| i.name(id))
                 .map(str::to_owned)
         };
-        let category = |id: i32| {
-            sync.builtin
-                .get("minecraft:recipe_book_category")
-                .and_then(|i| i.name(id))
-                .map(str::to_owned)
-        };
-        let tag = |name: &str| items.item_tag_order.get(name).cloned().unwrap_or_default();
         book.use_server_entries(
             &sent,
             &PacketNames {
-                item: &item,
-                category: &category,
-                tag: &tag,
+                item: &|id| by_id("minecraft:item", id),
+                category: &|id| by_id("minecraft:recipe_book_category", id),
+                tag: &|name| items.item_tag_order.get(name).cloned().unwrap_or_default(),
+                dye: Some(&|id| items.get(id).and_then(|i| i.dye.as_deref())),
+                stack: None,
             },
         );
         let after: Vec<(String, i32, Option<String>)> = book

@@ -169,9 +169,12 @@ impl Page {
     }
 }
 
-/// An arena with this many bytes in free ranges, at least half of its pages,
-/// has a page worth emptying (`Arena::sparsest`).
+/// An arena with this many bytes in free ranges (`compact_min_free` unless low on
+/// video memory) has a page worth emptying: with at least half of its pages free
+/// (`Arena::sparsest`), or once the view has settled (`Arena::sparsest_after_settle`).
 const COMPACT_MIN_FREE: u64 = 128 << 20;
+/// Lower compaction threshold for integrated GPUs / legacy GL / low-VRAM adapters.
+pub(crate) const COMPACT_MIN_FREE_LOW_VRAM: u64 = 48 << 20;
 /// A page of at least this many bytes shrinks (`Arena::oversized`) when a page
 /// of its ranges in use halves it or is `PAGE_BYTES` smaller.
 const SHRINK_MIN_BYTES: u64 = 64 << 20;
@@ -194,6 +197,7 @@ pub struct Arena {
     spilled: bool,
     sources_enabled: bool,
     looks_enabled: bool,
+    compact_min_free: u64,
     /// Tests: GPU-local pages fail as if video memory were full.
     #[cfg(test)]
     video_memory_full: bool,
@@ -293,6 +297,7 @@ impl Arena {
             spilled: false,
             sources_enabled: false,
             looks_enabled: false,
+            compact_min_free: COMPACT_MIN_FREE,
             #[cfg(test)]
             video_memory_full: false,
             #[cfg(test)]
@@ -661,16 +666,31 @@ impl Arena {
             .filter(|(i, p)| closing != Some(*i as u32) && p.as_ref().is_some_and(|p| p.host))
             .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)))
     }
+    pub fn set_compact_min_free(&mut self, bytes: u64) {
+        self.compact_min_free = bytes;
+    }
     /// The page to empty when much of the arena is free ranges (video memory
     /// that fragmentation keeps: a page goes back only once all of it is free):
     /// the one with the fewest vertices in use that the other pages' free
     /// ranges can take. `None` when the arena is dense enough or already
     /// emptying a page.
     pub fn sparsest(&self) -> Option<u32> {
-        self.sparsest_from(COMPACT_MIN_FREE)
+        self.sparsest_from(self.compact_min_free)
+    }
+    /// `sparsest` after terrain has settled: one page may be reclaimed even
+    /// when less than half of the arena is free, provided its ranges fit in
+    /// other pages.
+    pub fn sparsest_after_settle(&self) -> Option<u32> {
+        self.sparsest_after_settle_from(self.compact_min_free)
     }
     /// `sparsest` for an arena with at least `min_free` bytes in free ranges.
     fn sparsest_from(&self, min_free: u64) -> Option<u32> {
+        self.sparsest_with_free_threshold(min_free, true)
+    }
+    fn sparsest_after_settle_from(&self, min_free: u64) -> Option<u32> {
+        self.sparsest_with_free_threshold(min_free, false)
+    }
+    fn sparsest_with_free_threshold(&self, min_free: u64, require_half_free: bool) -> Option<u32> {
         if self.closing.is_some() {
             return None;
         }
@@ -682,12 +702,10 @@ impl Arena {
         };
         let free: u64 = pages().map(|(_, p)| p.free_vertices()).sum();
         let capacity: u64 = pages().map(|(_, p)| p.capacity).sum();
-        // Enough free bytes to be worth a move, and the arena sparse enough that emptying one page
-        // is close to free: an arena under half free is left alone. Reclaiming a merely sparse
-        // arena after a view shrink changes steady-state compaction, so it needs its own
-        // measurement (how often pages close and are recreated in flight) before it can ride along
-        // here (#19332).
-        if free * self.stride < min_free || free * 2 < capacity {
+        // Enough free bytes to be worth a move. While the view is changing, leave a merely sparse
+        // arena alone (#19332); once terrain settles, a candidate page's ranges must still fit in
+        // the space elsewhere, with room for first-fit gaps.
+        if free * self.stride < min_free || (require_half_free && free * 2 < capacity) {
             return None;
         }
         // Moves only go to video-memory pages when there is room (`alloc_moved`).
@@ -1463,7 +1481,8 @@ mod tests {
             false,
             pipeline,
             solid,
-        );
+        )
+        .expect("flat terrain test pipelines");
         let stride = std::mem::size_of::<crate::mesher::TerrainVertex>() as u64;
         let mut translucent = Arena::translucent(&device, stride, 4 * GRAIN);
         translucent.page_limit = 4 * GRAIN;
@@ -2126,6 +2145,56 @@ mod tests {
             arena.sparsest_from(0).is_some(),
             "at least half free, a page is emptied"
         );
+    }
+
+    #[test]
+    fn settled_compaction_reclaims_a_page_below_half_free() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut arena = Arena::new(&device, 4, GRAIN, false);
+        arena.page_limit = 4 * GRAIN;
+        // Four pages of four ranges; the first page keeps one range, and the
+        // next two each leave one range free. Total free space is under half.
+        let ranges: Vec<_> = (0..16)
+            .map(|i| {
+                let range = alloc(&mut arena, &device, &queue, GRAIN).unwrap();
+                queue.write_buffer(
+                    arena.buffer(range.0),
+                    range.1 * 4,
+                    &(100 + i as u32).to_le_bytes(),
+                );
+                range
+            })
+            .collect();
+        assert_eq!(arena.pages.iter().flatten().count(), 4);
+        let first = ranges[0].0;
+        assert!(ranges[..4].iter().all(|(page, _)| *page == first));
+        for i in [1, 2, 3, 4, 8] {
+            let (page, start) = ranges[i];
+            arena.release(page, start, GRAIN);
+        }
+        assert_eq!(arena.sparsest_from(0), None, "the view is still loading");
+        assert_eq!(
+            arena.sparsest_after_settle_from(0),
+            Some(first),
+            "once settled, the ranges fit in space on the other pages"
+        );
+
+        arena.close(first);
+        let (page, start) = ranges[0];
+        let to = arena.alloc_moved(GRAIN).unwrap();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        arena.copy(&mut encoder, (page, start), to, GRAIN);
+        queue.submit([encoder.finish()]);
+        arena.release(page, start, GRAIN);
+        assert_eq!(read(&device, &queue, arena.buffer(to.0), to.1 * 4), 100);
+        let before = arena.bytes();
+        arena.trim();
+        assert_eq!(arena.bytes(), before - 4 * GRAIN * 4);
+        assert_eq!(arena.pages.iter().flatten().count(), 3);
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub(super) fn pair<'a>(
 /// A `true` for a stack with no maximum damage is refused (`refuse_no_durability`), since the
 /// result's must be positive. An item with no such part costs one table lookup.
 fn combine_repairable(ctx: &Context, stack: &ItemStack) -> bool {
-    let info = ctx.facts(stack).map(|f| &f.info);
+    let info = ctx.facts(stack);
     let vanilla = stack.carries_component(info, "minecraft:max_damage")
         && stack.carries_component(info, "minecraft:damage");
     let mut repairable = vanilla;
@@ -52,7 +52,7 @@ fn refuse_no_durability(item: &str) {
 /// `RepairItemRecipe.assemble`: integer division truncates the five percent bonus.
 pub(super) fn assemble(ctx: &Context, stacks: &[&ItemStack]) -> Option<ItemStack> {
     let (first, second) = pair(ctx, stacks)?;
-    let info = |s: &ItemStack| ctx.facts(s).map(|f| &f.info);
+    let info = |s: &ItemStack| ctx.facts(s);
     let max = |s: &ItemStack| i64::from(s.max_damage(info(s)));
     let durability = max(first).max(max(second));
     // `ItemStack.getDamageValue` clamps the damage to `[0, max_damage]`: a patched component may exceed it.
@@ -60,8 +60,13 @@ pub(super) fn assemble(ctx: &Context, stacks: &[&ItemStack]) -> Option<ItemStack
     let remaining =
         (max(first) - damage(first)) + (max(second) - damage(second)) + durability * 5 / 100;
     let mut out = ItemStack::new(&first.item, 1);
-    out.data_mut()
-        .set_other("minecraft:max_damage", Some(Tag::Int(durability as i32)));
+    // Setting the prototype's own maximum leaves it out of the patch
+    // (`DataComponentMap.set` drops a value equal to the default), so only
+    // a durability the item itself does not carry is written.
+    if durability != i64::from(out.max_damage(info(&out))) {
+        out.data_mut()
+            .set_other("minecraft:max_damage", Some(Tag::Int(durability as i32)));
+    }
     out.damage = (durability - remaining).max(0) as u32;
     // `setDamageValue(0)` still stores `minecraft:damage`: without it the result stops being damageable.
     if out.damage == 0 {

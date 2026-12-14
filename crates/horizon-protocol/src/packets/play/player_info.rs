@@ -35,8 +35,8 @@ pub struct PlayerInfoUpdate {
 impl Codec<PlayerInfoUpdate> for PlayerInfoUpdate {
     fn read(r: &mut Reader) -> Result<Self> {
         let actions = r.u8()?;
-        let n = r.count(r.remaining())?;
-        let mut entries = Vec::with_capacity(n.min(256));
+        let n = r.count_of::<PlayerInfo>(r.remaining())?;
+        let mut entries = Vec::with_capacity(r.initial_capacity(n));
         for _ in 0..n {
             let mut e = PlayerInfo {
                 uuid: r.uuid()?,
@@ -44,10 +44,7 @@ impl Codec<PlayerInfoUpdate> for PlayerInfoUpdate {
             };
             if actions & 1 != 0 {
                 e.name = Some(r.string(16)?);
-                let count = r.count(16)?;
-                e.properties = (0..count)
-                    .map(|_| Property::read(r))
-                    .collect::<Result<_>>()?;
+                e.properties = r.collect(16, Property::read)?;
             }
             if actions & 2 != 0 && r.bool()? {
                 e.chat_session =
@@ -63,7 +60,11 @@ impl Codec<PlayerInfoUpdate> for PlayerInfoUpdate {
                 e.latency = Some(r.varint()?);
             }
             if actions & 32 != 0 {
-                e.display_name = Some(if r.bool()? { Some(r.nbt()?) } else { None });
+                e.display_name = Some(if r.bool()? {
+                    Some(r.nbt_trusted()?)
+                } else {
+                    None
+                });
             }
             if actions & 64 != 0 {
                 e.list_order = Some(r.varint()?);
@@ -71,6 +72,7 @@ impl Codec<PlayerInfoUpdate> for PlayerInfoUpdate {
             if actions & 128 != 0 {
                 e.show_hat = Some(r.bool()?);
             }
+            Reader::grow_charged(&mut entries, n);
             entries.push(e);
         }
         Ok(Self { actions, entries })

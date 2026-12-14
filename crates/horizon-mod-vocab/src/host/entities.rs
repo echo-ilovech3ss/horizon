@@ -166,15 +166,25 @@ pub trait EntitiesBackend {
     fn entity_custom_name_visible(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
     /// The category of the entity's type (`EntityType.getCategory`): a mob's
-    /// from its type, `Monster` for the dragon, `Misc` for every other kind.
+    /// from its type, a mod's general entity's as its type declared it
+    /// (`GeneralEntityCategory`), `Monster` for the dragon, `Misc` for every other kind.
     #[access(WorldOnly)]
     fn entity_classification(&self, entity: EntityRef) -> Option<MobCategory>;
+    /// Side: both.
+    /// The category of the entity type `kind` (`minecraft:zombie`) with no entity
+    /// (`EntityType.getCategory` of the type): a mob type's from its data, `Monster`
+    /// for `minecraft:ender_dragon`. None for a kind that is no mob type, such as
+    /// `minecraft:item` (`entity_classification` answers those for an entity), and for
+    /// a kind Horizon does not load. Purge and spawn-limit commands read it by type.
+    #[access(PublishedResources)]
+    fn entity_type_classification(&self, kind: &str) -> Option<MobCategory>;
     /// Side: server.
     /// Whether the entity is in its level: from when `entity_join_level` let
     /// it in (false while that hook runs for it and before) until it
     /// leaves or a mod removes it. Players, and the kinds that hook doesn't
-    /// tell (displays, markers, interactions, evoker fangs, area effect
-    /// clouds, ominous item spawners), are in it while the handle names them.
+    /// tell (evoker fangs, area effect clouds, ominous item spawners, and
+    /// unsimulated kinds outside displays, markers and interactions), are in
+    /// it while the handle names them.
     /// False for a stale handle or on a client.
     #[access(WorldOnly)]
     fn entity_added_to_level(&self, entity: EntityRef) -> bool;
@@ -206,6 +216,16 @@ pub trait EntitiesBackend {
     /// On the client, reads the local player or a tracked entity's type. API 373.
     #[access(WorldOnly)]
     fn entity_kind(&self, entity: EntityRef) -> Option<EntityTypeKey>;
+    /// Side: both.
+    /// The entity's UUID as far as it is known: a player's profile, the one a
+    /// saved entity has, or the one a writable host gave it (`entity_uuid`
+    /// gives one to an entity that has none). None for a mob that has none
+    /// yet, and for a stale handle. Reads without a writable host, as a goal
+    /// does. Inside a goal a mob answers from the game's UUID table by
+    /// entity id, the ticking mob and the snapshot's mobs alike; players and
+    /// non-mob entities still in the game read through the game host. API 410.
+    #[access(WorldOnly)]
+    fn entity_known_uuid(&self, entity: EntityRef) -> Option<u128>;
     /// Side: server.
     /// The level the entity is in (`Entity.level`): on a client, the
     /// client's level. API 373.
@@ -221,18 +241,20 @@ pub trait EntitiesBackend {
     /// already refuses by.
     #[access(WorldOnly)]
     fn entity_permanently_invulnerable(&self, entity: EntityRef) -> Option<bool>;
-    /// Side: server.
+    /// Side: both.
     /// `Entity.invulnerableTime`: the entity-level invulnerability
     /// window, its own field on a mob and a player — never the living damage
     /// cooldown — and the saved `invulnerable_time` tag for the other kinds.
     /// Counted down by the base tick; `isTemporarilyInvulnerable` is it above
-    /// zero. None for a stale handle or a kind that keeps none.
+    /// zero. On a client, reads the local player or a tracked mob; None for a
+    /// stale, untracked, or unsupported handle.
     #[access(WorldOnly)]
     fn entity_invulnerable_time(&self, entity: EntityRef) -> Option<i32>;
-    /// Side: server.
+    /// Side: both.
     /// `LivingEntity.damageCooldownTime`: 20 after a hit, counting down;
     /// while it is above 10 a hit does only what it deals beyond the last
-    /// one. Mobs and players.
+    /// one. Mobs and players; on a client, reads the local player or a tracked
+    /// mob, and returns None for a stale, untracked, or unsupported handle.
     #[access(WorldOnly)]
     fn entity_damage_cooldown_time(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
@@ -344,6 +366,16 @@ pub trait EntitiesBackend {
     /// multipart, None for a stale handle.
     #[access(WorldOnly)]
     fn entity_parts(&self, entity: EntityRef) -> Option<Vec<EntityRef>>;
+    /// Side: both.
+    /// The item stack middle-clicking the entity produces (`Entity.getPickResult`):
+    /// a mob's spawn egg, a boat's, minecart's or cushion's item, an item frame's
+    /// framed item (or the frame itself with its data when empty), a painting, an
+    /// armor stand, an end crystal, a leash knot's lead, or an ender dragon part's
+    /// parent dragon stack. None for players, kinds without a pick result
+    /// (projectiles, dropped items, primed TNT, falling blocks, etc.), or a stale
+    /// handle.
+    #[access(WorldOnly)]
+    fn entity_pick_result(&self, entity: EntityRef) -> Option<ItemStack>;
     /// Side: server.
     /// The square of the distance from the entity's feet to `pos`
     /// (`Entity.distanceToSqr`). API 379.
@@ -525,10 +557,11 @@ pub trait EntitiesBackend {
     #[access(WorldOnly)]
     fn entity_is_under_water(&self, entity: EntityRef) -> Option<bool>;
     /// Side: both.
-    /// Whether the entity is on fire (`Entity.isOnFire`): not fire-immune and either
-    /// burning (`fire_ticks > 0`) or carrying the client shared on-fire flag. Players, mobs,
-    /// armor stands and dropped items on a server; on a client, the local player's own fire
-    /// state, and None for any other entity there. None for other kinds and stale handles.
+    /// Whether the entity is on fire (`Entity.isOnFire`): not fire-immune, not
+    /// overridden false (`WitherSkull`, `ShulkerBullet`), and either burning
+    /// (`fire_ticks > 0`) or carrying the client shared on-fire flag. Every
+    /// entity kind answers on a server; on a client, the local player's own
+    /// fire state, and None for any other entity there. None for stale handles.
     #[access(WorldOnly)]
     fn entity_is_on_fire(&self, entity: EntityRef) -> Option<bool>;
     /// Side: both.
@@ -538,12 +571,12 @@ pub trait EntitiesBackend {
     fn entity_is_in_lava(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
     /// Whether the entity's type never burns (`EntityType.fireImmune`):
-    /// players and mobs.
+    /// answers for every entity kind.
     #[access(WorldOnly)]
     fn entity_fire_immune(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
     /// The ticks the entity burns for (`Entity.getRemainingFireTicks`):
-    /// players, mobs, armor stands and items.
+    /// answers for every entity kind.
     #[access(WorldOnly)]
     fn entity_fire_ticks(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
@@ -552,18 +585,19 @@ pub trait EntitiesBackend {
     /// kinds its portal walk carries (zero when it keeps no state for one).
     #[access(WorldOnly)]
     fn entity_portal_cooldown(&self, entity: EntityRef) -> Option<i32>;
-    /// Side: server.
+    /// Side: both.
     /// The entity's air (`Entity.getAirSupply`): players and mobs.
+    /// On a client, the local player's synced air, or None for any other entity.
     #[access(WorldOnly)]
     fn entity_air_supply(&self, entity: EntityRef) -> Option<i32>;
-    /// Side: server.
+    /// Side: both.
     /// The most air the entity holds (`Entity.getMaxAirSupply`): 300, a
     /// dolphin's 4800, an axolotl's 6000.
+    /// On a client, the local player's maximum, or None for any other entity.
     #[access(WorldOnly)]
     fn entity_max_air_supply(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
-    /// Whether the mob makes no sounds (`Entity.isSilent`, its `Silent`
-    /// tag); false for a player.
+    /// Whether the entity makes no sounds (`Entity.isSilent`, its `Silent` tag).
     #[access(WorldOnly)]
     fn entity_is_silent(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
@@ -589,11 +623,11 @@ pub trait EntitiesBackend {
     #[access(WorldOnly)]
     fn entity_activation_range(&self, entity: EntityRef) -> Option<f64>;
     /// Side: server.
-    /// Returns the mob's persistent glowing tag (`Entity.hasGlowingTag`).
+    /// Returns the entity's persistent glowing tag (`Entity.hasGlowingTag`).
     #[access(WorldOnly)]
     fn entity_glowing(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
-    /// Returns the mob's no-gravity flag (`Entity.isNoGravity`).
+    /// Returns the entity's no-gravity flag (`Entity.isNoGravity`).
     #[access(WorldOnly)]
     fn entity_no_gravity(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
@@ -607,8 +641,8 @@ pub trait EntitiesBackend {
     fn entity_tick_count(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
     /// Whether the entity's model is hidden (`Entity.isInvisible`): the
-    /// invisibility effect on a player or a mob, a mob's or an armor stand's
-    /// flag.
+    /// invisibility effect on a player or a mob, a mob's, armor stand's,
+    /// item frame's or glow item frame's flag.
     #[access(WorldOnly)]
     fn entity_is_invisible(&self, entity: EntityRef) -> Option<bool>;
     /// Side: both.
@@ -887,6 +921,17 @@ pub trait EntitiesBackendMut {
         pos: [f64; 3],
         rotation: Option<[f32; 2]>,
     ) -> bool;
+    /// Side: server.
+    /// Moves the entity `offset` whole blocks with what it is tied to: what rides it, the blocks it
+    /// remembers (a mob's home, bed and meeting bell, a bee's hive and flower, ...) and the knot its
+    /// leash is tied to, so nothing it holds breaks. Its motion is kept and its path given up.
+    /// Beyond `entity_teleport_to`, which moves only the entity and its riders. A guest riding it
+    /// still gets the vehicle's teleport packet, as `/tp` sends one: that client drives the
+    /// vehicle itself, so without it its next move would undo this one. False for a player,
+    /// a rider (move its vehicle), wall-mounted entities, dragon parts, a leash knot or a
+    /// fishing hook, a destination outside the world's bounds, a stale handle, or on a client.
+    #[access(WorldOnly)]
+    fn entity_move_by(&mut self, entity: EntityRef, offset: [i32; 3]) -> bool;
     /// Side: server.
     /// Sends the entity to `pos` in the level `dimension` (`minecraft:the_nether`,
     /// or a level a mod registered), as `Entity.teleport` does with a portal's
@@ -1256,7 +1301,9 @@ pub trait EntitiesBackendMut {
     #[access(WorldOnly)]
     fn entity_set_portal_cooldown(&mut self, entity: EntityRef, ticks: i32) -> bool;
     /// Side: server.
-    /// Sets the entity's shared invisibility flag (`Entity.setInvisible`). Returns false for players and guests.
+    /// Sets the entity's shared invisibility flag (`Entity.setInvisible`) for
+    /// mobs, armor stands, item frames and glow item frames. Returns false for
+    /// players, guests and other kinds.
     #[access(WorldOnly)]
     fn entity_set_invisible(&mut self, entity: EntityRef, invisible: bool) -> bool;
     /// Side: server.

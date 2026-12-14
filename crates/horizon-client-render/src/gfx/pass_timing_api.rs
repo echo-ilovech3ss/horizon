@@ -78,6 +78,15 @@ impl Renderer {
     pub fn set_keep_timed_frames(&mut self, on: bool) {
         self.keep_timed_frames = on;
     }
+    /// Forgets both timers' pass times (a bench's start), so they hold only the passes that run after.
+    pub fn reset_pass_times(&mut self) {
+        if let Some(own) = &mut self.own_timing {
+            own.clear_samples();
+        }
+        if let Some(Some(pack)) = Self::pass_timer(&mut self.pack_post, &mut self.external) {
+            pack.clear_samples();
+        }
+    }
     /// The frames both timers timed since the last call, without waiting on the GPU.
     pub fn take_timed_frames(&mut self) -> pack_timing::TimedFrames {
         let own = self

@@ -8,9 +8,12 @@
 //! keep-alive schedule on their own so a long tick never times a client out.
 mod cauldron_wire;
 mod payloads;
-use super::config_payloads::ConfigIo;
+use super::config_payloads::{
+    ConfigIo, LockedConfigSink, negotiation_disconnect, payload_disconnect, receive_configuration,
+    send_payload_control,
+};
 use super::{
-    Body, Joined, NetEvent, Out, Shared,
+    Body, Joined, NetEvent, OneOrMany, Out, Shared, chunk_cache,
     data::{CORE_PACK, SyncData},
     forwarding,
     io_pool::{self, Session as _},
@@ -35,7 +38,7 @@ use std::{
     net::TcpStream,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering},
         mpsc::{RecvTimeoutError, Sender, channel},
     },
     time::{Duration, Instant},
@@ -465,6 +468,17 @@ impl Undrained {
     }
 }
 
+/// What the mods ruled on a packet staged for them (`server_packet`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ruling {
+    /// Send it as it is.
+    Keep,
+    /// Drop it: the client never gets it.
+    Cancel,
+    /// Send these bytes (the packet id as a leading varint, then the body) in its place.
+    Replace(Vec<u8>),
+}
+
 /// The sending half given to the game thread.
 #[derive(Clone)]
 pub struct PlayerSender {
@@ -476,6 +490,17 @@ pub struct PlayerSender {
     /// The bytes of the bodies sent and not framed yet.
     pub pending: Arc<AtomicUsize>,
     held: Arc<Mutex<Vec<Body>>>,
+    /// A packet of an id a mod watches ([`super::outgoing_watch`]) was sent: it and what follows stay
+    /// in `held` until [`Self::release_ruled`], which the game calls once a tick and which ends it.
+    /// Off, a send reads one relaxed atomic more than before.
+    staging: Arc<AtomicBool>,
+    /// Prepared payloads (a mod's plugin messages) published while staging: each waits with the
+    /// position it was sent at in the staged order, and goes out in that place when
+    /// [`Self::release_ruled`] hands the packets over, so it neither overtakes a held packet nor
+    /// hands over packets nobody ruled on.
+    late: Arc<Mutex<Vec<LatePayload>>>,
+    /// How many packets [`Self::take_staged`] took for the ruling now running (0 outside one).
+    taken: Arc<std::sync::atomic::AtomicUsize>,
     framing: horizon_protocol::connection::Framing,
     to: To,
     /// The connection's bytes on the wire (after compression and encryption), counted by its
@@ -498,6 +523,8 @@ pub struct PlayerSender {
     pub connect: Option<(Arc<str>, u16)>,
     /// The older release the client is on, `None` for 26.3 (`Connection::older_client`).
     pub older_client: Option<horizon_protocol::adapter::ServerVersion>,
+    /// The player's far terrain seat (`lod_net`), once its connection made one.
+    far: Arc<std::sync::OnceLock<std::sync::Weak<crate::lod_net::Seat>>>,
 }
 #[derive(Clone)]
 enum To {
@@ -509,6 +536,22 @@ enum To {
     Pool(Arc<io_pool::Outbox>, Arc<KeepAliveWatch>),
 }
 impl PlayerSender {
+    /// This player's far terrain seat, made when its connection entered play.
+    pub fn far_seat(&self) -> Option<Arc<crate::lod_net::Seat>> {
+        self.far.get()?.upgrade()
+    }
+    /// This player's far terrain seat is `seat`, from now on, for every clone of the sender.
+    pub(crate) fn set_far_seat(&self, seat: &Arc<crate::lod_net::Seat>) {
+        let _ = self.far.set(Arc::downgrade(seat));
+    }
+    /// The player is about to be told of another level (a `Respawn` or a `Login`):
+    /// far terrain judges nothing of it until the tick has settled it there
+    /// (`lod_net::Seat::unsettle`). Call it before queueing the packet.
+    pub fn level_changing(&self) {
+        if let Some(seat) = self.far_seat() {
+            seat.unsettle();
+        }
+    }
     #[cfg(any(test, feature = "test-payload-probe"))]
     pub(crate) fn payload_diagnostic_observer(&self) -> Box<dyn Fn() -> String + Send + Sync> {
         let pending = Arc::downgrade(&self.pending);
@@ -562,6 +605,9 @@ impl PlayerSender {
             undrained: Arc::default(),
             pending,
             held: Arc::default(),
+            staging: Arc::default(),
+            late: Arc::default(),
+            taken: Arc::default(),
             framing: horizon_protocol::connection::Framing::Network(None),
             to: To::Channel(tx),
             wire: None,
@@ -574,6 +620,7 @@ impl PlayerSender {
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
+            far: Arc::default(),
         }
     }
     #[cfg(test)]
@@ -600,6 +647,9 @@ impl PlayerSender {
             undrained: Arc::default(),
             pending,
             held: Arc::default(),
+            staging: Arc::default(),
+            late: Arc::default(),
+            taken: Arc::default(),
             framing: horizon_protocol::connection::Framing::Memory,
             to: To::Pool(
                 outbox,
@@ -616,6 +666,7 @@ impl PlayerSender {
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
+            far: Arc::default(),
         };
         (sender, move || inspect.queued_contents())
     }
@@ -625,6 +676,9 @@ impl PlayerSender {
             undrained: Arc::default(),
             pending: Arc::default(),
             held: Arc::default(),
+            staging: Arc::default(),
+            late: Arc::default(),
+            taken: Arc::default(),
             framing: horizon_protocol::connection::Framing::Network(None),
             to: To::Disabled,
             wire: None,
@@ -637,6 +691,7 @@ impl PlayerSender {
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
+            far: Arc::default(),
         }
     }
     /// The bytes received from and sent to the client on the wire so far.
@@ -746,22 +801,45 @@ impl PlayerSender {
         if matches!(self.to, To::Disabled) {
             return;
         }
-        let Some(body) = cauldron_wire::project(body, self.hidden_cauldron_kind) else {
-            return;
-        };
-        if !self.reserve_body(io_pool::charge(body.retained())) {
-            self.close();
-            return;
+        let from_mod = sent_by_mod();
+        // A run a ruling could reach goes out as its packets, each ruled on its own (see
+        // `expand_run_for_ruling`); any other run goes whole and is framed packet by packet.
+        for body in cauldron_wire::project(body, self.hidden_cauldron_kind) {
+            for body in expand_run_for_ruling(body, from_mod) {
+                let body = body.marked(from_mod);
+                if !self.reserve_body(io_pool::charge(body.retained())) {
+                    self.close();
+                    return;
+                }
+                self.count_body(&body);
+                self.stage_if_watched(&body);
+                if HOLDING.get() || self.staging() {
+                    self.held().push(body);
+                } else {
+                    self.flush();
+                    match &self.to {
+                        To::Disabled => {}
+                        To::Channel(tx) => {
+                            // As one body at a time was: a run's packets each as a packet.
+                            if matches!(body, Body::Run(_)) {
+                                for packet in body.into_packets() {
+                                    drop(tx.send(Out::Packet(packet)));
+                                }
+                            } else {
+                                drop(tx.send(Out::Packet(body.into_vec())));
+                            }
+                        }
+                        To::Pool(outbox, _) => outbox.send(vec![body], None),
+                    }
+                }
+            }
         }
-        self.packet_counts.add_body(&body);
-        if HOLDING.get() {
-            self.held().push(body);
-        } else {
-            self.flush();
-            match &self.to {
-                To::Disabled => {}
-                To::Channel(tx) => drop(tx.send(Out::Packet(body.into_vec()))),
-                To::Pool(outbox, _) => outbox.send(vec![body], None),
+    }
+    /// Count a body: each packet of a run under its own id.
+    fn count_body(&self, body: &Body) {
+        if super::packet_counts::counting() {
+            for packet in body.packets() {
+                self.packet_counts.add_body(packet);
             }
         }
     }
@@ -794,28 +872,40 @@ impl PlayerSender {
         if matches!(self.to, To::Disabled) {
             return;
         }
-        if !HOLDING.get() {
+        if !HOLDING.get() && !self.staging() {
             bodies
                 .into_iter()
                 .for_each(|body| self.send_body(body.into()));
             return;
         }
+        let from_mod = sent_by_mod();
         let mut held = self.held();
         // Each body is projected and held, their charges are reserved as one sum, then they are counted: the
         // same bodies in the same order and the same budget as one body at a time.
         let start = held.len();
         let mut cost = 0usize;
         for body in bodies {
-            let Some(body) = cauldron_wire::project(body.into(), self.hidden_cauldron_kind) else {
-                continue;
-            };
-            cost = cost.saturating_add(io_pool::charge(body.retained()));
-            held.push(body);
+            for body in cauldron_wire::project(body.into(), self.hidden_cauldron_kind) {
+                for body in expand_run_for_ruling(body, from_mod) {
+                    let body = Body::marked(body, from_mod);
+                    cost = cost.saturating_add(io_pool::charge(body.retained()));
+                    held.push(body);
+                }
+            }
         }
         if self.reserve_body(cost) {
-            if super::packet_counts::counting() {
+            for body in &held[start..] {
+                self.count_body(body);
+            }
+            // A body of a watched id starts staging, as the one-body send does.
+            if held[start..].iter().any(body_watched) {
+                self.set_staging(true);
+            }
+            // A watched id starts staging, as [`Self::send_body`] does: it and the rest of the
+            // batch wait for the ruling.
+            if super::outgoing_watch::any() {
                 for body in &held[start..] {
-                    self.packet_counts.add_body(body);
+                    self.stage_if_watched(body);
                 }
             }
             return;
@@ -828,12 +918,182 @@ impl PlayerSender {
                 self.close();
                 return;
             }
-            self.packet_counts.add_body(&body);
+            self.count_body(&body);
+            self.stage_if_watched(&body);
             held.push(body);
         }
     }
-    /// Hand the held packets to the network thread.
+    /// Hand the held packets to the network thread, unless a mod still has to rule on them
+    /// ([`Self::set_staging`]): the game's per-tick [`Self::release_ruled`] hands those over.
     pub fn flush(&self) {
+        if !self.staging() {
+            self.deliver_held();
+        }
+    }
+    /// Whether the held packets wait for the game's ruling.
+    pub fn staging(&self) -> bool {
+        self.staging.load(Ordering::Relaxed)
+    }
+    /// Start or stop holding every packet sent to this player (also outside a tick's [`Holding`])
+    /// for the mods' `server_packet` ruling. A send of a watched packet id starts it (see
+    /// [`super::outgoing_watch`]); the game's tick ends it when it takes the packets.
+    pub fn set_staging(&self, on: bool) {
+        self.staging.store(on, Ordering::Relaxed);
+    }
+    /// A watched packet starts staging: it and everything sent after it wait, so nothing overtakes
+    /// it. What was sent before it is already out (or held by the tick, and ruled with it).
+    fn stage_if_watched(&self, body: &Body) {
+        if body_watched(body) {
+            self.set_staging(true);
+        }
+    }
+    /// The packets held for the ruling, in order, taken out of the queue. A run held
+    /// whole (no watch matched it when it was queued, but one may match a packet in it
+    /// by ruling time) is taken as its packets, each ruled on its own: the run's charge
+    /// is handed back and its packets' taken instead, and `taken` counts packets, so
+    /// the ruling's counts and charges match the send path's expansion of a watched run.
+    /// A payload published while staging recorded its place as a count of held bodies;
+    /// unpacking a run turns one body into many packets, so its place is remapped to
+    /// packets here, in the same step, before a payload published against the new
+    /// `taken` can read the old count.
+    pub fn take_staged(&self) -> Vec<Body> {
+        // The late list first, as in `publish` and `release_ruled`: the drain, the remap
+        // and the new `taken` are one step a publishing payload cannot land between.
+        let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken_before = self.taken.load(Ordering::Relaxed);
+        let held_bodies = {
+            let mut held = self.held();
+            std::mem::take(&mut *held)
+        };
+        let mut staged = Vec::with_capacity(held_bodies.len());
+        // How many packets each held body was taken as: a run dropped for want of budget
+        // (below) counts none, so a late place behind it lands behind what was taken.
+        let mut taken_as = Vec::with_capacity(held_bodies.len());
+        for body in held_bodies {
+            if matches!(body, Body::Run(_)) {
+                let cost = io_pool::charge(body.retained());
+                let unpacked = body.unpack();
+                self.pending.fetch_sub(cost, Ordering::AcqRel);
+                let sum = unpacked.iter().fold(0usize, |sum, packet| {
+                    sum.saturating_add(io_pool::charge(packet.retained()))
+                });
+                if !self.reserve_body(sum) {
+                    // Uncharged, these packets are not handed out: a ruling that cancelled
+                    // or replaced one would refund a charge never taken (as `send` drops
+                    // the body it could not reserve).
+                    self.close();
+                    taken_as.push(0);
+                    continue;
+                }
+                taken_as.push(unpacked.len());
+                staged.extend(unpacked);
+            } else {
+                taken_as.push(1);
+                staged.push(body);
+            }
+        }
+        // `before[i]` is how many packets the first `i` held bodies were taken as. A late
+        // payload at or behind `taken_before` was already remapped by an earlier take.
+        let mut before = Vec::with_capacity(taken_as.len() + 1);
+        let mut total = 0usize;
+        before.push(total);
+        for count in &taken_as {
+            total += count;
+            before.push(total);
+        }
+        for payload in late.iter_mut() {
+            if let Some(at) = payload.at.checked_sub(taken_before) {
+                payload.at = taken_before + before[at.min(taken_as.len())];
+            }
+        }
+        self.taken
+            .store(taken_before + staged.len(), Ordering::Relaxed);
+        staged
+    }
+    /// The mods' ruling on packets [`Self::take_staged`] took: kept ones go out as they were,
+    /// cancelled ones are dropped, replaced ones go out with their new bytes (id included), all
+    /// ahead of what was sent meanwhile, then everything held is handed to the network thread.
+    pub fn release_ruled(&self, ruled: impl IntoIterator<Item = (Body, Ruling)>) {
+        let mut out = Vec::new();
+        // Where each packet that was ruled on starts in `out`, so a payload sent before it stays before it.
+        let mut starts = Vec::new();
+        for (body, ruling) in ruled {
+            starts.push(out.len());
+            match ruling {
+                Ruling::Keep => out.push(body),
+                Ruling::Cancel => self.refund(&body),
+                Ruling::Replace(bytes) => {
+                    self.refund(&body);
+                    let new = Body::from(bytes);
+                    if !self.reserve_body(io_pool::charge(new.retained())) {
+                        self.close();
+                        return;
+                    }
+                    out.push(new);
+                }
+            }
+        }
+        let ruled_len = out.len();
+        let ruled_count = starts.len();
+        starts.push(ruled_len);
+        // The late list stays locked until staging has ended: a payload published meanwhile either
+        // is in this drain or sees staging off and goes out by itself, never parked behind it.
+        let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        let late_now = std::mem::take(&mut *late);
+        self.taken.store(0, Ordering::Relaxed);
+        let mut rest = out;
+        rest.append(&mut self.held());
+        self.deliver_in_order(rest, late_now, |at| match at.checked_sub(ruled_count) {
+            None => starts[at],
+            Some(after) => ruled_len + after,
+        });
+        // Only now: what a mod sent while it ruled stayed behind what it ruled on.
+        self.set_staging(false);
+        drop(late);
+    }
+    /// Hand `rest` over with each late payload between the packets sent before and after it: `place`
+    /// turns a payload's recorded position into an index of `rest`.
+    fn deliver_in_order(
+        &self,
+        mut rest: Vec<Body>,
+        late: Vec<LatePayload>,
+        place: impl Fn(usize) -> usize,
+    ) {
+        // `late` is in sending order: each goes in right after the packets sent before it.
+        let mut done = 0;
+        for payload in late {
+            let at = place(payload.at).clamp(done, done + rest.len());
+            let mut segment: Vec<Body> = rest.drain(..at - done).collect();
+            done = at;
+            self.deliver_bodies(&mut segment);
+            self.publish_late(payload);
+        }
+        self.deliver_bodies(&mut rest);
+    }
+    /// Hand `bodies` to the network thread, in order.
+    fn deliver_bodies(&self, bodies: &mut Vec<Body>) {
+        if bodies.is_empty() {
+            return;
+        }
+        match &self.to {
+            To::Disabled => bodies.clear(),
+            To::Channel(tx) => drop(tx.send(unshared(std::mem::take(bodies)))),
+            To::Pool(outbox, _) => outbox.send_from(bodies, None),
+        }
+    }
+    /// Queue a payload that waited for a ruling, with the charge it reserved.
+    fn publish_late(&self, payload: LatePayload) {
+        if let To::Pool(outbox, _) = &self.to {
+            // A refused payload gives its charge back itself, as it drops.
+            outbox.publish(payload.bytes, payload.cost);
+        }
+    }
+    /// Give back what a body that is not sent was charged.
+    fn refund(&self, body: &Body) {
+        self.pending
+            .fetch_sub(io_pool::charge(body.retained()), Ordering::AcqRel);
+    }
+    fn deliver_held(&self) {
         let mut held = self.held();
         if held.is_empty() {
             return;
@@ -851,7 +1111,14 @@ impl PlayerSender {
     /// then close.
     pub fn disconnect(&self, reason: horizon_core::nbt::Tag) {
         self.payload_transport.close();
-        self.flush();
+        {
+            // What was held and the payloads parked behind it, in the order they were sent.
+            let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+            let late_now = std::mem::take(&mut *late);
+            let held = std::mem::take(&mut *self.held());
+            let taken = self.taken.swap(0, Ordering::Relaxed);
+            self.deliver_in_order(held, late_now, |at| at.saturating_sub(taken));
+        }
         match &self.to {
             To::Disabled => {}
             To::Channel(tx) => drop(tx.send(Out::Disconnect(reason))),
@@ -862,16 +1129,59 @@ impl PlayerSender {
                     self.close();
                     return;
                 }
-                self.packet_counts.add_body(&body);
+                self.count_body(&body);
                 outbox.send(vec![body], Some(io_pool::End::Disconnect));
             }
         }
     }
 }
 
-/// Held bodies as a test's channel gives them: each its own bytes.
+/// Whether a mod's hook is running on this thread while a mod watches outgoing packets: what is
+/// sent now is marked ([`Body::marked`]) so `server_packet` can tell the mod's own sends.
+fn sent_by_mod() -> bool {
+    super::outgoing_watch::any() && mod_api::content::crash::current_native_mod().is_some()
+}
+
+/// A run as it goes out: itself, unless a mod's ruling could reach its packets, when it is
+/// its packets as bodies of their own, each ruled on (and marked) on its own as a body for
+/// one packet was. That is when a packet in it is of a watched id, or it was sent while a
+/// mod's hook was running (its packets must carry the mark a run cannot). With nothing
+/// watched this costs one atomic read.
+fn expand_run_for_ruling(body: Body, from_mod: bool) -> OneOrMany {
+    if !matches!(body, Body::Run(_)) || !super::outgoing_watch::any() {
+        return OneOrMany::One(Some(body));
+    }
+    if !from_mod && !body_watched(&body) {
+        return OneOrMany::One(Some(body));
+    }
+    OneOrMany::Many(body.unpack().into_iter())
+}
+
+/// Whether any packet of `body` is of an id a mod watches.
+fn body_watched(body: &Body) -> bool {
+    super::outgoing_watch::any()
+        && body
+            .packets()
+            .into_iter()
+            .any(super::outgoing_watch::watched_body)
+}
+
+/// Held bodies as a test's channel gives them: each packet its own bytes.
 fn unshared(held: Vec<Body>) -> Out {
-    Out::Packets(held.into_iter().map(Body::into_vec).collect())
+    Out::Packets(
+        held.into_iter()
+            .flat_map(|body| body.into_packets())
+            .collect(),
+    )
+}
+
+/// A prepared payload waiting for a ruling to end: its framed bytes, their charge and `at`, where
+/// it sits in the staged order. `at` counts the packets `take_staged` has taken plus the bodies
+/// still held; taking those bodies remaps the held part to packets (see there).
+struct LatePayload {
+    at: usize,
+    bytes: Vec<u8>,
+    cost: usize,
 }
 
 /// A transaction-owned packet. Dropping it cancels its retained-byte reservation.
@@ -883,11 +1193,33 @@ pub struct PreparedPayload {
 impl PreparedPayload {
     /// Publish exactly the bytes prepared earlier, after the transaction commits.
     pub fn publish(mut self) -> Result<(), PayloadSendError> {
-        self.sender.flush();
-        let bytes = self.bytes.take().expect("prepared bytes");
         let To::Pool(outbox, _) = &self.sender.to else {
             unreachable!()
         };
+        {
+            // Under the late list's lock, which `release_ruled` keeps until staging has ended.
+            let mut late = self
+                .sender
+                .late
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.sender.staging() {
+                // Packets wait for a ruling: this one waits behind exactly the ones sent before it.
+                if !outbox.alive() {
+                    return Err(PayloadSendError::Disconnected);
+                }
+                let bytes = self.bytes.take().expect("prepared bytes");
+                let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
+                late.push(LatePayload {
+                    at,
+                    bytes,
+                    cost: self.cost,
+                });
+                return Ok(());
+            }
+        }
+        self.sender.deliver_held();
+        let bytes = self.bytes.take().expect("prepared bytes");
         if outbox.publish(bytes, self.cost) {
             Ok(())
         } else {
@@ -910,6 +1242,9 @@ impl Drop for PreparedPayload {
 pub fn flush_all<'a>(senders: impl IntoIterator<Item = &'a PlayerSender>) {
     let mut wake: Vec<&Arc<io_pool::Worker>> = Vec::new();
     for s in senders {
+        if s.staging() {
+            continue;
+        }
         let mut held = s.held();
         if held.is_empty() {
             continue;
@@ -1293,6 +1628,11 @@ fn refuse_cookie_in_configuration(
 /// ServerLoginPacketListenerImpl.onDisconnect, once the server thread sees
 /// the connection closed: by a refusal, or by the client ("Disconnected").
 fn lost(shared: &Shared, user: &str, text: &str) {
+    // Some of `text` comes from the client (its mod list): one log line, whatever it holds.
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     if let Some(log) = &shared.config.log {
         (log.write)(
             "Server thread",
@@ -1847,6 +2187,7 @@ fn configure(
         c.send(&login::Clientbound::Compression(login::Compression { threshold }).encode())
             .map_err(e)?;
         c.set_compression(threshold);
+        REMOTE_THRESHOLD.store(threshold, Ordering::Relaxed);
     }
     c.send(
         &login::Clientbound::LoginFinished(login::LoginFinished {
@@ -2142,6 +2483,7 @@ fn configure(
                 cfg::Serverbound::CookieResponse(_) => {
                     return refuse_cookie_in_configuration(c, shared, user);
                 }
+                cfg::Serverbound::SelectKnownPacks(_) => return Err(UNEXPECTED_TASK.into()),
                 _ => {}
             }
         }
@@ -2259,6 +2601,7 @@ fn configure(
             cfg::Serverbound::CookieResponse(_) => {
                 return refuse_cookie_in_configuration(c, shared, user);
             }
+            cfg::Serverbound::SelectKnownPacks(_) => return Err(UNEXPECTED_TASK.into()),
             _ => {}
         }
     }
@@ -2330,82 +2673,6 @@ fn recv_within(c: &mut ConfigIo<'_>, left: &mut Duration) -> Result<(i32, Vec<u8
     let packet = packet.map_err(e)?;
     cleared?;
     Ok(packet)
-}
-
-fn send_payload_control(
-    c: &mut ConfigIo<'_>,
-    control: horizon_protocol::payload_negotiation::Control,
-) -> Result<(), String> {
-    c.send(
-        &cfg::Clientbound::CustomPayload(cfg::CustomPayload {
-            channel: horizon_protocol::payload_negotiation::CHANNEL.into(),
-            data: control.encode().map_err(|e| e.to_string())?,
-        })
-        .encode(),
-    )
-    .map_err(|e| e.to_string())
-}
-fn payload_disconnect(c: &mut ConfigIo<'_>, error: String) -> String {
-    let reason = horizon_core::nbt::Tag::String(error.as_str().into());
-    c.disconnect(reason);
-    error
-}
-/// [`payload_disconnect`] for a failed `horizon:payloads` negotiation: the reason names this
-/// build and the client's when they differ (crate::build_mismatch).
-fn negotiation_disconnect(
-    c: &mut ConfigIo<'_>,
-    error: horizon_protocol::payload_negotiation::Error,
-) -> String {
-    let error = error.to_string();
-    let this = crate::build_mismatch::this_build();
-    match crate::build_mismatch::refusal(Some(&this), c.client_build.as_deref(), &error) {
-        Some(text) => {
-            c.disconnect(super::data::component_nbt(&text.component()));
-            text.plain()
-        }
-        None => payload_disconnect(c, error),
-    }
-}
-
-/// Consume transport metadata in every configuration receive loop. Application
-/// payloads stay ordered for the configuration dispatcher (not implemented here).
-fn receive_configuration(
-    c: &mut ConfigIo<'_>,
-    id: i32,
-    bytes: &[u8],
-    transport: &Transport,
-    negotiation: &mut horizon_protocol::payload_negotiation::Negotiation,
-) -> Result<Option<cfg::Serverbound>, String> {
-    let packet = cfg::Serverbound::decode_with_payload_codecs(id, bytes, &transport.local.codecs)
-        .map_err(|e| payload_disconnect(c, e.to_string()))?;
-    if let cfg::Serverbound::CustomPayload(payload) = &packet
-        && payload.channel == crate::build_mismatch::CHANNEL
-    {
-        c.client_build = crate::build_mismatch::decode(&payload.data);
-        return Ok(None);
-    }
-    if let cfg::Serverbound::CustomPayload(payload) = &packet
-        && payload.channel == horizon_protocol::payload_negotiation::CHANNEL
-    {
-        let result = horizon_protocol::payload_negotiation::Control::decode(&payload.data)
-            .and_then(|control| negotiation.receive(control));
-        let reply = result.map_err(|e| negotiation_disconnect(c, e))?;
-        if let Some(reply) = reply {
-            send_payload_control(c, reply)?;
-        }
-        if let Some(accepted) = negotiation.accepted() {
-            transport
-                .accept(accepted)
-                .map_err(|e| payload_disconnect(c, e))?;
-        }
-        return Ok(None);
-    }
-    match packet {
-        cfg::Serverbound::CustomPayload(payload) => c
-            .application(payload)
-            .map(|payload| payload.map(cfg::Serverbound::CustomPayload)),
-        packet => Ok(Some(packet)),
-    }
 }
 
 /// ServerboundResourcePackPacket.Action.DECLINED.
@@ -2485,6 +2752,25 @@ fn undrained_exceeded(shared: &Shared, name: &str) -> (horizon_core::nbt::Tag, S
     };
     let line =
         format!("{name} sent more packets than the server handles before its tick took them");
+    (log.write)("Server thread", "WARN", &line);
+    let text = horizon_protocol::text::plain(&reason, &log.lang);
+    (reason, text)
+}
+
+/// A Horizon client that asked for far terrain past its limits, or in a form it never
+/// sends (`lod_net::STRIKES`): the disconnect the tick used to give (`invalid_packet`).
+fn far_terrain_exceeded(shared: &Shared, name: &str) -> (horizon_core::nbt::Tag, String) {
+    let reason = translatable("multiplayer.disconnect.invalid_packet", &[]);
+    let Some(log) = &shared.config.log else {
+        // No log (`NetConfig::lan`'s default): no line to write, but the
+        // kick event's reason still gets `Hub::english`'s fallback text,
+        // as the old `Hub::kick` path gave it, not an empty string.
+        return (
+            reason.clone(),
+            horizon_protocol::text::plain(&reason, &Default::default()),
+        );
+    };
+    let line = format!("{name} broke the far terrain limits");
     (log.write)("Server thread", "WARN", &line);
     let text = horizon_protocol::text::plain(&reason, &log.lang);
     (reason, text)
@@ -2575,7 +2861,7 @@ fn offer_pack(
 /// keeping the connection alive while the player reads. Finishing the
 /// configuration first is `finishCurrentTask` of the wrong task type, an
 /// error that drops the connection.
-fn accept_code_of_conduct(
+pub(super) fn accept_code_of_conduct(
     c: &mut ConfigIo<'_>,
     text: &str,
     info: &mut ClientInformation,
@@ -2588,9 +2874,7 @@ fn accept_code_of_conduct(
         .map_err(e)?;
     wait_alive(c, transport, negotiation, limit, |packet| match packet {
         Ok(cfg::Serverbound::AcceptCodeOfConduct(_)) => Some(Ok(())),
-        Ok(cfg::Serverbound::FinishConfiguration(_)) => {
-            Some(Err("Unexpected configuration task".to_owned()))
-        }
+        Ok(cfg::Serverbound::FinishConfiguration(_)) => Some(Err(UNEXPECTED_TASK.to_owned())),
         Ok(cfg::Serverbound::ClientInformation(i)) => {
             *info = i;
             None
@@ -2604,6 +2888,21 @@ fn accept_code_of_conduct(
 /// keep-alive every `KEEP_ALIVE_EVERY` meanwhile
 /// (ServerConfigurationPacketListenerImpl.tick), for at most `limit` over the
 /// network: the reader's deadline ends a wait the player never answers.
+/// ServerConfigurationPacketListenerImpl.finishCurrentTask of a task that is not the current one
+/// throws, an error that drops the connection.
+const UNEXPECTED_TASK: &str = "Unexpected configuration task";
+
+/// handleSelectKnownPacks after the known packs were answered: its `finishCurrentTask` is of a
+/// finished task. Dropping the connection also stops a client sending lists only to be decoded.
+fn known_packs_answered(
+    packet: Result<cfg::Serverbound, String>,
+) -> Result<cfg::Serverbound, String> {
+    match packet {
+        Ok(cfg::Serverbound::SelectKnownPacks(_)) => Err(UNEXPECTED_TASK.to_owned()),
+        packet => packet,
+    }
+}
+
 fn wait_alive<T>(
     c: &mut ConfigIo<'_>,
     transport: &Transport,
@@ -2657,7 +2956,7 @@ fn wait_alive_unbounded<T>(
                     Ok(None) => continue,
                     Err(e) => Err(e),
                 };
-                if let Some(result) = answer(packet) {
+                if let Some(result) = answer(known_packs_answered(packet)) {
                     break result;
                 }
             };
@@ -2665,11 +2964,18 @@ fn wait_alive_unbounded<T>(
             result
         });
     }
-    // The engine's channels live on ConfigIo, which the wait below borrows as a plain connection.
+    // The engine's channels and client build live on ConfigIo, which the wait below borrows as a
+    // plain connection.
     let mut channels = std::mem::take(&mut c.channels);
+    let mut client_build = c.client_build.take();
     let result = {
         let connection = &mut **c;
         let writer = Mutex::new(&mut connection.writer);
+        let mut sink = LockedConfigSink {
+            writer: &writer,
+            channels: &mut channels,
+            client_build: &mut client_build,
+        };
         std::thread::scope(|scope| {
             let (stop, stopped) = channel::<()>();
             let keep_writer = &writer;
@@ -2689,57 +2995,17 @@ fn wait_alive_unbounded<T>(
                 }
             });
             let result = loop {
-                let packet = match connection.reader.recv() {
-                    Ok((id, payload)) => cfg::Serverbound::decode_with_payload_codecs(
-                        id,
-                        &payload,
-                        &transport.local.codecs,
-                    )
-                    .map_err(|e| e.to_string()),
+                let (id, payload) = match connection.reader.recv() {
+                    Ok(packet) => packet,
                     Err(err) => break Err(err.to_string()),
                 };
-                if let Ok(cfg::Serverbound::CustomPayload(payload)) = &packet
-                    && payload.channel == horizon_protocol::payload_negotiation::CHANNEL
-                {
-                    let result = (|| {
-                        let control =
-                            horizon_protocol::payload_negotiation::Control::decode(&payload.data)
-                                .map_err(|e| e.to_string())?;
-                        if let Some(reply) =
-                            negotiation.receive(control).map_err(|e| e.to_string())?
-                        {
-                            let body = cfg::Clientbound::CustomPayload(
-                                horizon_protocol::packets::custom_payload::CustomPayload {
-                                    channel: horizon_protocol::payload_negotiation::CHANNEL.into(),
-                                    data: reply.encode().map_err(|e| e.to_string())?,
-                                },
-                            )
-                            .encode();
-                            writer
-                                .lock()
-                                .unwrap()
-                                .send(&body)
-                                .map_err(|e| e.to_string())?;
-                        }
-                        if let Some(accepted) = negotiation.accepted() {
-                            transport.accept(accepted)?;
-                        }
-                        Ok::<(), String>(())
-                    })();
-                    if let Err(error) = result {
-                        break Err(error);
-                    }
-                    continue;
-                }
-                // As receive_configuration does: the engine's channels are read here too.
-                if let Ok(cfg::Serverbound::CustomPayload(payload)) = &packet {
-                    match channels.receive(payload) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(error) => break Err(error),
-                    }
-                }
-                if let Some(result) = answer(packet) {
+                let packet =
+                    match receive_configuration(&mut sink, id, &payload, transport, negotiation) {
+                        Ok(Some(packet)) => Ok(packet),
+                        Ok(None) => continue,
+                        Err(e) => Err(e),
+                    };
+                if let Some(result) = answer(known_packs_answered(packet)) {
                     break result;
                 }
             };
@@ -2748,7 +3014,8 @@ fn wait_alive_unbounded<T>(
         })
     };
     c.channels = channels;
-    result.map_err(|error| payload_disconnect(c, error))
+    c.client_build = client_build;
+    result
 }
 
 fn play(
@@ -2786,6 +3053,9 @@ fn play(
         undrained: undrained.clone(),
         pending,
         held: Arc::default(),
+        staging: Arc::default(),
+        late: Arc::default(),
+        taken: Arc::default(),
         framing: c.writer.framing(),
         to: To::Pool(outbox.clone(), watch.clone()),
         wire: Some(c.reader.counters.clone()),
@@ -2798,12 +3068,23 @@ fn play(
         packet_counts: packet_counts.clone(),
         connect: typed,
         older_client: c.older_client(),
+        far: Arc::default(),
     };
     let required_pack = shared
         .config
         .resource_pack
         .as_ref()
         .is_some_and(|p| p.required);
+    // A Horizon client that heard the far terrain offer asks for it from here, on
+    // this thread (`lod_net`).
+    let far = (parts.brand == "horizon")
+        .then_some(shared.far.as_ref())
+        .flatten()
+        .map(|front| {
+            let seat = front.seat(conn, Arc::new(sender.clone()));
+            sender.set_far_seat(&seat);
+            seat
+        });
     let session = PlayConn {
         payload_sender: sender.clone(),
         payload_transport: parts.payload_transport,
@@ -2821,6 +3102,7 @@ fn play(
         undrained,
         packet_counts,
         deferred: None,
+        far,
     };
     // The ServerPlayer is made with the configuration's client information (updateOptions).
     shared.set_listed(parts.uuid, parts.info.allows_listing);
@@ -2846,6 +3128,9 @@ fn play(
         session.closed();
         return;
     }
+    // From here a duplicate login may kick this session (see `Shared::playing`): marking it
+    // only after the `Joined` above queued puts any such kick behind it in the hub's events.
+    shared.mark_playing(parts.uuid);
     let report = before_play
         .as_ref()
         .and_then(|before_play| shared.reached_play(before_play));
@@ -2881,6 +3166,8 @@ struct PlayConn {
     packet_counts: Arc<super::packet_counts::PacketCounts>,
     /// Already-decoded play event awaiting ingress budget after `Refusal::Pressure`.
     deferred: Option<NetEvent>,
+    /// Its far terrain requests are answered on this thread, not by the tick.
+    far: Option<Arc<crate::lod_net::Seat>>,
 }
 /// The id an inbound play packet is counted under: its own when the protocol has it, else -1.
 fn counted_id(id: i32) -> i32 {
@@ -2898,6 +3185,29 @@ impl PlayConn {
             .singleplayer_profile
             .as_ref()
             .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(&self.name))
+    }
+    /// A decoded event the game's queue refused: held to retry while that is only pressure, but a
+    /// packet larger than the whole queue could never be taken, and holding it would keep its
+    /// memory until the connection timed out. Such a packet is malformed: it disconnects.
+    fn refused(&mut self, err: crate::net::ingress::Refused<NetEvent>) -> io_pool::Verdict {
+        use io_pool::Verdict;
+        match err.reason {
+            crate::net::ingress::Refusal::Pressure if self.shared.events.fits(&err.value) => {
+                self.deferred = Some(err.value);
+                Verdict::Defer
+            }
+            crate::net::ingress::Refusal::Pressure => {
+                if let NetEvent::Packet(_, packet, bytes) = &err.value {
+                    self.undrained.taken(*bytes);
+                    return Verdict::Close(format!(
+                        "Invalid packet {}: larger than the incoming queue",
+                        packet.id()
+                    ));
+                }
+                Verdict::Close("incoming event larger than the incoming queue".to_owned())
+            }
+            crate::net::ingress::Refusal::Closed => Verdict::Close("server closed".to_owned()),
+        }
     }
 }
 impl io_pool::Session for PlayConn {
@@ -3028,6 +3338,33 @@ impl io_pool::Session for PlayConn {
                                 }
                                 return Verdict::Go;
                             }
+                            // Far terrain: checked and queued here, never reaching the tick.
+                            Ok(crate::raw_payloads::Classified::Other(payload))
+                                if payload.channel == crate::lod_net::CHANNEL =>
+                            {
+                                let kicked = self.far.as_ref().is_some_and(|seat| {
+                                    seat.request(&payload.data, now)
+                                        == crate::lod_net::Handled::Kick
+                                });
+                                return if kicked {
+                                    let (reason, text) =
+                                        far_terrain_exceeded(&self.shared, &self.name);
+                                    // The disconnect below is connection-local and
+                                    // teardown publishes only `Left`; send the
+                                    // kick first so the game still publishes it
+                                    // once, with its reason, as `player_kicked`
+                                    // (the `Left` follows, in channel order).
+                                    let _ = self.shared.events.send_over_budget(NetEvent::Kicked {
+                                        conn: self.conn,
+                                        player: self.uuid,
+                                        name: self.name.clone(),
+                                        reason: text.clone(),
+                                    });
+                                    kick((reason, text))
+                                } else {
+                                    Verdict::Go
+                                };
+                            }
                             Ok(crate::raw_payloads::Classified::Other(payload))
                                 if self
                                     .payload_sender
@@ -3051,11 +3388,7 @@ impl io_pool::Session for PlayConn {
                 let event = NetEvent::Packet(self.conn, Box::new(p), payload.len());
                 match self.shared.events.send(event) {
                     Ok(()) => Verdict::Go,
-                    Err(err) if err.reason == crate::net::ingress::Refusal::Pressure => {
-                        self.deferred = Some(err.value);
-                        Verdict::Defer
-                    }
-                    Err(_) => Verdict::Close("server closed".to_owned()),
+                    Err(err) => self.refused(err),
                 }
             }
             // A malformed packet disconnects like vanilla's decoder exception.
@@ -3069,11 +3402,7 @@ impl io_pool::Session for PlayConn {
         };
         match self.shared.events.send(event) {
             Ok(()) => Verdict::Go,
-            Err(err) if err.reason == crate::net::ingress::Refusal::Pressure => {
-                self.deferred = Some(err.value);
-                Verdict::Defer
-            }
-            Err(_) => Verdict::Close("server closed".to_owned()),
+            Err(err) => self.refused(err),
         }
     }
     /// ServerCommonPacketListenerImpl.keepConnectionAlive: a keep-alive 15 s
@@ -3086,13 +3415,23 @@ impl io_pool::Session for PlayConn {
         Some(body)
     }
     fn left(&mut self, reason: String) {
+        if let Some(seat) = &self.far {
+            seat.close();
+        }
         if let Some(NetEvent::Packet(_, _, bytes)) = self.deferred.take() {
             self.undrained.taken(bytes);
         }
-        let _ = self
+        if self
             .shared
             .events
-            .send_over_budget(NetEvent::Left(self.conn, reason));
+            .send_over_budget(NetEvent::Left(self.conn, reason))
+            .is_err()
+        {
+            log::warn!(
+                "Horizon: conn {}'s leave was dropped; the hub keeps its guest until a duplicate login replaces it",
+                self.conn
+            );
+        }
         self.shared.closing.fetch_add(1, Ordering::AcqRel);
     }
     fn closed(&mut self) {
@@ -3176,22 +3515,61 @@ struct SharedFrames {
     frames: Mutex<FrameCache>,
     /// [`SHARED_FRAME_BYTES`].
     limit: usize,
+    /// Whether the frames are kept by `chunk_cache`'s policy (age, and a budget shared with the
+    /// chunk encoders') rather than by `limit` alone.
+    adaptive: bool,
+    /// Keep no frame past the moment it is made (`noframes`, a diagnostic).
+    keep_none: bool,
 }
 type FrameKey = (usize, u128, usize);
 /// A frame's contents, made once: whoever asks while another thread
 /// compresses the same body waits for it rather than compressing it again.
 type Frame = Arc<std::sync::OnceLock<Result<Arc<[u8]>, String>>>;
+/// A frame, with what `chunk_cache` counts of it.
+struct FrameEntry {
+    frame: Frame,
+    /// `now_ms` when it was asked for first, and when it was finished.
+    asked: u32,
+    made: u32,
+    hits: u32,
+    /// What compressing it took (µs), and its bytes once made (counted in `bytes`).
+    cost_us: u32,
+    bytes: usize,
+}
 #[derive(Default)]
 struct FrameCache {
-    frames: crate::fast_hash::FxHashMap<FrameKey, Frame>,
+    frames: crate::fast_hash::FxHashMap<FrameKey, FrameEntry>,
     order: std::collections::VecDeque<FrameKey>,
     /// The bytes of the frames made and still here.
     bytes: usize,
 }
+impl FrameCache {
+    /// Drop the oldest frame for `why`.
+    fn pop(&mut self, why: chunk_cache::Why) -> bool {
+        let Some(old) = self.order.pop_front() else {
+            return false;
+        };
+        if let Some(entry) = self.frames.remove(&old) {
+            self.bytes -= entry.bytes;
+            if entry.bytes > 0 {
+                chunk_cache::stats()
+                    .frames
+                    .dropped(why, entry.bytes, entry.hits);
+            }
+        }
+        true
+    }
+}
 impl SharedFrames {
     fn get() -> &'static Self {
         static FRAMES: std::sync::OnceLock<SharedFrames> = std::sync::OnceLock::new();
-        FRAMES.get_or_init(|| Self::new(SHARED_FRAME_BYTES))
+        FRAMES.get_or_init(|| {
+            let policy = chunk_cache::Policy::get();
+            let mut frames = Self::new(SHARED_FRAME_BYTES);
+            frames.adaptive = !policy.legacy;
+            frames.keep_none = !policy.frames;
+            frames
+        })
     }
     fn new(limit: usize) -> Self {
         use std::hash::{BuildHasher, Hasher};
@@ -3207,6 +3585,8 @@ impl SharedFrames {
             secret,
             frames: Mutex::default(),
             limit,
+            adaptive: false,
+            keep_none: false,
         }
     }
     fn cache(&self) -> std::sync::MutexGuard<'_, FrameCache> {
@@ -3217,23 +3597,114 @@ impl SharedFrames {
         let cache = self.cache();
         (cache.frames.len(), cache.bytes)
     }
+    /// Drop the frames nobody has asked for in as long as the policy lets them stay (longer
+    /// while players' views overlap, a moment when they do not), and the oldest while the
+    /// caches hold more than their shared budget.
+    fn evict(&self, cache: &mut FrameCache) {
+        if !self.adaptive {
+            while cache.bytes > self.limit && cache.pop(chunk_cache::Why::Budget) {}
+            // `noframes`, a diagnostic: none kept for later, whatever else the policy is.
+            if self.keep_none {
+                while cache.pop(chunk_cache::Why::Old) {}
+            }
+            return;
+        }
+        let policy = chunk_cache::Policy::get();
+        let ttl = match (policy.frames, chunk_cache::retaining()) {
+            (false, _) => 0,
+            (true, true) => policy.frame_ttl_ms,
+            (true, false) => policy.frame_idle_ttl_ms,
+        };
+        let now = chunk_cache::now_ms();
+        while let Some(front) = cache.order.front() {
+            let old = cache
+                .frames
+                .get(front)
+                .is_some_and(|e| e.bytes > 0 && now.wrapping_sub(e.made.max(e.asked)) > ttl);
+            if !old || !cache.pop(chunk_cache::Why::Old) {
+                break;
+            }
+        }
+        while cache.bytes > 0
+            && chunk_cache::retained_bytes() > chunk_cache::budget()
+            && cache.pop(chunk_cache::Why::Budget)
+        {}
+    }
     /// `frame::contents(body, Some(threshold))`, compressed only when no
     /// connection has sent the same body lately or compresses it now.
-    fn contents(&self, body: &[u8], threshold: usize) -> horizon_protocol::Result<Arc<[u8]>> {
+    fn contents(
+        &self,
+        body: &[u8],
+        threshold: usize,
+        shared: bool,
+    ) -> horizon_protocol::Result<Arc<[u8]>> {
+        let stats = chunk_cache::stats();
+        if self.adaptive && !shared {
+            // Sent to one connection: nobody else will ask for it.
+            let start = Instant::now();
+            let contents = horizon_protocol::frame::contents(body, Some(threshold))?;
+            stats.compressions.fetch_add(1, Ordering::Relaxed);
+            stats
+                .compress_in
+                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_out
+                .fetch_add(contents.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_ns
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return Ok(contents.into());
+        }
         let hash = xxhash_rust::xxh3::xxh3_128_with_secret(body, &self.secret);
         let key = (body.len(), hash, threshold);
         let (frame, made_here) = {
             let mut cache = self.cache();
-            match cache.frames.get(&key) {
-                Some(frame) => (frame.clone(), false),
+            stats.frames.lookups.fetch_add(1, Ordering::Relaxed);
+            let now = chunk_cache::now_ms();
+            match cache.frames.get_mut(&key) {
+                Some(entry) => {
+                    let frame = entry.frame.clone();
+                    match frame.get() {
+                        Some(Ok(contents)) => {
+                            stats.frames.hit(
+                                contents.len(),
+                                now.wrapping_sub(entry.made),
+                                u64::from(entry.cost_us) * 1000,
+                            );
+                            entry.hits += 1;
+                            // A read keeps it for another while.
+                            entry.asked = now;
+                        }
+                        _ => {
+                            // Another thread is compressing it right now.
+                            stats.frame_waits.fetch_add(1, Ordering::Relaxed);
+                            stats
+                                .frames
+                                .hit(0, 0, u64::from(entry.cost_us.max(1)) * 1000);
+                            entry.hits += 1;
+                        }
+                    }
+                    (frame, false)
+                }
                 None => {
                     let frame = Frame::default();
-                    cache.frames.insert(key, frame.clone());
+                    cache.frames.insert(
+                        key,
+                        FrameEntry {
+                            frame: frame.clone(),
+                            asked: now,
+                            made: now,
+                            hits: 0,
+                            cost_us: 0,
+                            bytes: 0,
+                        },
+                    );
                     cache.order.push_back(key);
                     (frame, true)
                 }
             }
         };
+        let start = Instant::now();
         let contents = frame
             .get_or_init(|| {
                 horizon_protocol::frame::contents(body, Some(threshold))
@@ -3243,25 +3714,48 @@ impl SharedFrames {
             .clone()
             .map_err(horizon_protocol::Error::new)?;
         if made_here {
+            let took = start.elapsed();
+            stats.compressions.fetch_add(1, Ordering::Relaxed);
+            stats
+                .compress_in
+                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_out
+                .fetch_add(contents.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_ns
+                .fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
             let mut cache = self.cache();
             // Unless pushed out while it was being made.
-            if cache
-                .frames
-                .get(&key)
-                .is_some_and(|f| Arc::ptr_eq(f, &frame))
+            if let Some(entry) = cache.frames.get_mut(&key)
+                && Arc::ptr_eq(&entry.frame, &frame)
             {
+                entry.bytes = contents.len();
+                entry.made = chunk_cache::now_ms();
+                entry.asked = entry.made;
+                entry.cost_us = took.as_micros().min(u128::from(u32::MAX)) as u32;
+                stats.frames.stored(contents.len(), took.as_nanos() as u64);
                 cache.bytes += contents.len();
             }
-            while cache.bytes > self.limit
-                && let Some(old) = cache.order.pop_front()
-            {
-                let made = cache.frames.remove(&old);
-                cache.bytes -= made
-                    .and_then(|f| f.get()?.as_ref().ok().map(|c| c.len()))
-                    .unwrap_or(0);
-            }
+            self.evict(&mut cache);
         }
         Ok(contents)
+    }
+}
+
+/// The compression threshold of the last remote (compressed) connection, or -1 when none
+/// has logged in: what [`precompress`] compresses for.
+static REMOTE_THRESHOLD: AtomicI32 = AtomicI32::new(-1);
+
+/// Compress `body` into the shared frames now, on the calling (worker) thread, when a remote
+/// connection has logged in, so the connections' writer threads find it done instead of each
+/// compressing its chunk columns one after another.
+pub(super) fn precompress(body: &[u8]) {
+    let Ok(t) = usize::try_from(REMOTE_THRESHOLD.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if body.len() >= t.max(SHARED_FRAME_MIN) {
+        let _ = SharedFrames::get().contents(body, t, true);
     }
 }
 
@@ -3274,25 +3768,39 @@ pub fn shared_frame_census() -> (usize, usize) {
 /// memory: nobody is on to send them to. A frame being made is still handed to
 /// whoever waits for it.
 pub fn forget_shared_frames() {
-    *SharedFrames::get().cache() = FrameCache::default();
+    let mut cache = SharedFrames::get().cache();
+    while cache.pop(chunk_cache::Why::Other) {}
+    *cache = FrameCache::default();
+}
+
+/// Drop the compressed frames nobody has asked for lately (`SharedFrames::evict`), which only
+/// a new frame does on its own.
+pub fn sweep_shared_frames() {
+    let frames = SharedFrames::get();
+    let mut cache = frames.cache();
+    frames.evict(&mut cache);
 }
 
 /// Frame one packet body into `out`: a large one compressed through
 /// [`SharedFrames`], so a chunk column sent to fifty players is compressed
 /// once, not fifty times. The bytes on the wire are the same.
+///
+/// `shared`: the body goes to several connections (a `Body::Shared`), so its frame is worth
+/// keeping for them; one for a single connection is compressed on its own, nothing hashed or kept.
 pub(super) fn frame_body(
     writer: &mut ConnWriter,
     body: &[u8],
     out: &mut Vec<u8>,
+    shared: bool,
 ) -> horizon_protocol::Result<()> {
     // Renumbered first for a client of an older release; one with no such packet gets nothing, and what a packet
     // brought with it (a boat's wood, an experience orb's value) follows it.
     // A client of this release takes the body as it is: no allocation per packet.
     if !writer.serves_older_client() {
-        return frame_one(writer, body, out);
+        return frame_one(writer, body, out, shared);
     }
     for body in writer.for_client(body)? {
-        frame_one(writer, &body, out)?;
+        frame_one(writer, &body, out, shared)?;
     }
     Ok(())
 }
@@ -3302,12 +3810,13 @@ fn frame_one(
     writer: &mut ConnWriter,
     body: &[u8],
     out: &mut Vec<u8>,
+    shared: bool,
 ) -> horizon_protocol::Result<()> {
     match writer.framing() {
         horizon_protocol::connection::Framing::Network(Some(t))
             if body.len() >= t.max(SHARED_FRAME_MIN) =>
         {
-            writer.frame_into(&SharedFrames::get().contents(body, t)?, out);
+            writer.frame_into(&SharedFrames::get().contents(body, t, shared)?, out);
         }
         // At `MAX_FRAME` or over, `contents` refuses it before anything is written (a threshold
         // above 2 MiB).
@@ -3329,6 +3838,7 @@ pub(super) fn frame_body_tallied(
     body: &[u8],
     out: &mut Vec<u8>,
     tally: &mut (i64, i64),
+    shared: bool,
 ) -> horizon_protocol::Result<()> {
     if let horizon_protocol::connection::Framing::Network(Some(t)) = writer.framing()
         && body.len() < t
@@ -3339,7 +3849,7 @@ pub(super) fn frame_body_tallied(
         tally.0 += 1;
         return Ok(());
     }
-    frame_body(writer, body, out)
+    frame_body(writer, body, out, shared)
 }
 
 /// The keep-alive clock of a play connection, shared by its network thread
@@ -3381,18 +3891,18 @@ mod tests {
         let ((_a, mut refused), (_b, mut fresh)) = (writer(), writer());
         let long = vec![1u8; MAX_FRAME];
         let mut out = Vec::new();
-        assert!(frame_body(&mut refused, &long, &mut out).is_err());
+        assert!(frame_body(&mut refused, &long, &mut out, true).is_err());
         let mut tally = (0, 0);
-        assert!(frame_body_tallied(&mut refused, &long, &mut out, &mut tally).is_err());
+        assert!(frame_body_tallied(&mut refused, &long, &mut out, &mut tally, true).is_err());
         assert!(out.is_empty());
         assert_eq!(tally, (0, 0));
         // One byte shorter still fits.
         let mut framed = Vec::new();
-        frame_body(&mut writer().1, &long[1..], &mut framed).unwrap();
+        frame_body(&mut writer().1, &long[1..], &mut framed, true).unwrap();
         assert!(!framed.is_empty());
         let (mut after, mut want) = (Vec::new(), Vec::new());
-        frame_body(&mut refused, &[1, 2, 3], &mut after).unwrap();
-        frame_body(&mut fresh, &[1, 2, 3], &mut want).unwrap();
+        frame_body(&mut refused, &[1, 2, 3], &mut after, true).unwrap();
+        frame_body(&mut fresh, &[1, 2, 3], &mut want, true).unwrap();
         assert_eq!(after, want);
     }
 
@@ -3719,6 +4229,39 @@ mod tests {
         .unwrap();
         let announced = io.channels.announced.as_ref().map(|list| list.list());
         assert_eq!(announced, Some(vec!["voicechat:secret".to_owned()]));
+    }
+
+    /// handleSelectKnownPacks once the packs were answered finishes a task that is not current,
+    /// which drops the connection: a configuration wait does not decode such lists forever.
+    #[test]
+    fn known_packs_sent_again_during_a_configuration_wait_disconnect() {
+        use horizon_protocol::connection::Pipe;
+        let (client, server) = Pipe::pair();
+        let mut client = Connection::local(client);
+        let mut server = Connection::local(server);
+        let again = cfg::Serverbound::SelectKnownPacks(cfg::SelectKnownPacks { packs: vec![] });
+        client.send(&again.encode()).unwrap();
+        let transport = Transport::empty();
+        let (events, _receiver) = super::super::event_channel_with_capacity(1 << 20);
+        let mut io = ConfigIo::new(&mut server, transport.clone(), events).unwrap();
+        let mut negotiation = horizon_protocol::payload_negotiation::Negotiation::new(
+            transport.local.manifest.clone(),
+        );
+        let mut info = ClientInformation::new(10);
+        let result = accept_code_of_conduct(
+            &mut io,
+            "Be kind.",
+            &mut info,
+            &transport,
+            &mut negotiation,
+            PROMPT_LIMIT,
+        );
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains(UNEXPECTED_TASK)),
+            "{result:?}"
+        );
     }
 
     /// A client that keeps the connection alive but never answers a prompt (here the code of
@@ -4904,6 +5447,133 @@ mod tests {
     }
 
     #[test]
+    fn staged_packets_wait_for_the_ruling_and_keep_their_order() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        crate::lan::outgoing_watch::watch(&[120], true);
+        // Packet 1 is not watched and goes out at once; 120 is, and 3 and 4 wait behind it.
+        for body in [vec![1u8], vec![120, 2], vec![3], vec![4]] {
+            sender.send(body);
+        }
+        crate::lan::outgoing_watch::watch(&[120], false);
+        assert_eq!(
+            unpack(rx.recv_timeout(Duration::from_secs(10)).unwrap()),
+            [vec![1]]
+        );
+        assert!(sender.staging());
+        // Neither the tick's flush nor another flush hands over a packet nobody ruled on.
+        flush_all([&sender]);
+        sender.flush();
+        assert!(rx.try_recv().is_err());
+        let staged = sender.take_staged();
+        assert_eq!(staged.len(), 3);
+        // A packet a mod sends while ruling goes behind the ruled ones.
+        sender.send(vec![9]);
+        let rulings = [
+            Ruling::Cancel,
+            Ruling::Replace(vec![3, 7, 7, 7]),
+            Ruling::Keep,
+        ];
+        sender.release_ruled(staged.into_iter().zip(rulings));
+        let got = unpack(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert_eq!(got, [vec![3, 7, 7, 7], vec![4], vec![9]]);
+        assert!(rx.try_recv().is_err());
+        assert!(!sender.staging(), "the ruling ended it");
+        // Packets go out as before.
+        sender.send(vec![5]);
+        assert_eq!(
+            unpack(rx.recv_timeout(Duration::from_secs(10)).unwrap()),
+            [vec![5]]
+        );
+    }
+
+    /// A packet sent while a mod's hook runs is marked, so the mod's `server_packet` can tell its
+    /// own sends from the server's; one sent outside any hook is not.
+    #[test]
+    fn staged_packets_say_whether_a_mod_sent_them() {
+        let (tx, _rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        crate::lan::outgoing_watch::watch(&[121], true);
+        sender.send(vec![121, 1]);
+        {
+            let _hook =
+                mod_platform::content::crash::enter_native_mod(mod_api::content::crash::ModCall {
+                    id: "marks",
+                    hook: "test",
+                    part: None,
+                });
+            sender.send(vec![2]);
+            sender.send_many([vec![3u8], vec![4]]);
+        }
+        sender.send(vec![5]);
+        crate::lan::outgoing_watch::watch(&[121], false);
+        let marks: Vec<bool> = sender.take_staged().iter().map(Body::is_from_mod).collect();
+        assert_eq!(marks, [false, true, true, true, false]);
+        // The mark does not change the bytes.
+        assert_eq!(Body::from(vec![7]).marked(true), vec![7u8]);
+        assert!(!Body::shared(vec![7]).marked(false).is_from_mod());
+    }
+
+    /// A watched id inside a `send_many` batch starts staging like a lone send: the whole batch
+    /// waits for the ruling in order. A batch without watched ids goes out untouched.
+    #[test]
+    fn send_many_stages_watched_packets_in_order() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        crate::lan::outgoing_watch::watch(&[125], true);
+        let next = || unpack(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        {
+            let _holding = Holding::start();
+            // No watched id: nothing is staged.
+            sender.send_many([vec![7u8], vec![8]]);
+            sender.send_many(Vec::<Vec<u8>>::new());
+        }
+        flush_all([&sender]);
+        assert_eq!(next(), [vec![7], vec![8]]);
+        assert!(!sender.staging());
+        {
+            let _holding = Holding::start();
+            // The watched id sits in the middle; the packets before and after it wait too.
+            sender.send_many([vec![1u8], vec![125, 9], vec![2], vec![126, 3]]);
+        }
+        flush_all([&sender]);
+        assert!(sender.staging());
+        assert!(rx.try_recv().is_err());
+        let staged = sender.take_staged();
+        assert_eq!(
+            staged.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
+            [vec![1u8], vec![125, 9], vec![2], vec![126, 3]]
+        );
+        sender.release_ruled(staged.into_iter().map(|b| (b, Ruling::Keep)));
+        assert_eq!(next(), [vec![1], vec![125, 9], vec![2], vec![126, 3]]);
+        assert!(!sender.staging());
+        // The connection sends batches as before once nothing is watched.
+        crate::lan::outgoing_watch::watch(&[125], false);
+        {
+            let _holding = Holding::start();
+            sender.send_many([vec![4u8], vec![125, 5]]);
+        }
+        flush_all([&sender]);
+        assert_eq!(next(), [vec![4], vec![125, 5]]);
+    }
+
+    #[test]
+    fn a_disconnect_hands_over_staged_packets_first() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        sender.set_staging(true);
+        sender.send(vec![6]);
+        assert!(rx.try_recv().is_err());
+        sender.disconnect(horizon_core::nbt::Tag::Byte(0));
+        let next = || unpack(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert_eq!(next(), [vec![6]]);
+        assert_eq!(next(), [b"disconnect".to_vec()]);
+    }
+
+    #[test]
     fn shared_frames_are_the_frames_compressed_here() {
         use horizon_protocol::frame;
         let frames = SharedFrames::new(usize::MAX);
@@ -4911,7 +5581,7 @@ mod tests {
         let mut b = a.clone();
         b[20_000] ^= 1;
         for (body, threshold) in [(&a, 256), (&b, 256), (&a, 256), (&a, 64), (&b, 256)] {
-            let shared = frames.contents(body, threshold).unwrap();
+            let shared = frames.contents(body, threshold, true).unwrap();
             assert_eq!(*shared, *frame::contents(body, Some(threshold)).unwrap());
         }
         // One frame per body and threshold.
@@ -4930,7 +5600,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        frames.contents(&body, 256).unwrap()
+                        frames.contents(&body, 256, true).unwrap()
                     })
                 })
                 .collect();
@@ -4942,15 +5612,42 @@ mod tests {
         assert_eq!(cache.bytes, made[0].len());
     }
 
+    /// With the policy in charge, a frame nobody asks for goes after its time, the idle one
+    /// short, and the frame is the same bytes as one made on its own.
+    #[test]
+    fn adaptive_shared_frames_age_out_what_nobody_asks_for() {
+        let mut frames = SharedFrames::new(usize::MAX);
+        frames.adaptive = true;
+        let want = SharedFrames::new(usize::MAX)
+            .contents(&[3; 9000], 256, true)
+            .unwrap();
+        assert_eq!(frames.contents(&[3; 9000], 256, true).unwrap(), want);
+        frames.contents(&[4; 9000], 256, true).unwrap();
+        {
+            let mut cache = frames.cache();
+            assert_eq!(cache.frames.len(), 2);
+            // A day without being asked for.
+            for entry in cache.frames.values_mut() {
+                entry.made = entry.made.wrapping_sub(86_400_000);
+                entry.asked = entry.made;
+            }
+            frames.evict(&mut cache);
+            assert!(cache.frames.is_empty() && cache.order.is_empty());
+            assert_eq!(cache.bytes, 0);
+        }
+        // Made again when asked again.
+        assert_eq!(frames.contents(&[3; 9000], 256, true).unwrap(), want);
+    }
+
     #[test]
     fn shared_frames_keep_the_newest_within_their_limit() {
         let first = SharedFrames::new(0)
-            .contents(&[1; 9000], 256)
+            .contents(&[1; 9000], 256, true)
             .unwrap()
             .len();
         let frames = SharedFrames::new(first * 2);
         for n in 0..5u8 {
-            frames.contents(&[n; 9000], 256).unwrap();
+            frames.contents(&[n; 9000], 256, true).unwrap();
         }
         let cache = frames.frames.lock().unwrap();
         assert!((1..=2).contains(&cache.frames.len()));
@@ -4960,7 +5657,7 @@ mod tests {
             cache
                 .frames
                 .values()
-                .map(|f| f.get().unwrap().as_ref().unwrap().len())
+                .map(|f| f.frame.get().unwrap().as_ref().unwrap().len())
                 .sum::<usize>()
         );
         assert!(cache.bytes <= first * 2);
@@ -5025,6 +5722,7 @@ mod tests {
             undrained: Arc::default(),
             packet_counts: Arc::default(),
             deferred: None,
+            far: None,
         };
         // The bodies after the packets' one-byte VarInt ids.
         let packets = |sequence: i32| {
@@ -5074,6 +5772,152 @@ mod tests {
             }
         }
         assert_eq!(forwarded(&lan), 4);
+    }
+
+    /// A Horizon client's far terrain requests are answered on its connection's thread: they
+    /// never reach the hub, and past the limits they disconnect the player.
+    #[test]
+    fn far_terrain_requests_are_answered_on_the_connection_not_the_tick() {
+        use super::io_pool::Verdict;
+        use horizon_protocol::ids::play::serverbound::CUSTOM_PAYLOAD;
+        #[derive(Default)]
+        struct Tap(Mutex<Vec<Vec<u8>>>);
+        impl crate::lod_net::Wire for Tap {
+            fn send(&self, data: Vec<u8>) {
+                self.0.lock().unwrap().push(data);
+            }
+            fn backlog(&self) -> usize {
+                0
+            }
+        }
+        let config = crate::lan::NetConfig {
+            announce: false,
+            listen: false,
+            ..crate::lan::NetConfig::loopback(0, "Far".into(), 8)
+        };
+        let lan = crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
+        let service = crate::lod_net::Service::with_workers(64, Vec::new(), 1);
+        let tap = Arc::new(Tap::default());
+        let seat = service.front().seat(1, tap.clone());
+        // A level with no far terrain, so that a request is refused on the spot.
+        seat.settle([0.0; 3], "minecraft:overworld", None, None);
+        let mut c = PlayConn {
+            payload_sender: PlayerSender::disabled(),
+            payload_transport: Transport::empty(),
+            conn: 1,
+            shared: lan.shared.clone(),
+            uuid: 2,
+            name: "p".to_owned(),
+            required_pack: false,
+            rate: None,
+            watch: Arc::new(KeepAliveWatch {
+                start: Instant::now(),
+                alive: Arc::new(AtomicI64::new(-1)),
+            }),
+            latency: Arc::new(AtomicI32::new(0)),
+            sent_at: None,
+            next_keep_alive: Instant::now(),
+            counted: None,
+            undrained: Arc::default(),
+            packet_counts: Arc::default(),
+            deferred: None,
+            far: Some(seat),
+        };
+        let lod = |data: Vec<u8>| {
+            let packet = play::Serverbound::CustomPayload(cfg::CustomPayload {
+                channel: crate::lod_net::CHANNEL.into(),
+                data,
+            })
+            .encode();
+            // The body after the packet's one-byte VarInt id.
+            assert_eq!(packet[0] as i32, CUSTOM_PAYLOAD);
+            packet[1..].to_vec()
+        };
+        let ask = crate::lod_net::Request {
+            id: 41,
+            x: 0,
+            z: 0,
+            stride: 1,
+            approximate: false,
+        };
+        assert!(matches!(
+            c.packet(CUSTOM_PAYLOAD, lod(ask.encode())),
+            Verdict::Go
+        ));
+        assert_eq!(*tap.0.lock().unwrap(), [crate::lod_net::refusal(41)]);
+        assert_eq!(
+            lan.poll()
+                .into_iter()
+                .map(|receipt| receipt.into_parts().0)
+                .filter(|e| matches!(e, crate::lan::NetEvent::Packet(..)))
+                .count(),
+            0,
+            "a far terrain request reached the hub"
+        );
+        // Requests it never sends, over and over: disconnected.
+        let verdicts: Vec<bool> = (0..crate::lod_net::STRIKES)
+            .map(|_| {
+                matches!(
+                    c.packet(CUSTOM_PAYLOAD, lod(b"junk".to_vec())),
+                    Verdict::Kick(..)
+                )
+            })
+            .collect();
+        assert_eq!(verdicts.iter().filter(|kicked| **kicked).count(), 1);
+        assert!(verdicts[crate::lod_net::STRIKES as usize - 1]);
+    }
+
+    /// A far terrain kick's hook reason keeps its text with no log
+    /// (`NetConfig::lan`'s default, `Hub::english`'s fallback) and with one
+    /// (the log's language), as the old `Hub::kick` path gave it.
+    #[test]
+    fn a_far_terrain_kick_keeps_its_reason_with_and_without_a_log() {
+        let key = "multiplayer.disconnect.invalid_packet";
+        // Without a log: the fallback renders the key itself, not "".
+        let lan = crate::lan::Lan::start_with(
+            Arc::new(SyncData::empty()),
+            crate::lan::NetConfig {
+                announce: false,
+                listen: false,
+                ..crate::lan::NetConfig::loopback(0, "Far".into(), 8)
+            },
+        )
+        .unwrap();
+        let (reason, text) = far_terrain_exceeded(&lan.shared, "Alex");
+        assert_eq!(text, key);
+        assert_eq!(
+            horizon_protocol::text::plain(&reason, &Default::default()),
+            key
+        );
+        // With a log: the log's language renders it, and the line is written.
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let into = lines.clone();
+        let mut lang = horizon_protocol::text::Language::new();
+        lang.insert(key.into(), "Invalid packet (test)".into());
+        let lan = crate::lan::Lan::start_with(
+            Arc::new(SyncData::empty()),
+            crate::lan::NetConfig {
+                announce: false,
+                listen: false,
+                log: Some(crate::lan::NetLog {
+                    write: Arc::new(move |_, _, line| into.lock().unwrap().push(line.to_owned())),
+                    lang: Arc::new(lang),
+                    log_ips: false,
+                }),
+                ..crate::lan::NetConfig::loopback(0, "Far".into(), 8)
+            },
+        )
+        .unwrap();
+        let (reason, text) = far_terrain_exceeded(&lan.shared, "Alex");
+        assert_eq!(text, "Invalid packet (test)");
+        assert_eq!(
+            horizon_protocol::text::plain(&reason, &Default::default()),
+            key
+        );
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["Alex broke the far terrain limits"]
+        );
     }
 
     /// A client that answers no keep-alive is timed out 30 s after the last
@@ -5165,6 +6009,7 @@ mod tests {
             undrained: Arc::default(),
             packet_counts: Arc::default(),
             deferred: None,
+            far: None,
         };
         let answer = |c: &mut PlayConn, id: i64| c.packet(KEEP_ALIVE, id.to_be_bytes().to_vec());
         // The pending one: accepted.
@@ -5220,6 +6065,7 @@ mod tests {
             undrained: Arc::default(),
             packet_counts: Arc::default(),
             deferred: None,
+            far: None,
         };
         // The body after the packet's one-byte VarInt id.
         let response = play::Serverbound::CookieResponse(cfg::CookieResponse {
@@ -5290,6 +6136,9 @@ mod outgoing_budget_tests {
             undrained: Arc::default(),
             pending,
             held: Arc::default(),
+            staging: Arc::default(),
+            late: Arc::default(),
+            taken: Arc::default(),
             framing,
             to: To::Pool(
                 outbox,
@@ -5306,6 +6155,7 @@ mod outgoing_budget_tests {
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
+            far: Arc::default(),
         }
     }
     #[test]
@@ -5339,6 +6189,115 @@ mod outgoing_budget_tests {
         assert_eq!(
             s.body_for_client(State::Configuration, config.clone()),
             Some(config)
+        );
+    }
+    /// A mod's payload published while a watched packet waits for its ruling goes out behind the
+    /// packets sent before it and ahead of the ones sent after it, never between them and the ruling.
+    #[test]
+    fn a_payload_published_while_staging_keeps_its_place_in_the_order() {
+        let (sender, queued) = PlayerSender::payload_executor_test_sender(Transport::empty());
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        crate::lan::outgoing_watch::watch(&[120], true);
+        sender.send(vec![120, 1]);
+        sender.send(vec![3]);
+        crate::lan::outgoing_watch::watch(&[120], false);
+        assert!(sender.staging());
+        let id = PayloadId("test:raw".into());
+        let payload = sender.prepare_payload(vec![77, 88], &id).unwrap();
+        payload.publish().unwrap();
+        // Nothing, the payload included, is queued before the ruling.
+        assert!(queued().is_empty());
+        let staged = sender.take_staged();
+        assert_eq!(staged.len(), 2);
+        sender.send(vec![4]);
+        sender.release_ruled(staged.into_iter().map(|body| (body, Ruling::Keep)));
+        let out = queued();
+        assert_eq!(out.len(), 4);
+        assert_eq!((&out[0], &out[1]), (&vec![120, 1], &vec![3]));
+        assert_eq!(out[3], vec![4]);
+        assert!(out[2].ends_with(&[77, 88]), "the payload is third: {out:?}");
+        assert!(!sender.staging());
+    }
+    /// A payload published behind a held multi-packet run goes out behind the whole run, not
+    /// inside it: publishing counts held bodies, taking the run unpacks it into packets, and
+    /// the payload's place is remapped to packets as it is taken.
+    #[test]
+    fn a_payload_published_behind_a_held_run_stays_behind_the_whole_run() {
+        let (sender, queued) = PlayerSender::payload_executor_test_sender(Transport::empty());
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        crate::lan::outgoing_watch::watch(&[120], true);
+        // The watched packet starts staging; the run behind it is held whole.
+        sender.send(vec![120, 1]);
+        crate::lan::outgoing_watch::watch(&[120], false);
+        assert!(sender.staging());
+        let mut buf = crate::lan::body::RunBuf::default();
+        for packet in [vec![10, 1], vec![11, 2], vec![12, 3]] {
+            buf.push(&packet);
+        }
+        let buf = Arc::new(buf);
+        sender.send_many([crate::lan::body::Run::new(&buf, 0, 3).into_body()]);
+        assert_eq!(
+            sender.held_bodies().len(),
+            2,
+            "the watched packet and the whole run"
+        );
+        let id = PayloadId("test:raw".into());
+        sender
+            .prepare_payload(vec![77, 88], &id)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert!(queued().is_empty());
+        let staged = sender.take_staged();
+        assert_eq!(
+            staged
+                .iter()
+                .map(|b| b.clone().into_vec())
+                .collect::<Vec<_>>(),
+            [vec![120, 1], vec![10, 1], vec![11, 2], vec![12, 3]],
+            "the run is taken as its packets"
+        );
+        sender.release_ruled(staged.into_iter().map(|body| (body, Ruling::Keep)));
+        let out = queued();
+        assert_eq!(out.len(), 5, "{out:?}");
+        assert_eq!(out[0], vec![120, 1]);
+        assert_eq!(out[1], vec![10, 1]);
+        assert_eq!(out[2], vec![11, 2]);
+        assert_eq!(out[3], vec![12, 3]);
+        assert!(
+            out[4].ends_with(&[77, 88]),
+            "the payload is behind the whole run: {out:?}"
+        );
+        assert!(!sender.staging());
+    }
+    /// A held run whose packets do not fit the budget when taken is dropped whole instead of
+    /// handed out uncharged: a ruling cancelling one of its packets would otherwise refund
+    /// a charge that was never taken and wrap `pending`.
+    #[test]
+    fn a_run_that_does_not_fit_when_taken_is_dropped_uncharged() {
+        let s = sender(Framing::Network(None));
+        let _hold = Holding::start();
+        let mut buf = crate::lan::body::RunBuf::default();
+        for i in 0..20u8 {
+            buf.push(&[10 + i, i]);
+        }
+        let buf = Arc::new(buf);
+        s.send_many([crate::lan::body::Run::new(&buf, 0, 20).into_body()]);
+        let run_cost = io_pool::charge(s.held_bodies()[0].retained());
+        s.pending.store(io_pool::MAX_PENDING, Ordering::Relaxed);
+        let staged = s.take_staged();
+        assert!(
+            staged.is_empty(),
+            "the unpacked packets were not handed out"
+        );
+        assert_eq!(
+            s.pending.load(Ordering::Relaxed),
+            io_pool::MAX_PENDING - run_cost,
+            "only the run's own charge was handed back"
+        );
+        assert!(
+            !outbox(&s).alive(),
+            "the failed reservation closed the connection"
         );
     }
     #[test]
@@ -5521,6 +6480,28 @@ mod outgoing_budget_tests {
         assert_eq!(s.pending.load(Ordering::Relaxed), io_pool::MAX_PENDING - 1);
         assert!(!outbox(&s).alive(), "past the budget the connection closes");
     }
+
+    /// A held `send_many` with a body of a watched id starts staging, as one body at a time does; one
+    /// without does not.
+    #[test]
+    fn a_held_send_many_of_a_watched_id_stages_in_bulk() {
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        let run = |bodies: &[Vec<u8>]| {
+            let s = sender(Framing::Network(None));
+            let _hold = Holding::start();
+            s.send_many(bodies.iter().cloned());
+            (s.staging(), s.held_bodies())
+        };
+        let watched = [vec![1u8], vec![119, 5], vec![3]];
+        let plain = [vec![1u8], vec![118, 5], vec![3]];
+        crate::lan::outgoing_watch::watch_for("send-many-test", &[119], true);
+        let (staged, held) = run(&watched);
+        let (unstaged, _) = run(&plain);
+        crate::lan::outgoing_watch::watch_for("send-many-test", &[119], false);
+        assert!(staged, "a watched body stages");
+        assert!(!unstaged, "nothing watched, nothing staged");
+        assert_eq!(held, watched);
+    }
 }
 
 #[cfg(test)]
@@ -5661,6 +6642,7 @@ mod handshake_hook_tests {
             undrained: undrained.clone(),
             packet_counts: Arc::default(),
             deferred: None,
+            far: None,
         };
         let encoded = play::Serverbound::AcceptTeleportation(play::AcceptTeleportation {
             id: 42,
@@ -5691,6 +6673,48 @@ mod handshake_hook_tests {
         )));
     }
 
+    /// A decoded packet charged past the whole ingress budget can never be queued: it closes the
+    /// connection instead of being held (with its memory) until the keep-alive timeout.
+    #[test]
+    fn play_conn_closes_on_an_event_larger_than_the_ingress_budget() {
+        use io_pool::Verdict;
+        let lan = lan();
+        let undrained = Arc::new(Undrained::default());
+        let mut c = PlayConn {
+            payload_sender: PlayerSender::disabled(),
+            payload_transport: Transport::empty(),
+            conn: 9,
+            shared: lan.shared.clone(),
+            uuid: 9,
+            name: "p".to_owned(),
+            required_pack: false,
+            rate: None,
+            watch: Arc::new(KeepAliveWatch {
+                start: Instant::now(),
+                alive: Arc::new(AtomicI64::new(-1)),
+            }),
+            latency: Arc::new(AtomicI32::new(0)),
+            sent_at: None,
+            next_keep_alive: Instant::now(),
+            counted: None,
+            undrained: undrained.clone(),
+            packet_counts: Arc::default(),
+            deferred: None,
+            far: None,
+        };
+        // Reserved, never written: the charge is the capacity, not touched pages.
+        let huge = play::Serverbound::Unknown(999, Vec::with_capacity(96 << 20));
+        assert!(undrained.handed(5));
+        let event = NetEvent::Packet(9, Box::new(huge), 5);
+        assert!(!lan.shared.events.fits(&event));
+        let refused = lan.shared.events.send(event).unwrap_err();
+        assert_eq!(refused.reason, crate::net::ingress::Refusal::Pressure);
+        assert!(matches!(c.refused(refused), Verdict::Close(_)));
+        assert!(c.deferred.is_none());
+        assert_eq!(undrained.packets.load(Ordering::Acquire), 0);
+        assert_eq!(undrained.bytes.load(Ordering::Acquire), 0);
+    }
+
     #[test]
     fn play_conn_left_sends_over_budget_and_releases_deferred_undrained_bytes() {
         use io_pool::{Session, Verdict};
@@ -5719,6 +6743,7 @@ mod handshake_hook_tests {
             undrained: undrained.clone(),
             packet_counts: Arc::default(),
             deferred: None,
+            far: None,
         };
         let encoded = play::Serverbound::AcceptTeleportation(play::AcceptTeleportation {
             id: 1,

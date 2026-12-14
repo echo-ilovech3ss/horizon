@@ -1,6 +1,7 @@
 //! Everything that is not UI: GitHub, installs, resource preparation, the game's processes and
 //! updates. The GUI, the CLI and the MCP server all go through this module. Functions here
 //! block; the GUI runs them on threads and reads their messages.
+use crate::i18n::trf;
 use crate::{account, mojang, sources};
 use horizon_platform::{prepare, prepared_files};
 use std::fs;
@@ -9,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+
+mod prepare_store;
+use prepare_store::{prepare_minecraft_dir, OwnerDownload, PrepareMinecraft};
 
 /// Authority for game, launcher and native SDK release reads on this fork.
 pub const REPO: &str = "horizon-rust/horizon";
@@ -58,8 +62,10 @@ pub struct Release {
 pub mod api_fallback;
 mod look_settings;
 mod play_log;
+mod play_step_log;
 mod release_assets;
 mod release_notes;
+pub use play_step_log::{format_play_duration, play_step, PlayStepFailure, PlayStepTimer};
 pub use release_assets::PLATFORMS;
 pub use release_notes::{markdown_to_text, notes_summary};
 
@@ -467,11 +473,16 @@ pub(crate) const CLIENT: &str = if cfg!(windows) {
 };
 
 /// The agent `url` is fetched with: the launcher's own user agent, through the player's proxy when
-/// one is set (`proxy`).
+/// one is set (`proxy`), over https only (plain http only on the loopback, for test fixtures).
 pub(crate) fn agent(url: &str) -> ureq::Agent {
     crate::proxy::agent(
         ureq::AgentBuilder::new()
             .user_agent(&format!("horizon-launcher/{VERSION}"))
+            .https_only(!crate::proxy::loopback(url))
+            // A loopback agent must not follow redirects itself: `https_only` is off for its
+            // plain-http hop, so ureq would follow on to a plain-http remote address unchecked.
+            // `get_unless_missing` follows those hop by hop, judging each with `secure_url`.
+            .redirects(if crate::proxy::loopback(url) { 0 } else { 5 })
             // A connection that goes quiet fails instead of waiting for ever.
             .timeout_connect(std::time::Duration::from_secs(15))
             .timeout_read(std::time::Duration::from_secs(60)),
@@ -496,30 +507,54 @@ pub(crate) fn get(url: &str) -> Result<ureq::Response, String> {
 
 /// [`get`], with `None` when the server answers 404: a file that may not exist (a prebuilt game).
 pub(crate) fn get_unless_missing(url: &str) -> Result<Option<ureq::Response>, String> {
-    let mut request = agent(url).get(url);
-    // CI runners share addresses and hit GitHub's anonymous rate limit; they pass their own token.
-    if let Some(token) = std::env::var("HORIZON_GITHUB_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-    {
-        if url.starts_with("https://api.github.com/") {
-            request = request.set("Authorization", &format!("Bearer {token}"));
+    // Followed hop by hop, each hop judged by `secure_url` before it is asked for: a
+    // loopback-initial agent does not follow redirects itself (see `agent`), and an https
+    // agent's own following is https-only already, so a 3xx reaching here is one of ours to
+    // judge or the end of a chain.
+    let mut current = url.to_owned();
+    for _ in 0..=5 {
+        if !crate::proxy::secure_url(&current) {
+            return Err(trf("{url} must use HTTPS", &[("url", current.as_str())]));
         }
-    }
-    match crate::download_retry::get(&request).map_err(|e| *e) {
-        Ok(response) => Ok(Some(response)),
-        Err(ureq::Error::Status(404, _)) => Ok(None),
-        Err(e) => Err(match e {
-            ureq::Error::Status(code, r)
-                if url.starts_with("https://api.github.com/")
-                    && rate_limited(code, |h| r.header(h).map(str::to_owned)) =>
-            {
-                "GitHub's rate limit was reached. Try again in a few minutes.".into()
+        let mut request = agent(&current).get(&current);
+        // CI runners share addresses and hit GitHub's anonymous rate limit; they pass their own token.
+        if let Some(token) = std::env::var("HORIZON_GITHUB_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty())
+        {
+            if current.starts_with("https://api.github.com/") {
+                request = request.set("Authorization", &format!("Bearer {token}"));
             }
-            ureq::Error::Status(code, _) => format!("{url} answered {code}"),
-            ureq::Error::Transport(t) => format!("No connection: {t}"),
-        }),
+        }
+        let response = match crate::download_retry::get(&request).map_err(|e| *e) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(e) => {
+                return Err(match e {
+                    ureq::Error::Status(code, r)
+                        if current.starts_with("https://api.github.com/")
+                            && rate_limited(code, |h| r.header(h).map(str::to_owned)) =>
+                    {
+                        "GitHub's rate limit was reached. Try again in a few minutes.".into()
+                    }
+                    ureq::Error::Status(code, _) => format!("{current} answered {code}"),
+                    ureq::Error::Transport(t) => format!("No connection: {t}"),
+                });
+            }
+        };
+        if (300..400).contains(&response.status()) {
+            let Some(location) = response.header("Location").map(str::to_owned) else {
+                return Err(format!("{current} answered {}", response.status()));
+            };
+            let Some(target) = crate::proxy::redirect_target(&current, &location) else {
+                return Err(format!("{current} answered {}", response.status()));
+            };
+            current = target;
+            continue;
+        }
+        return Ok(Some(response));
     }
+    Err(format!("{url} redirected too many times"))
 }
 
 /// Whether a status with these headers is GitHub's rate limit: always a 429; a 403 only with
@@ -952,14 +987,14 @@ pub(crate) fn plain(path: PathBuf) -> PathBuf {
 
 /// `path` spelled only in ASCII: what Windows' MinGW-w64 tools can open (they read paths
 /// through ANSI APIs, so a Cyrillic user name in %APPDATA% breaks them, #5189).
-fn ascii(path: &Path) -> bool {
+pub(crate) fn ascii(path: &Path) -> bool {
     path.as_os_str().to_str().is_some_and(str::is_ascii)
 }
 
 /// `path` as Windows' MinGW-w64 tools can take it: [`ascii`], and on Windows without a space.
 /// `windres` hands its include folders to the preprocessor unquoted, so a user name with a space
 /// in %APPDATA% splits there ("cc1.exe: fatal error: v\: No such file or directory").
-fn tool_safe(path: &Path) -> bool {
+pub(crate) fn tool_safe(path: &Path) -> bool {
     ascii(path) && !(cfg!(windows) && path.as_os_str().to_str().is_some_and(|p| p.contains(' ')))
 }
 
@@ -988,8 +1023,9 @@ pub fn build_dir() -> PathBuf {
     real
 }
 
-/// [`build_dir`] when `real` isn't [`tool_safe`]: [`ascii_build_dir`], a real folder of
-/// ProgramData's. Only when it can't be created, the data folder's short (8.3) name.
+/// [`build_dir`] when `real` isn't [`tool_safe`]: [`crate::private_build_dir`], a real folder of
+/// ProgramData's made for this account alone. Only when it can't be made, the data folder's short
+/// (8.3) name, or the data folder itself.
 ///
 /// The short name came first until #6009, and wasn't enough: it is only another spelling of the
 /// same folder, and rustc canonicalizes its own path to find its sysroot, which spells the long,
@@ -998,25 +1034,14 @@ pub fn build_dir() -> PathBuf {
 /// tool resolves it.
 #[cfg(windows)]
 fn windows_build_dir(real: &Path) -> PathBuf {
-    let dir = ascii_build_dir(real, std::env::var_os("ProgramData").map(PathBuf::from));
-    if fs::create_dir_all(&dir).is_ok() {
+    use crate::private_build_dir::{lock_to_this_account, private_build_dir, program_data};
+    let public = program_data(std::env::var_os("ProgramData").map(PathBuf::from));
+    if let Some(dir) = private_build_dir(real, &public, lock_to_this_account) {
         return dir;
     }
-    short_path(real).filter(|p| tool_safe(p)).unwrap_or(dir)
-}
-
-/// The build folder for a data folder `real` whose path isn't [`ascii`]: in `program_data`
-/// (`%ProgramData%`, `C:\ProgramData` when unset, relative or not ASCII), which every user may
-/// create folders in, named for `real` so each user's is their own.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn ascii_build_dir(real: &Path, program_data: Option<PathBuf>) -> PathBuf {
-    use sha2::{Digest, Sha256};
-    let public = program_data
-        .filter(|p| p.is_absolute() && tool_safe(p))
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    let key = Sha256::digest(real.as_os_str().as_encoded_bytes());
-    let key: String = key[..4].iter().map(|b| format!("{b:02x}")).collect();
-    public.join(format!("horizon-launcher-{key}"))
+    short_path(real)
+        .filter(|p| tool_safe(p))
+        .unwrap_or_else(|| real.to_path_buf())
 }
 
 /// `GetShortPathNameW`: `path`'s short (8.3) name, or None on error. A folder with no short
@@ -1382,19 +1407,28 @@ pub(crate) fn remove(tag: &str) -> Result<(), String> {
 
 /// The bytes an installed version takes on disk.
 pub fn disk_use(tag: &str) -> u64 {
+    disk_use_in(&version_dir(tag))
+}
+
+/// The bytes under `dir`, never recursing through a link (`file_type` does not
+/// follow them, as in `worlds::size`): a cyclic link ends the walk instead of
+/// recursing forever, and a link to elsewhere counts its target's length once.
+fn disk_use_in(dir: &Path) -> u64 {
     fn size(dir: &Path) -> u64 {
         fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
+            .map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => size(&e.path()),
+                // `fs::metadata` follows the link (a file link counts its
+                // target); `file_type` above is what stops the recursion.
+                Ok(_) => fs::metadata(e.path()).map_or(0, |m| m.len()),
                 Err(_) => 0,
             })
             .sum()
     }
-    size(&version_dir(tag))
+    size(dir)
 }
 
 /// The Minecraft version a Horizon build targets, from its research-lock.json.
@@ -1814,19 +1848,29 @@ fn reuse_prepared(versions: &Path, tag: &str) -> Option<String> {
 
 /// What an install does once its folder is in place (an imported build's too, `build_import`):
 /// another installed version's resources if it has none, whatever its resources lack, then its
-/// data file.
+/// data file and the game's startup caches.
 pub(crate) fn reuse_prepared_for(tag: &str) {
     let about = crate::native_mods::about(tag);
     let tag = about.as_ref().map_or(tag, |about| about.base.as_str());
     reuse_prepared(&versions_dir(), tag);
     complete_assets(tag);
     forget_prepared();
+    spawn_cache_preparation(tag);
+}
+
+/// On a thread of its own: the version's data file, then the game's startup caches, so a
+/// version supplied with resources pays neither on its first start.
+fn spawn_cache_preparation(tag: &str) {
     let resources = resources(tag);
+    let version = tag.to_owned();
     let spawned = std::thread::Builder::new()
         .name("Prepared data file".into())
         .spawn(move || {
             if let Err(e) = write_data_file(&resources) {
                 eprintln!("{}: not written: {e}", resources.display());
+            }
+            if let Err(e) = prepare_game_caches(&version) {
+                eprintln!("{version}: the startup caches were not written: {e}");
             }
         });
     if let Err(e) = spawned {
@@ -1847,6 +1891,26 @@ fn write_data_file(resources: &Path) -> std::io::Result<()> {
     prepared_files::write_with_readers(resources, readers)
 }
 
+/// Runs the game once without a window (`--warm-cache`) so the snapshots it keeps in the game
+/// folder's `.horizon-cache` exist before the first start, as they do before every later one. The
+/// game reads a snapshot that is still valid for its build and sources and writes only the others,
+/// so an install that changed nothing they depend on costs a load and no more.
+fn prepare_game_caches(tag: &str) -> std::io::Result<()> {
+    if !prepared_at(&resources(tag)) {
+        return Ok(());
+    }
+    let status = client_command(tag)
+        .arg("--warm-cache")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| std::io::Error::other(format!("the game ended with {status}")))
+}
+
 /// `reuse_prepared` for every installed version that is not prepared, oldest first, so a
 /// version prepared this way can serve the next. Launchers before 0.1.4 installed new versions
 /// without it; this catches those up. Returns each (version, where its resources came from).
@@ -1861,6 +1925,11 @@ pub fn reuse_prepared_everywhere() -> Vec<(String, String)> {
         // download of thousands of files is not for the moment the game is waited for.
         refill_own_store(&tag);
         complete_assets(&tag);
+    }
+    // A version this catch-up just supplied with resources gets the same background
+    // data-file and cache preparation as after an install, once its assets are complete.
+    for (tag, _) in &reused {
+        spawn_cache_preparation(tag);
     }
     reused
 }
@@ -1992,7 +2061,9 @@ fn refill_own_store(tag: &str) {
         return;
     };
     let fetch = crate::downloads::install_metadata;
-    if let Err(e) = download_for_owner(&pins, &own, &fetch, &|line| eprintln!("{line}")) {
+    if let Err(e) =
+        download_for_owner(&pins, &own, &fetch, &|line| eprintln!("{line}")).into_result()
+    {
         eprintln!("{tag}: the missing assets were not downloaded: {e}");
     }
 }
@@ -2058,16 +2129,16 @@ fn complete_assets_in(
     }
 }
 
-/// The Minecraft folders whose asset store can hold what a prepared version lacks: the one
-/// chosen in the launcher, the official launcher's (or HORIZON_MINECRAFT_DIR), the folder
-/// other launchers' files are linked into and Horizon's own download, then every launcher's
-/// default folder.
+/// The Minecraft folders whose asset store can hold what a prepared version lacks: Horizon's own
+/// download first, then the one chosen in the launcher, the official launcher's (or
+/// HORIZON_MINECRAFT_DIR), the folder other launchers' files are linked into, then every
+/// launcher's default folder.
 fn minecraft_folders() -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = Settings::load().minecraft_dir.into_iter().collect();
+    let mut folders = vec![data_dir().join("minecraft")];
+    folders.extend(Settings::load().minecraft_dir);
     folders.extend([
         prepare::artifacts::minecraft_dir(None),
         data_dir().join(sources::LINKED),
-        data_dir().join("minecraft"),
     ]);
     folders.extend(
         sources::Folders::current()
@@ -2140,7 +2211,7 @@ fn download_for_owner(
     dir: &Path,
     fetch: sources::Fetch,
     log: &dyn Fn(String),
-) -> Result<(), String> {
+) -> OwnerDownload {
     let mut accounts = account::Accounts::load();
     // Any account that owns the game may download it (`launch`), not only the one that plays.
     let pass = account::launch(
@@ -2152,7 +2223,12 @@ fn download_for_owner(
     if let Err(e) = accounts.save_renewed() {
         log(format!("Horizon: the accounts are not saved: {e}"));
     }
-    download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log)
+    let verified = matches!(pass, Ok(account::Launch { owner: Some(_), .. }));
+    match download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log) {
+        Ok(()) => OwnerDownload::Ok,
+        Err(e) if verified => OwnerDownload::Failed(e),
+        Err(e) => OwnerDownload::Unavailable(e),
+    }
 }
 
 /// Downloads Minecraft `id` (any version on Mojang's list, its version file's sha1 from it) into
@@ -2167,6 +2243,7 @@ pub fn download_version_for_owner(
     let fetch = crate::downloads::install_metadata;
     let pins = sources::Pins::for_version(id, manifest_sha1);
     download_for_owner(&pins, &dir, &fetch, log)
+        .into_result()
         .map_err(|e| e.trim_start_matches("\n  • ").to_string())?;
     Ok(dir)
 }
@@ -2392,34 +2469,6 @@ fn with_java(cmd: &mut Command, home: &Path) {
     }
 }
 
-/// The Minecraft folder a preparation whose game files are imported already reads: the sounds,
-/// the title panorama, the fonts and the languages come from its asset store. It is the one
-/// `resolve` found, linked into the official layout for another launcher's files; without one, the
-/// chosen folder, and the preparation goes without them, saying so. Before, such a preparation
-/// read the chosen folder as it was, which a Prism Launcher or Modrinth App install does not
-/// keep its assets in: the game was silent and its title screen grey.
-fn assets_folder(
-    resolved: Result<sources::Resolved, String>,
-    chosen: &Path,
-    version: &str,
-    log: &dyn Fn(String),
-) -> PathBuf {
-    match resolved {
-        Ok(sources::Resolved::Folder(dir)) => dir,
-        Ok(sources::Resolved::NotFound(..)) => {
-            log(format!(
-                "Minecraft {version}'s assets were not found in any launcher folder: the game \
-                 will be silent and the title screen plain"
-            ));
-            chosen.to_path_buf()
-        }
-        Err(e) => {
-            log(format!("Minecraft {version}'s assets: {e}"));
-            chosen.to_path_buf()
-        }
-    }
-}
-
 /// Why no Minecraft folder could be prepared from, after the download from Mojang failed with
 /// `download` (a line starting with a bullet). Folders that have the game but lack `incomplete` (a
 /// library's file name) get one short sentence, and the window offers the download again
@@ -2444,8 +2493,8 @@ fn incomplete_or_not_found(
 /// Where the preparation takes Minecraft's files from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MinecraftFrom {
-    /// The player's own install (any launcher's); Mojang only when none has the version and an
-    /// account that owns the game is signed in.
+    /// Horizon's own pinned store (downloaded/reused from Mojang) when a signed-in account
+    /// verifiably owns the game; otherwise the player's own install (any launcher's).
     Install,
     /// Mojang, for the signed-in account that owns the game ("Download and prepare").
     Mojang,
@@ -2530,39 +2579,25 @@ pub fn preparer(
         );
         let fetch = crate::downloads::install_metadata;
         let linked = data_dir().join(sources::LINKED);
-        if from == MinecraftFrom::Mojang {
-            // Straight from Mojang (what is already there and whole is kept), for an owner only.
-            download_for_owner(&pins, &own, &fetch, log)
-                .map_err(|e| e.trim_start_matches("\n  • ").to_string())?;
-            own
-        } else {
-            // Reused game files need only the assets: a folder missing libraries still has them.
-            // Otherwise a library this version already imported needn't be in the folder.
-            let imported = prepare::artifacts::Lock::read(&dir).map(|lock| lock.directory);
-            let whole = imported.as_ref().ok().filter(|_| !reused);
-            let resolved = sources::resolve(
-                minecraft,
-                &pins,
-                &known,
-                &linked,
-                whole.map(PathBuf::as_path),
-                &fetch,
-                log,
-            );
-            if reused {
-                assets_folder(resolved, &chosen, &version, log)
-            } else {
-                match resolved? {
-                    sources::Resolved::Folder(dir) => dir,
-                    sources::Resolved::NotFound(checked, incomplete) => {
-                        download_for_owner(&pins, &own, &fetch, log).map_err(|e| {
-                            incomplete_or_not_found(&version, &checked, minecraft, incomplete, &e)
-                        })?;
-                        own
-                    }
-                }
-            }
-        }
+        // Reused game files need only the assets: a folder missing libraries still has them.
+        // Otherwise a library this version already imported needn't be in the folder.
+        let imported = prepare::artifacts::Lock::read(&dir).map(|lock| lock.directory);
+        let whole = imported.as_ref().ok().filter(|_| !reused);
+        prepare_minecraft_dir(
+            &PrepareMinecraft {
+                chosen: minecraft,
+                own: &own,
+                known: &known,
+                linked: &linked,
+                pins: &pins,
+                whole: whole.map(PathBuf::as_path),
+                reused,
+                from,
+            },
+            &fetch,
+            &download_for_owner,
+            log,
+        )?
     };
     let manifest = minecraft
         .join("versions")
@@ -3347,17 +3382,35 @@ pub(crate) fn client_program(tag: &str) -> PathBuf {
     dir.join(CLIENT)
 }
 
-pub fn server_command(tag: &str, folder: &Path) -> Command {
-    let mut cmd = Command::new(version_dir(tag).join(CLIENT));
+pub fn server_command(tag: &str, folder: &Path) -> Result<Command, String> {
+    let program = version_dir(tag).join(CLIENT);
+    let resources = resources(tag);
+    // The program, its resources and the working folder must not be an instance's game
+    // folder (or inside one, through a link): a server there mixes its files with the
+    // player's saves and options.
+    crate::instances::refuse_server_paths(&[folder, &program, &resources])?;
+    let mut cmd = Command::new(program);
     if crate::developer_install::uses_developer(tag) {
         cmd.env("HORIZON_TELEMETRY_URL", "off");
     }
     crate::run_leases::mark(&mut cmd, &version_dir(tag));
-    cmd.current_dir(folder)
-        .arg("--resources")
-        .arg(resources(tag))
+    // A relative home would resolve again against the child's own working directory
+    // (`<folder>/<folder>`), so refuse rather than fall back to the folder as given.
+    let home = std::path::absolute(folder)
+        .map_err(|e| format!("{}: {e}", plain(folder.to_path_buf()).display()))?;
+    cmd.current_dir(folder);
+    // The server's home is its folder, unless the launcher's own `HORIZON_HOME`
+    // already relocates the game data: the child then inherits that instead.
+    if std::env::var_os("HORIZON_HOME")
+        .filter(|home| !home.is_empty())
+        .is_none()
+    {
+        cmd.env("HORIZON_HOME", &home);
+    }
+    cmd.arg("--resources")
+        .arg(resources)
         .args(["--dedicated", "--nogui"]);
-    cmd
+    Ok(cmd)
 }
 
 pub fn eula_agreed(folder: &Path) -> bool {
@@ -3367,6 +3420,12 @@ pub fn eula_agreed(folder: &Path) -> bool {
 
 /// Writes eula.txt as vanilla's server expects it, once the player agreed in the launcher.
 pub fn agree_eula(folder: &Path) -> Result<(), String> {
+    agree_eula_in(folder, &game_home(), &data_dir())
+}
+
+fn agree_eula_in(folder: &Path, game_home: &Path, data: &Path) -> Result<(), String> {
+    // Before the folder is made or anything written in it.
+    crate::instances::refuse_server_path_in(folder, game_home, data)?;
     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let text = "#By changing the setting below to TRUE you are indicating your agreement to our EULA (https://aka.ms/MinecraftEULA).\neula=true\n";
     fs::write(folder.join("eula.txt"), text).map_err(|e| e.to_string())
@@ -3614,12 +3673,6 @@ pub fn need_prepared(tag: &str) -> Result<(), String> {
     ready(tag).map_err(String::from)
 }
 
-/// Says on stderr which step Play is at, one line each: a terminal run shows where it stops when
-/// it never gets to the game (#12179).
-pub fn play_step(step: &str) {
-    eprintln!("Horizon: Play: {step}…");
-}
-
 /// The client's command, once the owner gate lets it start and its resources are prepared. Past
 /// the gate, a sign-in that can't be renewed (no network, expired) still lets the game start,
 /// offline.
@@ -3641,6 +3694,8 @@ pub fn join_friend(cmd: &mut Command, code: &str) -> Result<(), String> {
 
 /// The dedicated server's command in `folder`, once prepared and the EULA is agreed to.
 pub fn server(tag: &str, folder: &Path, accept_eula: bool) -> Result<Command, String> {
+    // Before the folder is made, the EULA written, or anything else touched.
+    crate::instances::refuse_server_path_in(folder, &game_home(), &data_dir())?;
     if let Some(error) = game_architecture_launch_error(tag) {
         return Err(error);
     }
@@ -3651,8 +3706,11 @@ pub fn server(tag: &str, folder: &Path, accept_eula: bool) -> Result<Command, St
     if !eula_agreed(folder) {
         return Err("Running a server needs your agreement to the Minecraft EULA (https://aka.ms/MinecraftEULA). Accept it to continue.".into());
     }
-    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    Ok(server_command(tag, folder))
+    fs::create_dir_all(folder)
+        .map_err(|e| format!("{}: {e}", plain(folder.to_path_buf()).display()))?;
+    let folder = std::path::absolute(folder)
+        .map_err(|e| format!("{}: {e}", plain(folder.to_path_buf()).display()))?;
+    server_command(tag, &folder)
 }
 
 mod release_selection;
@@ -3691,13 +3749,15 @@ impl Logged {
             for msg in rx {
                 match msg {
                     Msg::Line(_, line) => {
-                        let mut log = l.lock().unwrap();
+                        let mut log = l.lock().unwrap_or_else(|e| e.into_inner());
                         log.push_back(line);
                         if log.len() > LOG_KEEP {
                             log.pop_front();
                         }
                     }
-                    Msg::Exit(_, result) => *e.lock().unwrap() = Some(result),
+                    Msg::Exit(_, result) => {
+                        *e.lock().unwrap_or_else(|e| e.into_inner()) = Some(result)
+                    }
                     _ => {}
                 }
             }
@@ -3706,11 +3766,11 @@ impl Logged {
     }
 
     pub fn finished(&self) -> Option<Result<(), String>> {
-        self.exit.lock().unwrap().clone()
+        self.exit.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn tail(&self, lines: usize) -> Vec<String> {
-        let log = self.log.lock().unwrap();
+        let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
         log.iter()
             .skip(log.len().saturating_sub(lines))
             .cloned()
@@ -4865,70 +4925,8 @@ pub struct Running {
     pub leases_refused: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Launcher-owned tree-lock primitives and optional Windows runtime state.
-pub struct RuntimeGuard {
-    _leases: Vec<crate::run_leases::Claim>,
-    /// Why the command starts without its leases, for the launch log.
-    pub warning: Option<String>,
-    #[cfg(windows)]
-    _windows: Option<crate::windows_runtime::Guard>,
-}
-
 pub use crate::run_leases::control::startup_cleanup;
-
-pub fn prepare_command(cmd: Command) -> Result<(Command, RuntimeGuard), String> {
-    crate::developer_offline::validate(&cmd)?;
-    let mut warning = None;
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut leases = match crate::run_leases::shared(&cmd) {
-        Ok(leases) => leases,
-        // Leases keep cleanup away from what a running game uses, and only Horizon's own game
-        // runs from what the launcher cleans up: Java Edition starts without them (#18018).
-        // A busy tree is a cleanup that ends soon, and its message says to wait for it.
-        Err(error)
-            if !crate::run_leases::is_horizon(&cmd)
-                && !matches!(error, crate::native_cache::Error::Busy) =>
-        {
-            warning = Some(crate::i18n::trf(
-                "Starting without marking the game's folders as in use: {error}",
-                &[("error", &crate::native_mods::cache_error(error))],
-            ));
-            Vec::new()
-        }
-        Err(error @ crate::native_cache::Error::Io(_)) => {
-            return Err(crate::refusals::unwritable(
-                &crate::native_mods::cache_error(error),
-                cmd.get_current_dir(),
-                &data_dir(),
-            ));
-        }
-        Err(error) => return Err(crate::native_mods::cache_error(error)),
-    };
-    #[cfg(windows)]
-    let cmd = crate::windows_runtime::redirect(cmd);
-    #[cfg(windows)]
-    let guard = crate::windows_runtime::prepare(&cmd).map_err(|e| {
-        crate::i18n::trf(
-            "Could not run {program}: {error}",
-            &[
-                ("program", &cmd.get_program().to_string_lossy()),
-                ("error", &e.to_string()),
-            ],
-        )
-    })?;
-    // The staged copy is a new unit: the game can lease it only once it is registered.
-    #[cfg(windows)]
-    leases.extend(crate::windows_runtime::leases(&cmd).map_err(crate::native_mods::cache_error)?);
-    Ok((
-        cmd,
-        RuntimeGuard {
-            _leases: leases,
-            warning,
-            #[cfg(windows)]
-            _windows: guard,
-        },
-    ))
-}
+pub use play_log::{prepare_command, RuntimeGuard};
 
 /// Spawn a terminal-attached game through the same lifetime protocol as GUI launches.
 pub fn spawn_attached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
@@ -4978,7 +4976,12 @@ pub fn spawn(job: Job, cmd: Command, tx: Sender<Msg>) -> Result<Running, String>
             let _ = r.join();
         }
         let status = loop {
-            if let Some(s) = waited.lock().unwrap().try_wait().transpose() {
+            if let Some(s) = waited
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_wait()
+                .transpose()
+            {
                 break s;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -5014,6 +5017,34 @@ mod java_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn disk_use_does_not_recurse_through_links() {
+        let dir = std::env::temp_dir().join(format!("horizon-disk-use-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.txt"), vec![0u8; 100]).unwrap();
+        fs::write(dir.join("sub/b.txt"), vec![0u8; 50]).unwrap();
+        #[cfg(windows)]
+        let (dir_link, file_link) = (
+            std::os::windows::fs::symlink_dir,
+            std::os::windows::fs::symlink_file,
+        );
+        #[cfg(unix)]
+        let (dir_link, file_link) = (std::os::unix::fs::symlink, std::os::unix::fs::symlink);
+        let mut expected = 150u64;
+        if dir_link(dir.join("sub"), dir.join("dirlink")).is_ok() {
+            expected += fs::metadata(dir.join("sub")).unwrap().len();
+        }
+        if file_link(dir.join("a.txt"), dir.join("filelink")).is_ok() {
+            expected += 100;
+        }
+        if dir_link(dir.clone(), dir.join("cycle")).is_ok() {
+            expected += fs::metadata(&dir).unwrap().len();
+        }
+        assert_eq!(disk_use_in(&dir), expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A releases list as a test writes it, in the shape GitHub's release JSON had: a tag per
     /// `tag_name`, its `name` as the title and each asset's name and size. Drafts were never public.
     pub(crate) fn listed(json: &serde_json::Value) -> horizon_release_sign::dist::Releases {
@@ -5045,6 +5076,53 @@ mod tests {
             links: serde_json::Value::Null,
             bases: vec!["https://dl.example/{tag}/{file}".to_owned()],
         }
+    }
+
+    /// A plain-http address off the loopback is refused before any request: a loader profile
+    /// naming such a repository (for its jars and their `.sha1` files) gets no download.
+    #[test]
+    fn a_plain_http_fetch_off_the_loopback_is_refused() {
+        for url in [
+            "http://maven.fabricmc.net/org/ow2/asm/asm/9.7/asm-9.7.jar",
+            "http://maven.fabricmc.net/org/ow2/asm/asm/9.7/asm-9.7.jar.sha1",
+            "ftp://maven.example/x.jar",
+        ] {
+            let error = get_bytes(url).unwrap_err();
+            assert!(error.contains("HTTPS"), "{url}: {error}");
+        }
+    }
+
+    /// A loopback http address may redirect only to a secure address: a `302` on to a
+    /// plain-http remote host is refused before it is asked for, while a redirect staying
+    /// on the loopback is followed.
+    #[test]
+    fn a_loopback_redirect_is_judged_hop_by_hop() {
+        fn serving(answers: &'static [&'static str]) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/start", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for (n, stream) in listener.incoming().enumerate() {
+                    let Ok(mut stream) = stream else { return };
+                    let _ = stream.read(&mut [0; 4096]);
+                    let answer = answers.get(n).copied().unwrap_or(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+            });
+            url
+        }
+
+        let remote = serving(&[
+            "HTTP/1.1 302 Found\r\nLocation: http://evil.example/x.jar\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
+        let error = get_bytes(&remote).unwrap_err();
+        assert!(error.contains("HTTPS"), "{error}");
+
+        let local = serving(&[
+            "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
+        assert_eq!(get_bytes(&local).unwrap(), b"body");
     }
 
     /// A launcher installs only when its `SHA256SUMS` is the one the list pins and is signed for
@@ -5607,33 +5685,6 @@ mod tests {
         }
     }
 
-    /// [#6009](https://github.com/horizon-rust/horizon/issues/6009): with a Cyrillic user name the
-    /// build folder is a real ASCII folder of ProgramData's (not a short name of the data folder,
-    /// which rustc resolves back to the Cyrillic one), its own for each data folder.
-    #[test]
-    fn a_cyrillic_data_folder_builds_in_an_ascii_folder_of_its_own() {
-        let pavlo = Path::new(r"C:\Users\Кириченко Павло\AppData\Roaming\horizon-launcher");
-        let other = Path::new(r"C:\Users\Олена\AppData\Roaming\horizon-launcher");
-        let public = PathBuf::from(if cfg!(windows) { r"D:\Data" } else { "/data" });
-        let dir = ascii_build_dir(pavlo, Some(public.clone()));
-        assert!(ascii(&dir), "{}", dir.display());
-        assert_eq!(dir.parent(), Some(public.as_path()));
-        let name = dir.file_name().unwrap().to_str().unwrap();
-        assert!(
-            name.starts_with("horizon-launcher-") && name.len() == 25,
-            "{name}"
-        );
-        assert_eq!(dir, ascii_build_dir(pavlo, Some(public.clone())), "stable");
-        assert_ne!(dir, ascii_build_dir(other, Some(public)), "one per user");
-        // %ProgramData% unset, relative or itself not ASCII: C:\ProgramData.
-        let default = PathBuf::from(r"C:\ProgramData");
-        for pd in [None, Some("ProgramData".into()), Some(r"C:\Дані".into())] {
-            let dir = ascii_build_dir(pavlo, pd);
-            assert_eq!(dir.parent(), Some(default.as_path()));
-            assert!(ascii(&dir));
-        }
-    }
-
     /// The launcher downloads Mojang's game files (client jar, libraries, assets) only for an
     /// account the services said owns the game: never without one, and never past the gate by
     /// the developer option (`Settings::dev_offline`), whose pass has no owner.
@@ -5826,7 +5877,7 @@ pub fn {f}("
         let lines = std::cell::RefCell::new(Vec::new());
         let log = |line: String| lines.borrow_mut().push(line);
         let resolved = sources::resolve(&instance, &pins, &[], &linked, None, &fetch, &log);
-        let folder = assets_folder(resolved, &instance, "26.3", &log);
+        let folder = prepare_store::assets_folder(resolved, &instance, "26.3", &log);
         assert_eq!(folder, linked);
         assert!(folder.join("assets/indexes/34.json").is_file());
 
@@ -5834,7 +5885,10 @@ pub fn {f}("
         let empty = dir.join("empty");
         fs::create_dir_all(&empty).unwrap();
         let resolved = sources::resolve(&empty, &pins, &[], &linked, None, &fetch, &log);
-        assert_eq!(assets_folder(resolved, &empty, "26.3", &log), empty);
+        assert_eq!(
+            prepare_store::assets_folder(resolved, &empty, "26.3", &log),
+            empty
+        );
         assert!(lines.borrow().last().unwrap().contains("will be silent"));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -9193,6 +9247,106 @@ pub fn {f}("
             "{error}"
         );
         assert!(error.ends_with(download), "{error}");
+    }
+
+    /// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
+    fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|scope| {
+                let thread = scope.spawn(|| {
+                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    panic!("deliberately poisoned lock");
+                });
+                let _ = thread.join();
+            });
+        }));
+        assert!(lock.lock().is_err(), "the lock is poisoned");
+    }
+
+    #[test]
+    fn a_poisoned_log_and_exit_slots_recover() {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let logged = Logged {
+            running: Running {
+                child: Arc::new(Mutex::new(child)),
+                stdin: None,
+                leases_refused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+            log: Arc::new(Mutex::new(std::collections::VecDeque::from([
+                "one".to_owned()
+            ]))),
+            exit: Arc::new(Mutex::new(Some(Ok(())))),
+        };
+        poison_lock(&logged.log);
+        assert_eq!(logged.tail(10), ["one".to_owned()]);
+        poison_lock(&logged.exit);
+        assert_eq!(logged.finished(), Some(Ok(())));
+        poison_lock(&logged.running.child);
+        assert!(logged
+            .running
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_wait()
+            .is_ok());
+        // Reaped above, so killing it signals nothing.
+        logged.running.kill();
+    }
+
+    #[test]
+    fn agreeing_to_the_eula_never_writes_into_an_instance() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-eula-instance-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (game, data) = (root.join("horizon"), root.join("launcher"));
+        let alpha = game.join("instances/alpha");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::write(alpha.join("options.txt"), "fov:90\n").unwrap();
+        let refused = agree_eula_in(&alpha, &game, &data).unwrap_err();
+        assert!(refused.contains("alpha"), "{refused}");
+        assert!(!alpha.join("eula.txt").exists());
+        assert_eq!(
+            fs::read_to_string(alpha.join("options.txt")).unwrap(),
+            "fov:90\n"
+        );
+        // The default instance's folder itself is refused the same way.
+        let refused = agree_eula_in(&game, &game, &data).unwrap_err();
+        assert!(refused.contains("Horizon"), "{refused}");
+        assert!(!game.join("eula.txt").exists());
+        #[cfg(unix)]
+        {
+            // `missing/../alias`: making `missing` would traverse `..` onto the link and
+            // write into alpha. Refused before anything is created.
+            let safe = root.join("safe");
+            fs::create_dir_all(&safe).unwrap();
+            std::os::unix::fs::symlink(&alpha, safe.join("alias")).unwrap();
+            let via = safe.join("missing/../alias");
+            let refused = agree_eula_in(&via, &game, &data).unwrap_err();
+            assert!(refused.contains("alpha"), "{refused}");
+            assert!(!safe.join("missing").exists());
+            assert!(!alpha.join("eula.txt").exists());
+        }
+        // An ordinary server folder outside the instances still agrees and writes.
+        let server = root.join("servers/mine");
+        agree_eula_in(&server, &game, &data).unwrap();
+        assert!(eula_agreed(&server));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_server_command_refuses_the_game_home_and_builds_elsewhere() {
+        let refused = server_command("nightly", &game_home()).unwrap_err();
+        assert!(refused.contains("Horizon"), "{refused}");
+        let folder =
+            std::env::temp_dir().join(format!("horizon-server-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        assert!(server_command("nightly", &folder).is_ok());
+        let _ = fs::remove_dir_all(&folder);
     }
 }
 

@@ -47,10 +47,7 @@ fn condition_property_defaults_to_false_at_draw_time() {
     models.definitions.insert("mod:tool".into(), definition);
     Arc::make_mut(&mut models.prototypes).insert(
         "mod:tool".into(),
-        BTreeMap::from([(
-            "minecraft:item_model".into(),
-            Value::String("mod:tool".into()),
-        )]),
+        serde_json::json!({"minecraft:item_model": "mod:tool"}),
     );
     let context = Context {
         display: DisplayContext::Gui,

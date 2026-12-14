@@ -42,8 +42,15 @@ impl Game<'_> {
             return;
         }
         let previous = self.entity_initialization.active.replace(holder);
-        self.native_entity_constructing(holder, kind);
+        // A listener that panics unwinds through here: the holder it was told about stops
+        // being the active one either way, so later attachment access is not misrouted.
+        let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.native_entity_constructing(holder, kind);
+        }));
         self.entity_initialization.active = previous;
+        if let Err(panic) = told {
+            std::panic::resume_unwind(panic);
+        }
         // Listener stores skip binding while their holder is being constructed.
         // A resident part has no separate join callback, so finish its binding
         // here even when construction was triggered by an inspection.
@@ -161,6 +168,11 @@ pub(super) struct TransferredEntityState {
 }
 
 impl TransferredEntityState {
+    /// Whether `entity_set_saved(_, false)` kept this entity out of world saves.
+    pub(in crate::game) fn is_unsaved(&self) -> bool {
+        self.unsaved
+    }
+
     /// Move the single accepted-hit owner onto a reconstructed living body.
     pub(in crate::game) fn restore_mob(&mut self, mob: &mut horizon_client::mobs::Mob) {
         if mob.health > 0.0 {

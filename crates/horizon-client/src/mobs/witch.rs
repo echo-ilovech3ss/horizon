@@ -239,10 +239,26 @@ fn witch_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     // when the witch is not silent.
     witch_sound(m, cx.events, "entity.witch.throw");
 }
+/// `Witch.isDrinkingPotion`: `DATA_USING_ITEM`, her own synched entry after
+/// `Raider.IS_CELEBRATING`. The drink's countdown lives in `using_item`
+/// (`Witch.usingTime`), but a drink is never a `LivingEntity` item use, so
+/// the entry above -- not the living flags -- carries it to clients.
+pub fn is_drinking(m: &Mob) -> bool {
+    m.species() == Species::Witch && m.extra.flag
+}
+
+/// `Witch.setUsingItem`: a client's drinking flag from `DATA_USING_ITEM`.
+/// It never starts a generic item use: `using_item` stays as it was.
+pub fn set_drinking(m: &mut Mob, drinking: bool) {
+    if m.species() == Species::Witch {
+        m.extra.flag = drinking;
+    }
+}
+
 /// The movement speed of a witch with `SPEED_MODIFIER_DRINKING` (-0.25,
 /// `ADD_VALUE`) while it drinks: it stands still for the 32 ticks.
 pub fn speed(m: &Mob, base: f64) -> f64 {
-    if m.species() == Species::Witch && m.extra.flag {
+    if is_drinking(m) {
         (base - 0.25).max(0.0)
     } else {
         base
@@ -312,7 +328,12 @@ fn drink(m: &mut Mob, context: &LoopContext, cx_events: &mut Vec<MobEvent>, targ
     {
         Some("minecraft:water_breathing")
     } else if m.random.next_float() < 0.15
-        && (m.fire_ticks > 0 || m.last_damage.is_some_and(|(d, _)| d.is_fire()))
+        && (m.fire_ticks > 0
+            || m.last_damage.is_some_and(|(d, t)| {
+                // `LivingEntity.getLastDamageSource` is null once the damage
+                // is more than 40 ticks old.
+                d.is_fire() && i64::from(m.age) - t <= 40
+            }))
         && !m.has_effect("minecraft:fire_resistance")
     {
         Some("minecraft:fire_resistance")
@@ -480,6 +501,42 @@ mod tests {
         assert!(events.is_empty());
         let mut untouched = LegacyRandom::new(11);
         assert_eq!(quiet.random.next_float(), untouched.next_float());
+    }
+
+    /// Whether a witch that is neither on fire nor in water starts drinking
+    /// fire resistance within 500 ticks, given fire damage stamped `stamp`
+    /// at age `age` (nothing else can start a drink: full health, no target).
+    fn drinks_fire_resistance(age: u32, stamp: i64) -> bool {
+        let context = crate::test_resources::server_loop_context();
+        let mut m = witch();
+        m.random.set_seed(3);
+        m.age = age;
+        m.health = m.attrs.max_health;
+        m.last_damage = Some((
+            crate::mobs::Damage::of(crate::mobs::DamageKind::OnFire),
+            stamp,
+        ));
+        let mut events = Vec::new();
+        for _ in 0..500 {
+            drink(&mut m, context, &mut events, false);
+            if m.extra.flag {
+                return m
+                    .extra
+                    .main_hand_stack()
+                    .is_some_and(|s| s.potion() == Some("minecraft:fire_resistance"));
+            }
+        }
+        false
+    }
+
+    /// `LivingEntity.getLastDamageSource` is null once
+    /// `gameTime - lastDamageStamp > 40`, so `Witch.aiStep` reaches for fire
+    /// resistance over fire damage 40 ticks old but not over damage 41 ticks
+    /// old when the witch is no longer on fire.
+    #[test]
+    fn a_witch_forgets_fire_damage_after_forty_ticks() {
+        assert!(drinks_fire_resistance(40, 0), "40 ticks old still counts");
+        assert!(!drinks_fire_resistance(41, 0), "41 ticks old is forgotten");
     }
 
     /// `Witch.aiStep`: the tick a drink ends emits one `GameEvent.DRINK` at the

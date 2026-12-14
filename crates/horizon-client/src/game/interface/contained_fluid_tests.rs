@@ -7,7 +7,6 @@ use horizon_assets::item_model::{
 use mod_api::{
     ClientHost, ContainedFluidEvent, FluidKey, Hooks, ItemPart, Registrar, RegistrationContext,
 };
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// A canister's model: a bucket's base, the held fluid through the bucket's fluid mask, and
@@ -112,10 +111,7 @@ fn drawn_with(game: &crate::game::Game<'_>, item: &str, model: &str) -> Vec<Laye
     );
     Arc::make_mut(&mut models.prototypes).insert(
         item.into(),
-        BTreeMap::from([(
-            "minecraft:item_model".into(),
-            serde_json::Value::String(item.into()),
-        )]),
+        serde_json::json!({"minecraft:item_model": item}),
     );
     let context = Context {
         display: DisplayContext::Gui,

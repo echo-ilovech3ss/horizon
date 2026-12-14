@@ -92,13 +92,13 @@ impl Game<'_> {
     /// server, never a client), and only while a mod listens
     /// (`native_entity_tick_listened`). Its list is kept between ticks.
     pub(super) fn native_tick_round(&mut self) -> TickRound {
-        let server = self.serving.is_some() || self.options.dedicated.is_some();
+        let server = self.is_logical_server();
         let mut listened = false;
         if server {
             self.native_entity_tick_listened(&mut listened);
         }
         let listening = server && listened;
-        let sections = self.is_logical_server() && self.entity_section_scope().is_some();
+        let sections = server && self.entity_section_scope().is_some();
         let each_any = listening && mod_api::__private::entity_tick_each_any();
         let each_all = each_any && mod_api::__private::entity_tick_each_all();
         TickRound {
@@ -278,7 +278,8 @@ mod tests {
         .into();
         mod_api::testing::with_parts_scope(|| {
             mod_platform::testing::with_mods(mods.clone(), || {
-                let mut game = crate::game::native_machines::tests::server_game();
+                let mut resources = None;
+                let mut game = crate::game::native_machines::tests::server_game(&mut resources);
                 // The rounds run only on an authoritative server.
                 game.options.dedicated = Some(Vec::new());
                 install_parts(&mods).unwrap();
@@ -379,7 +380,8 @@ mod tests {
         .into();
         mod_api::testing::with_parts_scope(|| {
             mod_platform::testing::with_mods(mods.clone(), || {
-                let mut game = crate::game::native_machines::tests::server_game();
+                let mut resources = None;
+                let mut game = crate::game::native_machines::tests::server_game(&mut resources);
                 // The rounds run only on an authoritative server.
                 game.options.dedicated = Some(Vec::new());
                 install_parts(&mods).unwrap();

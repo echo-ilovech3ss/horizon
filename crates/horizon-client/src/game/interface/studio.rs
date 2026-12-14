@@ -106,6 +106,7 @@ impl Game<'_> {
             || self.lan_acting.is_some()
             || self.player.is_none()
             || self.screen_over_playing()
+            || self.dialog_open()
             || self.remote_loading();
         if let Some(open) = studio_screen_opens(self.screen, blocked) {
             return open;
@@ -122,6 +123,10 @@ impl Game<'_> {
     pub(super) fn close_studio_screen(&mut self) {
         if self.screen == Screen::Studio {
             self.screen = Screen::Playing;
+            if !self.dialog_open() {
+                self.audio.resume();
+                self.sound_paused = self.pause;
+            }
             self.capture(true);
         }
     }

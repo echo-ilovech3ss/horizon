@@ -10,6 +10,7 @@ use horizon_assets::item_model::{
     Components, ComponentsView, DisplayContext, FluidAppearance, GlobalPos, ItemEnv, LevelState,
     OwnerState, StackView,
 };
+use horizon_client::gfx::native_entity::EntityKind;
 use horizon_client::{
     block_entity_render::{diffuse_lights, vertex_light},
     cit::{Hand as CitHand, Kind as CitKind},
@@ -504,7 +505,7 @@ impl Game<'_> {
         if let (Some((slot, ticks)), Some(stack)) = (self.using, stack)
             && self.stack_in(slot) == Some(stack)
         {
-            let view = item_render::stack_view(stack);
+            let view = item_render::stack_view_shared(stack);
             let mut duration = use_duration(self.pack.item_renderer.models.components_view(&view));
             self.native_use_duration(stack, &mut duration);
             owner.using_this_item = true;
@@ -594,7 +595,7 @@ impl Game<'_> {
                     .glint(stack, hand, max_damage, self.has_foil(stack)),
             )
         });
-        let stack_view = item_render::stack_view(stack);
+        let stack_view = item_render::stack_view_shared(stack);
         let env = self.item_env();
         let mut state = self.with_item_level(|level| {
             renderer.resolve_with_rule_into(
@@ -637,6 +638,10 @@ impl Game<'_> {
         if stack.count == 0 || &*stack.item == "minecraft:air" {
             return;
         }
+        // `GuiGraphicsExtractor.item`'s catch details, in force while this
+        // draws: a panic's report (read by the crash hook at panic time)
+        // names the item being rendered.
+        let _crash = ItemCrashGuard::new(stack, self.has_foil(stack));
         let renderer = &self.pack.item_renderer;
         if let Some(cached) = renderer.resolve_static_stack(stack, DisplayContext::Gui) {
             item_render::gui::draw(
@@ -1090,6 +1095,12 @@ impl Game<'_> {
                 }
                 continue;
             }
+            // Past every `continue`: a skipped item's mark would name the next run's start. A
+            // pickup's flying item is a particle, which keeps Horizon's lighting.
+            if entity {
+                self.mark_material(entity_start, &item.stack.item, EntityKind::Item);
+            }
+            let posed = self.posed_vertices();
             let outline = self.thing_outline(item.id, "minecraft:item");
             // Posed on the GPU when every layer can be, its silhouette too when it glows.
             let skinned = skinning
@@ -1110,6 +1121,9 @@ impl Game<'_> {
                 self.finish_entity_occlusion(culling, item, out, entity_start);
             } else {
                 self.cull_skinned(out, entity_start, skinned);
+            }
+            if entity {
+                self.lit_item(entity_start..out.len(), posed);
             }
             if let Some(owned) = dynamic_state {
                 scratch_layers = owned.layers;
@@ -1137,6 +1151,61 @@ fn dropped_item_cull_box(position: glam::DVec3, camera: glam::DVec3) -> (glam::V
 /// light raised to what it glows with in HDR output.
 fn item_hdr_light(state: &ItemRenderState, light: u32) -> u32 {
     item_hdr_light_level(state.hdr_light, light)
+}
+
+/// `GuiGraphicsExtractor.item`'s catch category ("Item being rendered"):
+/// the detail keys its `setDetail` calls use.
+const ITEM_CRASH_KEYS: [&str; 3] = ["Item Type", "Item Components", "Item Foil"];
+
+/// Those three details of `stack` (`ItemStack.getItem` / `getComponents` /
+/// `hasFoil`, with `foil` the game's answer for `hasFoil`).
+fn item_crash_details(stack: &ItemStack, foil: bool) -> [(&'static str, String); 3] {
+    [
+        ("Item Type", stack.item.to_string()),
+        // Vanilla's `DataComponentMap.toString`: `{}` when default.
+        (
+            "Item Components",
+            stack.extra.as_ref().map_or_else(
+                || "{}".to_string(),
+                |extra| format!("{extra:?}"),
+            ),
+        ),
+        ("Item Foil", foil.to_string()),
+    ]
+}
+
+/// [`item_crash_details`] as crash details for one item draw: set on entry
+/// (the report is built at panic time, before any unwind), the values they
+/// replace restored on exit, unwind included.
+struct ItemCrashGuard {
+    previous: [Option<String>; 3],
+}
+
+impl ItemCrashGuard {
+    fn new(stack: &ItemStack, foil: bool) -> Self {
+        let current = mod_api::content::crash::details();
+        let previous = ITEM_CRASH_KEYS.map(|key| {
+            current
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.clone())
+        });
+        for (key, value) in item_crash_details(stack, foil) {
+            mod_api::content::crash::set_detail(key, value);
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for ItemCrashGuard {
+    fn drop(&mut self) {
+        for (key, previous) in ITEM_CRASH_KEYS.iter().zip(self.previous.iter()) {
+            match previous {
+                Some(value) => mod_api::content::crash::set_detail(key, value.clone()),
+                None => mod_api::content::crash::clear_detail(key),
+            }
+        }
+    }
 }
 
 fn item_hdr_light_level(hdr_light: u8, light: u32) -> u32 {
@@ -1579,5 +1648,58 @@ mod tests {
         assert_eq!(use_duration(ComponentsView::of(&bow)), 72_000);
         // Anything else is not used at all.
         assert_eq!(use_duration(ComponentsView::of(&Components::new())), 0);
+    }
+
+    /// `GuiGraphicsExtractor.item`'s catch details: in force while the
+    /// item draws (so a panic's report names it), restored after, a panic
+    /// included.
+    #[test]
+    fn item_crash_guard_names_the_item_while_it_draws_and_restores_after() {
+        // `mod_api` here is the vocab alias: its crash writes go nowhere
+        // until the platform backend is installed, which entering a mod
+        // call through the platform does (once, process-wide).
+        let _call = mod_platform::content::crash::enter_native_mod(
+            mod_platform::content::crash::ModCall {
+                id: "example:item-draw",
+                hook: "test",
+                part: None,
+            },
+        );
+        let stack = ItemStack::new("minecraft:diamond", 5);
+        assert_eq!(
+            item_crash_details(&stack, true),
+            [
+                ("Item Type", "minecraft:diamond".to_string()),
+                ("Item Components", "{}".to_string()),
+                ("Item Foil", "true".to_string()),
+            ]
+        );
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ItemCrashGuard::new(&stack, true);
+            let mut present: Vec<_> = mod_api::content::crash::details()
+                .into_iter()
+                .filter(|(key, _)| ITEM_CRASH_KEYS.contains(key))
+                .collect();
+            present.sort();
+            let mut expected = item_crash_details(&stack, true).to_vec();
+            expected.sort();
+            assert_eq!(present, expected);
+            panic!("item draw panic");
+        }));
+        // The presence assertion above must not be what panicked: only the
+        // deliberate panic counts (without a crash backend the details are
+        // empty and the assertion is the one that would fire).
+        let payload = panicked.expect_err("the draw panicked");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert_eq!(message, "item draw panic");
+        let left: Vec<_> = mod_api::content::crash::details()
+            .into_iter()
+            .filter(|(key, _)| ITEM_CRASH_KEYS.contains(key))
+            .collect();
+        assert!(left.is_empty(), "restored after the draw: {left:?}");
     }
 }

@@ -44,7 +44,20 @@ fn broadcast_to_player(v: &Viewer, p: &Probe) -> bool {
 /// every player) and in a chunk the client has. `held` remembers for
 /// each of the tick's chunks whether the client has it (0: not looked up
 /// yet, 1: no, 2: yes), so each chunk is looked up once per client.
-pub(super) fn sees(v: &Viewer, p: &Probe, chunks: &[(i32, i32)], held: &mut [u8]) -> bool {
+#[inline]
+pub(super) fn sees(
+    v: &Viewer,
+    p: &Probe,
+    chunks: &[(i32, i32)],
+    held: &mut [u8],
+    touched: Option<&mut Vec<usize>>,
+) -> bool {
+    // `ChunkMap.addEntity` never registers a range-0 type, so no client
+    // pairs with it at any distance (a marker never reaches `sees`'s
+    // distance test, which 0 would pass only exactly on top of it).
+    if p.never {
+        return false;
+    }
     let near = match v.sources {
         None => {
             let range = f64::from(p.range.min(v.view_distance * 16));
@@ -58,11 +71,15 @@ pub(super) fn sees(v: &Viewer, p: &Probe, chunks: &[(i32, i32)], held: &mut [u8]
         ),
     };
     near && broadcast_to_player(v, p) && !v.tracker.hidden.contains(&p.uuid) && {
-        let held = &mut held[p.chunk as usize];
-        if *held == 0 {
-            *held = 1 + u8::from(v.chunks.contains(&chunks[p.chunk as usize]));
+        let idx = p.chunk as usize;
+        let slot = &mut held[idx];
+        if *slot == 0 {
+            *slot = 1 + u8::from(v.chunks.contains(&chunks[idx]));
+            if let Some(touched) = touched {
+                touched.push(idx);
+            }
         }
-        *held == 2
+        *slot == 2
     }
 }
 
@@ -148,7 +165,9 @@ impl Cells {
             for &i in members {
                 let p = &probes[i as usize];
                 rmin = rmin.min(p.range);
-                plain &= !p.spectator && !p.watching && p.hidden.is_none();
+                // A never-paired entity keeps its cell from being met whole:
+                // `skip` would flag it tracked without a `sees` check.
+                plain &= !p.spectator && !p.watching && p.hidden.is_none() && !p.never;
                 changed |= is_moved[i as usize];
                 sum = sum.wrapping_add(mix(p.id));
             }

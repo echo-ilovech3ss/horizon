@@ -23,7 +23,9 @@ impl Game<'_> {
             return false;
         }
         // `SmithingScreen.containerTick`: the icons of the empty slots follow the template.
-        let (now, partial) = (self.visual_ticks(), self.clock.camera_fraction() as f32);
+        // `CyclingSlotBackground.extractRenderState`'s `a` is the screen's
+        // `getGameTimeDeltaTicks`, not the camera residual.
+        let (now, delta_ticks) = (self.visual_ticks(), self.clock.game_time_delta_ticks());
         if let Some(s) = self.station.as_mut().filter(|s| s.kind == Kind::Smithing) {
             let template = s.inputs[0].as_ref().map(|t| t.item.clone());
             let (base, base_len, additions, additions_len) =
@@ -449,7 +451,7 @@ impl Game<'_> {
                             continue;
                         }
                         let (sx, sy) = kind.input_pos(i);
-                        for (icon, alpha) in cycling.shown(partial) {
+                        for (icon, alpha) in cycling.shown(delta_ticks) {
                             batch.sprite_scaled(
                                 atlas,
                                 &format!("gui/sprites/container/slot/{icon}"),

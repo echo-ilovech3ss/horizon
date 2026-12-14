@@ -34,7 +34,7 @@
 //!
 //! Whoever the players are (the local player, LAN guests, a dedicated
 //! server's players), they count the same.
-use crate::fast_hash::FxHashMap;
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
 mod field;
@@ -123,7 +123,20 @@ impl ViewedTicket {
 /// `(min_x, min_z, max_x, max_z)` that holds every chunk that can random tick,
 /// so a scan of the residents need not ask each one of them.
 #[derive(Clone, Default)]
-pub struct Levels(Option<Arc<Map>>, Option<(i32, i32, i32, i32)>);
+pub struct Levels(
+    Option<Arc<Map>>,
+    Option<(i32, i32, i32, i32)>,
+    Option<Arc<Paused>>,
+);
+
+/// Chunks that do not tick whatever their level, by section (`1 << shift` chunks a side): a region of a level
+/// ticked by regions keeps its sections next to another region's still until the two merge, so a block update
+/// never reaches a chunk only the other holds (docs/hosting.md). They stay loaded at their level.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Paused {
+    pub shift: i32,
+    pub sections: FxHashSet<(i32, i32)>,
+}
 
 /// The levels by chunk: a grid over the tickets' bounding box while it is
 /// small (players near each other, the usual case), sparse 16×16 tiles otherwise.
@@ -206,8 +219,15 @@ impl Map {
     /// Appends to `out` every chunk where random ticks run (`Levels::random_ticking`), ascending
     /// by `(x, z)`: the grid by a counting sort on x (its cells come z first), the tiles by x
     /// across each run of tiles in a column. Nothing is hashed per chunk and nothing is sorted by
-    /// comparison. False, and `out` untouched, for a grid that wraps past the `i32` range.
-    fn push_random_ticking(&self, out: &mut Vec<(i32, i32)>) -> bool {
+    /// comparison. `bounds` clips the grid to the chunks a ticket can make random tick; the grid
+    /// keeps `SLACK` chunks of room around the tickets so moving them does not rebuild it, and
+    /// only the bounds can hold a ticking chunk. False, and `out` untouched, for a grid that
+    /// wraps past the `i32` range.
+    fn push_random_ticking(
+        &self,
+        out: &mut Vec<(i32, i32)>,
+        bounds: Option<(i32, i32, i32, i32)>,
+    ) -> bool {
         let ticks = |&(loading, sim): &(u8, u8)| loading <= BLOCK_TICKING && sim <= ENTITY_TICKING;
         match self {
             Self::Grid {
@@ -222,19 +242,28 @@ impl Map {
                 {
                     return false;
                 }
-                let w = *width as usize;
+                let (x1, z1) = (x0 + *width as i32 - 1, z0 + *depth as i32 - 1);
+                let (bx0, bz0, bx1, bz1) = bounds.unwrap_or((*x0, *z0, x1, z1));
+                let (cx0, cz0) = ((*x0).max(bx0), (*z0).max(bz0));
+                let (cx1, cz1) = (x1.min(bx1), z1.min(bz1));
+                if cx0 > cx1 || cz0 > cz1 {
+                    return true;
+                }
+                let w = (cx1 - cx0 + 1) as usize;
+                let h = (cz1 - cz0 + 1) as usize;
+                let grid_width = *width as usize;
+                let column_start = (cx0 - *x0) as usize;
+                let row_start = (cz0 - *z0) as usize;
                 let mut at = vec![0usize; w + 1];
                 // The cell's column is a running counter, not `i % w`: an integer divide per
                 // cell, twice a tick, was 15% of an idle level's tick for a grid of a few hundred
                 // cells. `dz` wraps with it, so the row is a counter too where it was `i / w`.
-                let mut dx = 0;
-                for cell in cells {
-                    if ticks(cell) {
-                        at[dx + 1] += 1;
-                    }
-                    dx += 1;
-                    if dx == w {
-                        dx = 0;
+                for dz in 0..h {
+                    let row = (row_start + dz) * grid_width + column_start;
+                    for dx in 0..w {
+                        if ticks(&cells[row + dx]) {
+                            at[dx + 1] += 1;
+                        }
                     }
                 }
                 for dx in 0..w {
@@ -242,16 +271,13 @@ impl Map {
                 }
                 let start = out.len();
                 out.resize(start + at[w], (0, 0));
-                let (mut dx, mut dz) = (0, 0);
-                for cell in cells {
-                    if ticks(cell) {
-                        out[start + at[dx]] = (x0 + dx as i32, z0 + dz);
-                        at[dx] += 1;
-                    }
-                    dx += 1;
-                    if dx == w {
-                        dx = 0;
-                        dz += 1;
+                for dx in 0..w {
+                    let column = column_start + dx;
+                    for dz in 0..h {
+                        if ticks(&cells[(row_start + dz) * grid_width + column]) {
+                            out[start + at[dx]] = (cx0 + dx as i32, cz0 + dz as i32);
+                            at[dx] += 1;
+                        }
                     }
                 }
                 true
@@ -453,7 +479,17 @@ impl Tiled {
 impl Levels {
     /// Chunk coordinates.
     fn get(&self, x: i32, z: i32) -> Option<(u8, u8)> {
-        Some(self.0.as_ref()?.get(x, z))
+        let (loading, simulation) = self.0.as_ref()?.get(x, z);
+        if self.paused(x, z) {
+            return Some((loading, UNLOADED));
+        }
+        Some((loading, simulation))
+    }
+    /// Whether chunk `(x, z)` is kept still ([`Paused`]).
+    fn paused(&self, x: i32, z: i32) -> bool {
+        self.2
+            .as_ref()
+            .is_some_and(|p| p.sections.contains(&(x >> p.shift, z >> p.shift)))
     }
     /// `DistanceManager.inEntityTickingRange`, in an entity-ticking chunk:
     /// where entities tick.
@@ -482,9 +518,23 @@ impl Levels {
     /// and says so. False (`out` untouched) with no tickets, where it holds everywhere, or for a
     /// map this cannot enumerate: the caller scans its own chunks then.
     pub fn random_ticking_sorted(&self, out: &mut Vec<(i32, i32)>) -> bool {
-        self.0
+        let start = out.len();
+        let listed = self
+            .0
             .as_ref()
-            .is_some_and(|map| map.push_random_ticking(out))
+            .is_some_and(|map| map.push_random_ticking(out, self.1));
+        if listed && self.2.is_some() {
+            let mut k = start;
+            for i in start..out.len() {
+                let (x, z) = out[i];
+                if !self.paused(x, z) {
+                    out[k] = (x, z);
+                    k += 1;
+                }
+            }
+            out.truncate(k);
+        }
+        listed
     }
     /// The box that holds every chunk `random_ticking` can answer for, or
     /// `None` with no tickets at all, where it ticks everywhere. A box whose
@@ -527,7 +577,7 @@ pub struct PortalTicket {
 /// another chunk, a forced chunk or a portal ticket coming or going): only the
 /// chunks whose levels change are touched. A distance changing, the tickets
 /// starting or stopping (`None`), or a listener coming or going rebuilds them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ChunkTickets {
     sources: Option<Sources>,
     levels: Levels,
@@ -542,6 +592,8 @@ pub struct ChunkTickets {
     /// The level changes since the game last took them, in the order the
     /// updates made them.
     changes: Vec<LevelChange>,
+    /// Sections kept still ([`Paused`]).
+    paused: Option<Arc<Paused>>,
 }
 
 impl ChunkTickets {
@@ -620,11 +672,11 @@ impl ChunkTickets {
                     .fields
                     .fit(None, source_box(s, self.recording))
                     .expect("a map for new tickets");
-                Levels(Some(Arc::new(map)), Some(new_bounds(s)))
+                Levels(Some(Arc::new(map)), Some(new_bounds(s)), None)
             }
             None => {
                 self.fields = field::Propagated::default();
-                Levels(None, None)
+                Levels(None, None, None)
             }
         };
         if emit {
@@ -671,6 +723,13 @@ impl ChunkTickets {
         std::mem::take(&mut self.changes)
     }
     pub fn levels(&self) -> Levels {
+        let mut levels = self.levels.clone();
+        levels.2.clone_from(&self.paused);
+        levels
+    }
+    /// The levels as the tickets alone give them, with no section kept still ([`Paused`]): where chunks would
+    /// tick, for the code that decides which sections a region needs.
+    pub fn levels_unpaused(&self) -> Levels {
         self.levels.clone()
     }
     /// The last propagated loading level, with the FULL ring even when no listener is
@@ -730,6 +789,13 @@ impl ChunkTickets {
             .filter(|area| distance(area.center) <= area.radius as u32)
         {
             visit("viewed", area.level(0).0);
+        }
+    }
+    /// Keeps the chunks of these sections still ([`Paused`]); `None` or an empty set ticks them all again.
+    pub fn set_paused(&mut self, paused: Option<Paused>) {
+        let paused = paused.filter(|p| !p.sections.is_empty());
+        if self.paused.as_deref() != paused.as_ref() {
+            self.paused = paused.map(Arc::new);
         }
     }
     /// A level's tickets as `TicketStorage.activateAllDeactivatedTickets`
@@ -1150,8 +1216,8 @@ mod tests {
                         view_distance: view,
                         simulation_distance: sim,
                     };
-                    let a = Levels(Some(Arc::new(compute(&s, false))), random_bounds(&s));
-                    let b = Levels(Some(Arc::new(compute(&s, true))), random_bounds(&s));
+                    let a = Levels(Some(Arc::new(compute(&s, false))), random_bounds(&s), None);
+                    let b = Levels(Some(Arc::new(compute(&s, true))), random_bounds(&s), None);
                     assert_eq!(a.random_tick_bounds(), b.random_tick_bounds());
                     for z in -36..=60 {
                         for x in -36..=60 {

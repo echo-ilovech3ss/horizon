@@ -2,6 +2,8 @@
 //! (a Bluetooth report can take milliseconds), so the game only hands over what the pad should
 //! do.
 use crate::dualshock;
+#[cfg(not(target_os = "ios"))]
+use crate::retry::{RETRY_INTERVAL, RetryBudget};
 #[cfg(windows)]
 use crate::xbox::wgi;
 use crate::xbox::{Motors, Target};
@@ -577,9 +579,13 @@ pub struct Link {
 }
 
 impl Link {
-    /// Start the thread and look for the pad `target` names.
+    /// Start the thread and look for the pad `target` names. Where the output is turned off
+    /// ([`crate::output_allowed`]) no thread starts and the Link stays closed.
     #[cfg(not(target_os = "ios"))]
     pub fn start(target: Target) -> Link {
+        if !crate::output_allowed() {
+            return Link::closed();
+        }
         let (tx, rx) = mpsc::channel();
         let open = Arc::new(AtomicU8::new(0));
         let shown = open.clone();
@@ -598,6 +604,11 @@ impl Link {
     /// No output on iOS: hidapi has no backend there. The Link never opens.
     #[cfg(target_os = "ios")]
     pub fn start(_target: Target) -> Link {
+        Link::closed()
+    }
+
+    /// A Link with no thread: it never opens a pad, and what it is told goes nowhere.
+    fn closed() -> Link {
         Link {
             tx: None,
             open: Arc::new(AtomicU8::new(0)),
@@ -668,6 +679,7 @@ struct Writer {
     /// The DualShock 4 lightbar's colour, once the game set one: every report carries it, and a
     /// pad that comes back gets it again.
     light: Option<[u8; 3]>,
+    retry_budget: RetryBudget,
     scans_left: u32,
     next_scan: Instant,
 }
@@ -698,6 +710,7 @@ impl Writer {
             step_end: None,
             sent: None,
             light: None,
+            retry_budget: RetryBudget::default(),
             scans_left: 1,
             next_scan: Instant::now(),
         }
@@ -728,6 +741,7 @@ impl Writer {
                 }
                 Ok(Message::Light(colour)) => self.set_light(colour),
                 Ok(Message::Scan) => {
+                    self.retry_budget.reset();
                     // A pad that was unplugged while idle is found again by a write that fails;
                     // a hidapi zero-timeout read is not a liveness check on Windows (its overlapped
                     // read reports ERROR_BUSY instead of "no report yet"), so keep the handle and
@@ -751,7 +765,7 @@ impl Writer {
 
     fn scan(&mut self) {
         self.scans_left -= 1;
-        self.next_scan = Instant::now() + Duration::from_secs(1);
+        self.next_scan = Instant::now() + RETRY_INTERVAL;
         let api = match self.api.as_mut() {
             Some(api) => api.refresh_devices().map(|()| &*api),
             None => HidApi::new().map(|api| &*self.api.insert(api)),
@@ -769,6 +783,7 @@ impl Writer {
                 self.open
                     .store(1 + pad.transport() as u8, Ordering::Relaxed);
                 self.pad = Some(Box::new(pad));
+                self.retry_budget.opened(Instant::now());
                 self.sent = None;
                 self.scans_left = 0;
                 self.flush();
@@ -841,15 +856,23 @@ impl Writer {
     }
     /// Drop a handle that hidapi failed on, and look for the pad again: one that slept or was
     /// unplugged may come back. Nothing is written through the old handle. The scan waits a second
-    /// like every other one: a pad that refuses every report would otherwise be opened, written to
-    /// and dropped thousands of times a second.
+    /// like every other one. Repeated rapid failures stop recovery until a connection change.
     fn lost(&mut self, why: &str) {
         log::info!("Xbox output closed: {why}");
         self.pad = None;
         self.sent = None;
         self.open.store(0, Ordering::Relaxed);
-        self.scans_left = SCAN_TRIES;
-        self.next_scan = Instant::now() + Duration::from_secs(1);
+        let now = Instant::now();
+        if let Some(next_scan) = self.retry_budget.reopen_at(now, RETRY_INTERVAL) {
+            self.scans_left = SCAN_TRIES;
+            self.next_scan = next_scan;
+        } else {
+            self.scans_left = 0;
+            log::warn!(
+                "Horizon: the pad opens for output and fails at once; \
+                 it is left alone until a controller comes or goes"
+            );
+        }
     }
 }
 

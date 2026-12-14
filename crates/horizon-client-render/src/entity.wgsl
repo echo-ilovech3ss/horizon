@@ -39,8 +39,17 @@ struct Globals {
     // mirrored (its screen runs right to left), else 1; y the clip-space depth its clip plane's
     // entities come forward (`fs_entity_clipped`), 0 without one; z 1 with a clip plane.
     world_view: vec4<f32>,
+    // The world warp (gfx/world_warp.rs `WorldWarp::uniform`): [0].x 1 with one, [1] its
+    // parameters.
+    world_warp: array<vec4<f32>, 2>,
 }
 @group(0) @binding(0) var<uniform> globals: Globals;
+// The world warp (gfx/world_warp.rs, `Globals.world_warp`): the bend a mod gives every
+// camera-relative world position before the projection. Without one the position comes
+// back as it is.
+fn world_warp_point(p: vec3<f32>) -> vec3<f32> {
+    return horizon_warp(p, globals.world_warp);
+}
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
 @group(0) @binding(3) var lightmap: texture_2d<f32>;
@@ -122,8 +131,14 @@ fn native_colored_light(pos: vec3<f32>) -> vec3<f32> {
 }
 fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     overlay: u32, color: vec4<f32>, light: vec4<u32>, normal: vec4<f32>) -> Out {
+    return world_vertex(true, position, uv, overlay, color, light, normal);
+}
+// `bent`: whether the world warp moves the vertex. The sky box and celestial bodies (`vs_sky`)
+// sit at infinity and stay flat; clouds, lightning and everything else in the world bend.
+fn world_vertex(bent: bool, position: vec3<f32>, uv: vec2<f32>,
+    overlay: u32, color: vec4<f32>, light: vec4<u32>, normal: vec4<f32>) -> Out {
     var out: Out;
-    out.clip = globals.view_proj * vec4(position, 1.0);
+    out.clip = globals.view_proj * vec4(select(position, world_warp_point(position), bent), 1.0);
     out.proj = vec4(out.clip.xy * 0.5 + out.clip.w * 0.5, out.clip.zw);
     out.uv = uv;
     let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
@@ -167,6 +182,15 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>,
     @location(5) normal: vec4<f32>, @location(6) glint_uv: vec2<f32>) -> Out {
     var out = entity_vertex(position, uv, overlay & 0xffffu, color, light, normal);
+    out.glint_uv = glint_uv;
+    out.tier = (overlay >> 16u) & 0xffu;
+    return out;
+}
+// The sky box and celestial bodies: `vs_entity`, unbent by the world warp.
+@vertex fn vs_sky(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
+    @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>,
+    @location(5) normal: vec4<f32>, @location(6) glint_uv: vec2<f32>) -> Out {
+    var out = world_vertex(false, position, uv, overlay & 0xffffu, color, light, normal);
     out.glint_uv = glint_uv;
     out.tier = (overlay >> 16u) & 0xffu;
     return out;
@@ -332,7 +356,15 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
         // clouds.fsh: alpha fades out towards the cloud fog end.
         return vec4(color.rgb, color.a * (1.0 - linear_fog(in.fog_distance.x, 0.0, globals.fog_ends.y)));
     }
-    if color.a < 0.1 || (in.cull != 0u && !front) { discard; }
+    // entity.fsh/item.fsh's ALPHA_CUTOUT tests the texel before the tint multiplies in,
+    // so a tint with alpha 0 (a bare-RGB dye default, #22148) never discards a cutout
+    // quad. Text (35, 39, 40), crumbling (11, 12), the portals (9, 10, whose colour
+    // above forced alpha 1) and translucent particles (15) keep the multiplied test
+    // their own shaders use (text.fsh/particle.fsh test color.a after the tint).
+    let cutout_alpha = select(texel.a, color.a,
+        in.overlay == 35u || in.overlay == 39u || in.overlay == 40u || in.overlay == 15u
+            || in.overlay == 11u || in.overlay == 12u || in.overlay == 9u || in.overlay == 10u);
+    if cutout_alpha < 0.1 || (in.cull != 0u && !front) { discard; }
     // entity.fsh calculateFinalColor: the overlay (hurt red, TNT white) over the
     // lit texture, then the lightmap, then the glint and fog.
     color = vec4(mix(in.overlay_color.rgb, color.rgb, in.overlay_color.a), color.a);
@@ -400,8 +432,9 @@ fn celestial_color(in: Out) -> vec4<f32> {
     }
     let color = textureSample(atlas, atlas_sampler, in.uv) * in.color * in.light_color;
     if in.overlay == 45u {
-        // A Polytone custom particle drawn additively: the fog over its colour, as vanilla's
-        // particle.fsh, under the additive blend (no alpha cutout: its faint texels add up).
+        // An additive particle (mod `ParticleBlend::Additive` or Polytone `additive_translucent`):
+        // the fog over its colour, as vanilla's particle.fsh, under the additive blend (no alpha
+        // cutout: its faint texels add up).
         let f = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
                     linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w));
         return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);

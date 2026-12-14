@@ -1,5 +1,5 @@
 //! Vanilla 26.3's CubeMapTexture and CubeMap, separate from the pixel-filtered GUI atlas.
-use crate::{Result, hud::decode_bytes};
+use crate::{Result, hud::decode_cache::decode_cached};
 use glam::Mat4;
 use horizon_assets::resource_source::ResourceSource;
 use std::sync::{Arc, Mutex};
@@ -99,7 +99,7 @@ fn decode_faces(files: &[Vec<u8>]) -> Result<(u32, Vec<u8>)> {
     let decoded: Vec<_> = std::thread::scope(|scope| {
         let threads: Vec<_> = files
             .iter()
-            .map(|file| scope.spawn(|| decode_bytes(file).map_err(|e| e.to_string())))
+            .map(|file| scope.spawn(|| decode_cached(file).map_err(|e| e.to_string())))
             .collect();
         threads
             .into_iter()
@@ -143,7 +143,7 @@ fn load_face(
             .read(&name)
             .map_err(|e| e.to_string())
             .and_then(|file| {
-                let image = decode_bytes(&file).map_err(|e| e.to_string())?;
+                let image = decode_cached(&file).map_err(|e| e.to_string())?;
                 Ok((file, image))
             });
         match read {

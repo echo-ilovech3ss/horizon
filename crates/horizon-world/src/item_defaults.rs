@@ -141,15 +141,12 @@ pub fn native_modify_default_components(
     crate::native_load_hooks::modify_default_components(context, item, components);
 }
 
-type Prototypes = BTreeMap<String, BTreeMap<String, Value>>;
-
 /// One owning load's published defaults and metadata, shared across loader workers.
 pub struct ItemData {
     root: PathBuf,
     context: LoadContext,
     defaults: ItemDefaults,
     description_ids: BTreeMap<String, String>,
-    prototypes: Result<Arc<Prototypes>, Arc<serde_json::Error>>,
 }
 
 impl ItemData {
@@ -169,22 +166,11 @@ impl ItemData {
             })
             .collect();
         defaults.apply_native(&context);
-        let prototypes = defaults
-            .entries()
-            .iter()
-            .map(|(item, components)| {
-                serde_json::from_value(components.clone())
-                    .map(|components| (item.clone(), components))
-            })
-            .collect::<serde_json::Result<Prototypes>>()
-            .map(Arc::new)
-            .map_err(Arc::new);
         Ok(Self {
             root: root.to_owned(),
             context,
             defaults,
             description_ids,
-            prototypes,
         })
     }
 
@@ -205,18 +191,25 @@ impl ItemData {
         &self.context
     }
 
-    /// Borrow the canonical table; conversion errors retain their renderer-load timing.
-    pub fn prototypes(&self) -> io::Result<&Arc<Prototypes>> {
-        self.prototypes
-            .as_ref()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, Arc::clone(error)))
+    /// Renderers borrow the post-hook JSON itself. Validate at the same
+    /// boundary as before, including for a server without model definitions.
+    pub fn prototypes(&self) -> io::Result<&Arc<Defaults>> {
+        for (id, value) in self.defaults.entries() {
+            if !value.is_object() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{id}: component prototype is not an object"),
+                ));
+            }
+        }
+        Ok(&self.defaults.entries)
     }
 }
 
 /// One resource generation's default components. The owning loader applies
 /// native changes before publishing this; consumers only borrow its entries.
 pub struct ItemDefaults {
-    entries: BTreeMap<String, Value>,
+    entries: Arc<Defaults>,
     generation: u64,
 }
 
@@ -232,7 +225,7 @@ impl ItemDefaults {
 
     /// Apply the registration-time event before the snapshot is shared.
     pub(crate) fn apply_native(&mut self, context: &LoadContext) {
-        for (item, components) in &mut self.entries {
+        for (item, components) in Arc::make_mut(&mut self.entries) {
             let Value::Object(components) = components else {
                 continue;
             };
@@ -275,7 +268,7 @@ pub fn read(root: &Path) -> io::Result<ItemDefaults> {
         }
     }
     Ok(ItemDefaults {
-        entries,
+        entries: Arc::new(entries),
         generation: next_generation(),
     })
 }
