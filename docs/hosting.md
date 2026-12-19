@@ -700,7 +700,8 @@ To let a container host or panel backend reach the API without a reverse proxy, 
 ```toml
 [api]
 bind = "0.0.0.0:8131"
-token = "b0t-0nly-2f9c41a7d8e35b60"
+# Generate a unique random secret before exposing the listener.
+token = "<generate-a-unique-random-token>"
 tls = true
 # Optional PKCS12 keystore (relative to the server folder). Leave empty to generate
 # and reuse a self-signed certificate in .horizon/api-keystore.p12.
@@ -710,7 +711,9 @@ tls_keystore_password = ""   # HORIZON_API_TLS_KEYSTORE_PASSWORD overrides this
 
 With `tls = true`, `api.bind` accepts any address (`0.0.0.0` included), the SHA-256 certificate fingerprint
 is logged and written to `.horizon/api.json` beside `address` and `token` (with `"tls": true`) so clients
-can pin it, and plain HTTP requests receive no HTTP reply. The token and `Host` rules stay the same; a
+can pin it, and plain HTTP requests receive no HTTP reply. When calling the API with TLS enabled, use
+`https://` instead of `http://` and verify the server certificate against your CA or pin the SHA-256
+`fingerprint` from `.horizon/api.json` (`horizon-server` CLI commands do this automatically). The token and `Host` rules stay the same; a
 `0.0.0.0` bind already accepts any `IP:port` `Host` matching the bind's port. The API can't change
 `[engine]`, `[panel]`, `[api]` or `[discord]`, nor turn on RCON or another remote console.
 

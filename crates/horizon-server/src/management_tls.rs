@@ -149,7 +149,7 @@ pub fn client_config_pinned(sha256_hex: &str) -> Result<Arc<rustls::ClientConfig
 
 fn parse_fingerprint(text: &str) -> Result<[u8; 32], String> {
     let hex: String = text.chars().filter(|c| *c != ':').collect();
-    if hex.len() != 64 {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("invalid TLS SHA-256 fingerprint: {text:?}"));
     }
     let mut out = [0u8; 32];
@@ -264,5 +264,12 @@ mod tests {
             "Supplied keystore is not a file or does not exist: 'nope.p12'"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_fingerprint_rejects_non_ascii_without_panicking() {
+        let malformed = format!("a\u{20AC}{}", "0".repeat(60));
+        assert_eq!(malformed.len(), 64);
+        assert!(parse_fingerprint(&malformed).is_err());
     }
 }

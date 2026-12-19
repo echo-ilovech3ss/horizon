@@ -741,6 +741,17 @@ fn load_tls_with_env(
     } else {
         let p12 = dir.join(GENERATED_KEYSTORE);
         let pw_file = dir.join(GENERATED_KEYSTORE_PASSWORD);
+        let present = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        if present(&p12) && !p12.is_file() {
+            return Err(format!(
+                "{GENERATED_KEYSTORE} exists but is not a regular file"
+            ));
+        }
+        if present(&pw_file) && !pw_file.is_file() {
+            return Err(format!(
+                "{GENERATED_KEYSTORE_PASSWORD} exists but is not a regular file"
+            ));
+        }
         if p12.is_file() && pw_file.is_file() {
             let pw = std::fs::read_to_string(&pw_file)
                 .map_err(|e| format!("{GENERATED_KEYSTORE_PASSWORD}: {e}"))?;
