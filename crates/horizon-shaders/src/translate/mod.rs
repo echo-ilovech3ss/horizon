@@ -31,6 +31,7 @@ mod anonymous_structs;
 mod array_constructors;
 mod atomic_vectors;
 mod buffer_bools;
+mod buffer_offsets;
 mod defaults;
 mod geometry;
 mod image_parameters;
@@ -373,6 +374,12 @@ fn translate(
     } else {
         GBUFFERS_MATRICES.to_owned()
     };
+    let ((vertex_offsets, vertex_offset_errors), (fragment_offsets, fragment_offset_errors)) = (
+        buffer_offsets::rewrite(vertex),
+        buffer_offsets::rewrite(fragment),
+    );
+    let vertex = vertex_offsets.as_ref().unwrap_or(vertex);
+    let fragment = fragment_offsets.as_ref().unwrap_or(fragment);
     let (vertex_flat, fragment_flat) = (
         reachability::prepare(vertex),
         reachability::prepare(fragment),
@@ -424,6 +431,8 @@ fn translate(
         .errors
         .drain(..)
         .chain(f.errors.drain(..))
+        .chain(vertex_offset_errors)
+        .chain(fragment_offset_errors)
         .chain(vertex_bool_errors)
         .chain(fragment_bool_errors)
         .collect();
@@ -910,12 +919,15 @@ pub(crate) fn translate_compute_dispatch(
         ..compute.clone()
     });
     let compute = named.as_ref().unwrap_or(compute);
+    let (offset_rewritten, offset_errors) = buffer_offsets::rewrite(compute);
+    let compute = offset_rewritten.as_ref().unwrap_or(compute);
     let split = atomic_vectors::rewrite(compute);
     let compute = split.as_ref().unwrap_or(compute);
     let (bools, bool_errors) = buffer_bools::rewrite(compute);
     let compute = bools.as_ref().unwrap_or(compute);
     let mut c = Stage::scan(compute, ShaderStage::Compute);
     let mut errors = std::mem::take(&mut c.errors);
+    errors.extend(offset_errors);
     errors.extend(bool_errors);
     let mut uniforms: BTreeMap<String, String> = BTreeMap::new();
     for (name, ty, _) in &c.uniforms {
@@ -1154,41 +1166,50 @@ fn work_group_size(code: &str) -> Result<String, String> {
     let sig: Vec<usize> = (0..tokens.len())
         .filter(|&i| scan::significant(&tokens[i]))
         .collect();
-    for (k, &at) in sig.iter().enumerate() {
-        let Some(axis) = axes.iter().position(|a| tokens[at] == *a) else {
-            continue;
-        };
-        if sig.get(k + 1).is_none_or(|&e| tokens[e] != "=") {
-            continue;
-        }
-        // The size's expression runs to the `,` or `)` that ends the qualifier.
-        let mut depth = 0usize;
-        let expr: Vec<usize> = sig[k + 2..]
-            .iter()
-            .copied()
-            .take_while(|&i| match tokens[i].as_str() {
-                "(" => {
-                    depth += 1;
-                    true
-                }
-                ")" if depth > 0 => {
-                    depth -= 1;
-                    true
-                }
-                "," | ")" if depth == 0 => false,
-                _ => true,
-            })
-            .collect();
-        let words: Vec<&str> = expr.iter().map(|&i| tokens[i].as_str()).collect();
-        let size = ConstantSize::eval(&words)
-            .ok_or_else(|| format!("`{}` is not a size Horizon can work out", axes[axis]))?;
-        sizes[axis] = size;
-        // naga takes a number there: the expression becomes its value.
-        if let (Some(&first), Some(&last)) = (expr.first(), expr.last()) {
-            tokens[first] = size.to_string();
-            for t in &mut tokens[first + 1..=last] {
-                t.retain(|c| c == '\n');
+    let mut replacements: Vec<(usize, usize, u32)> = Vec::new();
+    {
+        let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        for (k, &at) in sig.iter().enumerate() {
+            let Some(axis) = axes.iter().position(|a| token_refs[at] == *a) else {
+                continue;
+            };
+            if sig.get(k + 1).is_none_or(|&e| token_refs[e] != "=") {
+                continue;
             }
+            // The size's expression runs to the `,` or `)` that ends the qualifier.
+            let mut depth = 0usize;
+            let expr: Vec<usize> = sig[k + 2..]
+                .iter()
+                .copied()
+                .take_while(|&i| match token_refs[i] {
+                    "(" => {
+                        depth += 1;
+                        true
+                    }
+                    ")" if depth > 0 => {
+                        depth -= 1;
+                        true
+                    }
+                    "," | ")" if depth == 0 => false,
+                    _ => true,
+                })
+                .collect();
+            let words: Vec<&str> = expr.iter().map(|&i| token_refs[i]).collect();
+            let consts = collect_int_consts(&token_refs[..at]);
+            let size = eval_int_const(&words, &consts, true)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| format!("`{}` is not a size Horizon can work out", axes[axis]))?;
+            sizes[axis] = size;
+            if let (Some(&first), Some(&last)) = (expr.first(), expr.last()) {
+                replacements.push((first, last, size));
+            }
+        }
+    }
+    // naga takes a number there: each expression becomes its value.
+    for (first, last, size) in replacements {
+        tokens[first] = size.to_string();
+        for t in &mut tokens[first + 1..=last] {
+            t.retain(|c| c == '\n');
         }
     }
     let value = format!("uvec3({}u, {}u, {}u)", sizes[0], sizes[1], sizes[2]);
@@ -1200,24 +1221,157 @@ fn work_group_size(code: &str) -> Result<String, String> {
     Ok(tokens.concat())
 }
 
-/// A work group size given as an integer constant expression (GLSL 4.60, 4.4 and 4.4.1):
-/// numbers, `+ - * / %`, brackets, `min`, `max` and `gl_MaxComputeWorkGroupSize`, the minimum
-/// GLSL requires (`ivec3(1024, 1024, 64)`, 7.3); the translation knows no device.
-struct ConstantSize<'w> {
-    words: &'w [&'w str],
-    at: usize,
+/// Collect global `const int`/`const uint` scalar initializers visible in `tokens`.
+pub(super) fn collect_int_consts<'a>(tokens: &[&'a str]) -> BTreeMap<&'a str, Vec<&'a str>> {
+    let mut consts = BTreeMap::new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i] {
+            "{" => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            "}" => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ if depth != 0 => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let end = (i..tokens.len())
+            .find(|&j| matches!(tokens[j], ";" | "{"))
+            .unwrap_or(tokens.len());
+        if tokens.get(end) == Some(&";") {
+            let words: Vec<&str> = tokens[i..end]
+                .iter()
+                .copied()
+                .filter(|t| scan::significant(t))
+                .collect();
+            let mut k = 0usize;
+            if words.first() == Some(&"const") {
+                k += 1;
+                while words
+                    .get(k)
+                    .is_some_and(|w| matches!(*w, "highp" | "mediump" | "lowp"))
+                {
+                    k += 1;
+                }
+                if words.get(k).is_some_and(|w| matches!(*w, "int" | "uint")) {
+                    k += 1;
+                    // Split comma-separated declarators at paren depth 0.
+                    let mut start = k;
+                    let mut pdepth = 0usize;
+                    let mut parts = Vec::new();
+                    for (idx, &w) in words.iter().enumerate().skip(k) {
+                        match w {
+                            "(" | "[" => pdepth += 1,
+                            ")" | "]" => pdepth = pdepth.saturating_sub(1),
+                            "," if pdepth == 0 => {
+                                parts.push(&words[start..idx]);
+                                start = idx + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if start < words.len() {
+                        parts.push(&words[start..]);
+                    }
+                    for part in parts {
+                        if let [name, "=", expr @ ..] = part
+                            && scan::is_ident(name)
+                            && !expr.is_empty()
+                        {
+                            consts.insert(*name, expr.to_vec());
+                        }
+                    }
+                }
+            }
+            i = end + 1;
+        } else {
+            i = end;
+        }
+    }
+    consts
 }
 
-impl<'w> ConstantSize<'w> {
-    fn eval(words: &'w [&'w str]) -> Option<u32> {
-        let mut p = Self { words, at: 0 };
-        let v = p.sum()?;
-        (p.at == words.len())
-            .then_some(v)
-            .and_then(|v| u32::try_from(v).ok())
+/// Evaluate a GLSL integer constant expression to a `u32`, resolving named constants from `consts`.
+pub(super) fn eval_int_const<'a>(
+    words: &[&'a str],
+    consts: &BTreeMap<&'a str, Vec<&'a str>>,
+    allow_work_group_max: bool,
+) -> Option<u32> {
+    let mut visiting = Vec::new();
+    let v = ConstantSize::eval_with(words, consts, allow_work_group_max, &mut visiting)?;
+    u32::try_from(v).ok()
+}
+
+/// Parse a decimal, hexadecimal (`0x`), or octal (`0`) GLSL integer literal with optional `u`/`U`.
+fn parse_int_literal(word: &str) -> Option<i64> {
+    let digits = word
+        .strip_suffix('u')
+        .or_else(|| word.strip_suffix('U'))
+        .unwrap_or(word);
+    if digits.is_empty() {
+        return None;
+    }
+    let unsigned = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        if hex.is_empty() {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok()?
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        u64::from_str_radix(digits, 8).ok()?
+    } else {
+        digits.parse::<u64>().ok()?
+    };
+    i64::try_from(unsigned).ok()
+}
+
+/// An integer constant expression (GLSL 4.60, 4.4 and 4.4.1): integer literals (decimal, hex,
+/// octal), named `const int`/`uint` identifiers, `| ^ & << >> + - * / %`, unary `+ - ~`, brackets,
+/// `int()`/`uint()`, `min`, `max`, and optionally `gl_MaxComputeWorkGroupSize` (`ivec3(1024, 1024,
+/// 64)`, the minimum GLSL requires, 7.3).
+struct ConstantSize<'w, 'c> {
+    words: &'w [&'c str],
+    at: usize,
+    consts: &'w BTreeMap<&'c str, Vec<&'c str>>,
+    allow_work_group_max: bool,
+    visiting: &'w mut Vec<&'c str>,
+}
+
+const MAX_CONST_DEPTH: usize = 64;
+
+impl<'w, 'c> ConstantSize<'w, 'c> {
+    fn eval_with(
+        words: &[&'c str],
+        consts: &BTreeMap<&'c str, Vec<&'c str>>,
+        allow_work_group_max: bool,
+        visiting: &mut Vec<&'c str>,
+    ) -> Option<i64> {
+        if visiting.len() >= MAX_CONST_DEPTH {
+            return None;
+        }
+        let mut p = ConstantSize {
+            words,
+            at: 0,
+            consts,
+            allow_work_group_max,
+            visiting,
+        };
+        let v = p.bit_or()?;
+        (p.at == words.len()).then_some(v)
     }
 
-    fn peek(&self) -> Option<&'w str> {
+    fn peek(&self) -> Option<&'c str> {
         self.words.get(self.at).copied()
     }
 
@@ -1225,6 +1379,56 @@ impl<'w> ConstantSize<'w> {
         let found = self.peek() == Some(word);
         self.at += usize::from(found);
         found
+    }
+
+    fn eat_pair(&mut self, a: &str, b: &str) -> bool {
+        if self.words.get(self.at).copied() == Some(a)
+            && self.words.get(self.at + 1).copied() == Some(b)
+        {
+            self.at += 2;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn bit_or(&mut self) -> Option<i64> {
+        let mut v = self.bit_xor()?;
+        while self.eat("|") {
+            v |= self.bit_xor()?;
+        }
+        Some(v)
+    }
+
+    fn bit_xor(&mut self) -> Option<i64> {
+        let mut v = self.bit_and()?;
+        while self.eat("^") {
+            v ^= self.bit_and()?;
+        }
+        Some(v)
+    }
+
+    fn bit_and(&mut self) -> Option<i64> {
+        let mut v = self.shift()?;
+        while self.eat("&") {
+            v &= self.shift()?;
+        }
+        Some(v)
+    }
+
+    fn shift(&mut self) -> Option<i64> {
+        let mut v = self.sum()?;
+        loop {
+            if self.eat_pair("<", "<") {
+                let n = u32::try_from(self.sum()?).ok()?;
+                v = (n < 64).then(|| v.checked_shl(n))??;
+            } else if self.eat_pair(">", ">") {
+                let n = u32::try_from(self.sum()?).ok()?;
+                v = (n < 64).then(|| v.checked_shr(n))??;
+            } else {
+                return Some(v);
+            }
+        }
     }
 
     fn sum(&mut self) -> Option<i64> {
@@ -1262,8 +1466,11 @@ impl<'w> ConstantSize<'w> {
         if self.eat("+") {
             return self.unary();
         }
+        if self.eat("~") {
+            return Some(!self.unary()?);
+        }
         if self.eat("(") {
-            let v = self.sum()?;
+            let v = self.bit_or()?;
             return self.eat(")").then_some(v);
         }
         let word = self.peek()?;
@@ -1273,17 +1480,28 @@ impl<'w> ConstantSize<'w> {
                 if !self.eat("(") {
                     return None;
                 }
-                let a = self.sum()?;
+                let a = self.bit_or()?;
                 if !self.eat(",") {
                     return None;
                 }
-                let b = self.sum()?;
+                let b = self.bit_or()?;
                 if !self.eat(")") {
                     return None;
                 }
                 Some(if word == "min" { a.min(b) } else { a.max(b) })
             }
-            "gl_MaxComputeWorkGroupSize" => {
+            "int" | "uint" if self.eat("(") => {
+                let v = self.bit_or()?;
+                if !self.eat(")") {
+                    return None;
+                }
+                if word == "uint" {
+                    u32::try_from(v).ok().map(i64::from)
+                } else {
+                    Some(v)
+                }
+            }
+            "gl_MaxComputeWorkGroupSize" if self.allow_work_group_max => {
                 if !self.eat(".") {
                     return None;
                 }
@@ -1296,7 +1514,18 @@ impl<'w> ConstantSize<'w> {
                     _ => None,
                 }
             }
-            number => number.trim_end_matches(['u', 'U']).parse().ok(),
+            ident if scan::is_ident(ident) => {
+                let expr = self.consts.get(ident)?;
+                if self.visiting.contains(&ident) {
+                    return None;
+                }
+                self.visiting.push(ident);
+                let result =
+                    Self::eval_with(expr, self.consts, self.allow_work_group_max, self.visiting);
+                self.visiting.pop();
+                result
+            }
+            number => parse_int_literal(number),
         }
     }
 }
@@ -3877,6 +4106,170 @@ in VertexData {{ {member} }} vIn;
             .unwrap_or_else(|e| panic!("{e:?}"));
         let entry = &c.module.entry_points[0];
         assert_eq!(entry.workgroup_size, [256, 1, 1]);
+    }
+
+    #[test]
+    fn a_work_group_size_may_reference_named_constants() {
+        // Exact snippet from issue #25346.
+        let csh = "#version 460\n\
+                   const uint TILE = 8u;\n\
+                   layout(local_size_x = TILE, local_size_y = TILE) in;\n\
+                   layout(std430, binding = 0) buffer Out { uint total; };\n\
+                   void main() {\n\
+                       atomicAdd(total, gl_LocalInvocationIndex);\n\
+                   }\n";
+        let pack = Pack::from_zip_bytes("P.zip", zip(&[("shaders/deferred_a.csh", csh)])).unwrap();
+        let c = translate_compute(&preprocess(&pack, "deferred_a.csh", &Macros::standard()))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(c.module.entry_points[0].workgroup_size, [8, 8, 1]);
+
+        // Chained constants, bitwise/arithmetic expressions, hex/octal literals, and all three axes.
+        let combined = "#version 460\n\
+                        const uint BASE = 4u;\n\
+                        const uint HALF_X = BASE * 2u, Z_LIM = 010u;\n\
+                        layout(local_size_x = min(gl_MaxComputeWorkGroupSize.x, HALF_X << 1), \
+                               local_size_y = (0x10 / BASE) | 0u, \
+                               local_size_z = min(gl_MaxComputeWorkGroupSize.z, Z_LIM)) in;\n\
+                        layout(std430, binding = 0) buffer Out { uint total; };\n\
+                        void main() { total = gl_WorkGroupSize.x + gl_WorkGroupSize.y + gl_WorkGroupSize.z; }\n";
+        let pack =
+            Pack::from_zip_bytes("P.zip", zip(&[("shaders/deferred_a.csh", combined)])).unwrap();
+        let c = translate_compute(&preprocess(&pack, "deferred_a.csh", &Macros::standard()))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(c.module.entry_points[0].workgroup_size, [16, 4, 8]);
+
+        // Error cases: negative, zero, non-integer, cyclic, and forward-referenced constants.
+        let bad_cases = [
+            "const int NEG = -4;\nlayout(local_size_x = NEG) in;\nvoid main() {}",
+            "const uint ZERO = 0u;\nlayout(local_size_x = ZERO) in;\nvoid main() {}",
+            "const float F = 8.0;\nlayout(local_size_x = F) in;\nvoid main() {}",
+            "const int A = B;\nconst int B = A;\nlayout(local_size_x = A) in;\nvoid main() {}",
+            "layout(local_size_x = LATER) in;\nconst uint LATER = 8u;\nvoid main() {}",
+            "void helper() { const int LOCAL = 8; }\nlayout(local_size_x = LOCAL) in;\nvoid main() {}",
+        ];
+        for src in bad_cases {
+            assert_eq!(
+                work_group_size(src),
+                Err("`local_size_x` is not a size Horizon can work out".into()),
+                "case: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn buffer_block_members_keep_explicit_layout_offsets() {
+        // Exact snippet from issue #25346.
+        let csh = "#version 460\n\
+                   layout(local_size_x = 64) in;\n\
+                   layout(std430, binding = 1) buffer Lists {\n\
+                       uint count;\n\
+                       layout(offset = 1024) uint items[];\n\
+                   } lists;\n\
+                   void main() {\n\
+                       lists.items[gl_GlobalInvocationID.x] = atomicAdd(lists.count, 1u);\n\
+                   }\n";
+        let pack = Pack::from_zip_bytes("P.zip", zip(&[("shaders/deferred_a.csh", csh)])).unwrap();
+        let c = translate_compute(&preprocess(&pack, "deferred_a.csh", &Macros::standard()))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let (members, _) = buffer_layout(&c.module, 1);
+        assert_eq!(
+            members,
+            vec![("count".to_owned(), 0), ("items".to_owned(), 1024)]
+        );
+
+        // Multiple offset members, named const offset, combined qualifiers, structs, and no-op offset = cur.
+        let complex = "#version 460\n\
+                       layout(local_size_x = 1) in;\n\
+                       const uint HEADER_END = 64u;\n\
+                       struct Header { uint magic; vec3 dir; };\n\
+                       layout(std430, binding = 2) buffer Data {\n\
+                           layout(offset = 0) Header hdr;\n\
+                           layout(offset = 32) uint tag;\n\
+                           layout(offset = HEADER_END, align = 16) vec4 values[2];\n\
+                           layout(offset = 96) uint tail;\n\
+                       } data;\n\
+                       void main() {\n\
+                           data.tag = data.tail;\n\
+                       }\n";
+        let pack =
+            Pack::from_zip_bytes("P.zip", zip(&[("shaders/deferred_a.csh", complex)])).unwrap();
+        let c = translate_compute(&preprocess(&pack, "deferred_a.csh", &Macros::standard()))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let (members, _) = buffer_layout(&c.module, 2);
+        assert_eq!(
+            members,
+            vec![
+                ("hdr".to_owned(), 0),
+                ("tag".to_owned(), 32),
+                ("values".to_owned(), 64),
+                ("tail".to_owned(), 96),
+            ]
+        );
+
+        // Interoperates with atomic_vectors rewrite and preserves the explicit offset.
+        let with_atomics = "#version 460\n\
+                            layout(local_size_x = 1) in;\n\
+                            layout(std430, binding = 2) buffer Atomics {\n\
+                                uint count;\n\
+                                layout(offset = 128) uvec2 atomic_pair;\n\
+                            } data;\n\
+                            void main() {\n\
+                                atomicAdd(data.atomic_pair.x, 1u);\n\
+                            }\n";
+        let pack = Pack::from_zip_bytes("P.zip", zip(&[("shaders/deferred_a.csh", with_atomics)]))
+            .unwrap();
+        let c = translate_compute(&preprocess(&pack, "deferred_a.csh", &Macros::standard()))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let (members, _) = buffer_layout(&c.module, 2);
+        assert_eq!(
+            members,
+            vec![("count".to_owned(), 0), ("atomic_pair".to_owned(), 128)]
+        );
+
+        // std140 buffer block with explicit offsets, plus bool member rewritten after padding.
+        let std140 = "#version 460\n\
+                      layout(local_size_x = 1) in;\n\
+                      layout(std140, binding = 3) buffer Config {\n\
+                          uint count;\n\
+                          layout(offset = 12) bool enabled;\n\
+                          layout(offset = 1024) vec4 table[2];\n\
+                      } cfg;\n\
+                      void main() {\n\
+                          if (cfg.enabled) { cfg.table[0] = vec4(float(cfg.count)); }\n\
+                      }\n";
+        let pack =
+            Pack::from_zip_bytes("P.zip", zip(&[("shaders/deferred_a.csh", std140)])).unwrap();
+        let c = translate_compute(&preprocess(&pack, "deferred_a.csh", &Macros::standard()))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let (members, _) = buffer_layout(&c.module, 3);
+        assert_eq!(
+            members,
+            vec![
+                ("count".to_owned(), 0),
+                ("enabled".to_owned(), 12),
+                ("table".to_owned(), 1024),
+            ]
+        );
+
+        // Fragment/vertex program path (`translate`) also handles layout(offset = N).
+        let vsh = "#version 460\nvoid main() { gl_Position = vec4(0.0); }\n";
+        let fsh = "#version 460\n\
+                   layout(std430, binding = 1) buffer Out {\n\
+                       uint count;\n\
+                       layout(offset = 1024) uint items[];\n\
+                   } out_buf;\n\
+                   layout(location = 0) out vec4 color;\n\
+                   void main() { color = vec4(float(out_buf.items[0] + out_buf.count)); }\n";
+        let p = program(
+            &[("composite.vsh", vsh), ("composite.fsh", fsh)],
+            Target::Buffers,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let (members, _) = buffer_layout(&p.fragment, 1);
+        assert_eq!(
+            members,
+            vec![("count".to_owned(), 0), ("items".to_owned(), 1024)]
+        );
     }
 
     #[test]
