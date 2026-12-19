@@ -255,9 +255,12 @@ bind = "127.0.0.1:8130"      # this computer only, or a tailnet address (100.x);
 allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
 
 [api]
-bind = ""                    # the control API: a free port on 127.0.0.1, or a fixed one like 127.0.0.1:8131
+bind = ""                    # the control API: a free port on 127.0.0.1, or a fixed one like 127.0.0.1:8131 (any address with tls = true)
 token = ""                   # 16 characters or more; "" a new random one at every start
-allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
+tls = false                  # true: serve HTTPS (PKCS12 keystore below, or a self-signed certificate in .horizon/)
+tls_keystore = ""            # PKCS12 keystore file, relative to the server folder; "" generates a self-signed one
+tls_keystore_password = ""   # its password (HORIZON_API_TLS_KEYSTORE_PASSWORD overrides it)
+allow_public = false         # legacy, ignored (plain HTTP keeps bind on loopback/tailnet)
 ```
 
 The defaults are vanilla 26.3's. Unknown keys and values vanilla would refuse are errors, so a typo stops the
@@ -685,13 +688,31 @@ bind = "127.0.0.1:8131"      # or your tailnet address, 100.x.y.z:8131
 token = "b0t-0nly-2f9c41a7d8e35b60"   # 16 characters or more, no spaces
 ```
 
-The same rules as the panel's hold: only a tailnet or loopback address — the token travels over plain
-HTTP, so no setting (`allow_public` is legacy and ignored) opens the API to a LAN or the internet; use
-Tailscale, SSH forwarding, or a TLS reverse proxy in front of a loopback/tailnet bind. A proxy there
-must likewise forward the backend `Host` as the listener's address and port (`127.0.0.1:8131` here), or
-the API answers `403 wrong Host` even with a valid token; validate the public hostname at the proxy
-and rewrite `Host` to the upstream's. The API can't change `[engine]`, `[panel]`, `[api]` or
-`[discord]`, nor turn on RCON or another remote console.
+The same rules as the panel's hold when TLS is off: only a tailnet or loopback address, because the token
+would otherwise travel over plain HTTP (`allow_public` is legacy and ignored); use Tailscale, SSH
+forwarding, or a TLS reverse proxy in front of a loopback/tailnet bind. A proxy there must likewise forward
+the backend `Host` as the listener's address and port (`127.0.0.1:8131` here), or the API answers
+`403 wrong Host` even with a valid token; validate the public hostname at the proxy and rewrite `Host` to
+the upstream's.
+
+To let a container host or panel backend reach the API without a reverse proxy, turn on TLS:
+
+```toml
+[api]
+bind = "0.0.0.0:8131"
+token = "b0t-0nly-2f9c41a7d8e35b60"
+tls = true
+# Optional PKCS12 keystore (relative to the server folder). Leave empty to generate
+# and reuse a self-signed certificate in .horizon/api-keystore.p12.
+tls_keystore = ""
+tls_keystore_password = ""   # HORIZON_API_TLS_KEYSTORE_PASSWORD overrides this
+```
+
+With `tls = true`, `api.bind` accepts any address (`0.0.0.0` included), the SHA-256 certificate fingerprint
+is logged and written to `.horizon/api.json` beside `address` and `token` (with `"tls": true`) so clients
+can pin it, and plain HTTP requests receive no HTTP reply. The token and `Host` rules stay the same; a
+`0.0.0.0` bind already accepts any `IP:port` `Host` matching the bind's port. The API can't change
+`[engine]`, `[panel]`, `[api]` or `[discord]`, nor turn on RCON or another remote console.
 
 ### Chat in a Discord channel
 

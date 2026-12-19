@@ -79,8 +79,8 @@ fn asset(content_type: &'static str, body: &'static [u8]) -> Response {
     let mut response = Response::text(200, content_type, "")
         .with("Content-Length", body.len().to_string())
         .with("Cache-Control", "public, max-age=86400");
-    response.stream = Some(Box::new(move |mut stream: &std::net::TcpStream| {
-        let _ = std::io::Write::write_all(&mut stream, body);
+    response.stream = Some(Box::new(move |stream| {
+        let _ = std::io::Write::write_all(stream, body);
     }));
     response
 }
