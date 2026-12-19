@@ -70,11 +70,14 @@ curl -s -H "Authorization: Bearer $token" -o world.zip "http://$address/api/v1/b
 ```
 
 With `[api] tls = true`, the listener speaks HTTPS only (plain HTTP gets no reply), so use `https://` and
-verify the certificate. `.horizon/api.json` reports the bound address, so a wildcard bind such as
-`0.0.0.0:8131` or `[::]:8131` shows up there unchanged. The generated certificate names `localhost`,
-`127.0.0.1` and `::1`, plus the explicit IP or hostname in `[api] bind` (never the wildcards). For a local
-call on a wildcard bind, use `127.0.0.1` or `[::1]` with the same port; for a remote call, bind the reachable
-IP or hostname and use that name in the URL. A certificate signed by your own CA works with `--cacert ca.pem`;
+verify the certificate. `[api] bind` takes an IP address and a port, not a hostname. `.horizon/api.json`
+reports the bound address, so a wildcard bind such as `0.0.0.0:8131` or `[::]:8131` shows up there
+unchanged. The generated certificate names `localhost`, `127.0.0.1` and `::1`, plus the explicit IP in
+`[api] bind` (never the wildcards). For a local call on a wildcard bind, use `127.0.0.1` or `[::1]` with the
+same port; for a remote call, bind the reachable IP and dial that IP in the URL. The generated certificate is
+written on the first start only: changing `[api] bind` later keeps the existing certificate, so remove
+`.horizon/api-keystore.p12` and `.horizon/api-keystore-password` to regenerate it, or configure
+`api.tls_keystore`. A certificate signed by your own CA works with `--cacert ca.pem`;
 for the generated self-signed certificate, export it from `.horizon/api-keystore.p12` (alias `horizon`,
 password in `.horizon/api-keystore-password`), compare its SHA-256 fingerprint with `fingerprint` in
 `.horizon/api.json`, and pass the exported certificate to `--cacert`:

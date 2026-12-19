@@ -713,9 +713,12 @@ With `tls = true`, `api.bind` accepts any address (`0.0.0.0` included), the SHA-
 is logged and written to `.horizon/api.json` beside `address` and `token` (with `"tls": true`) so clients
 can pin it, and plain HTTP requests receive no HTTP reply. When calling the API with TLS enabled, use
 `https://` instead of `http://` and verify the server certificate against your CA or pin the SHA-256
-`fingerprint` from `.horizon/api.json` (`horizon-server` CLI commands do this automatically). A wildcard bind
-such as `0.0.0.0:8131` is not a certificate name: locally, dial `127.0.0.1:8131` instead; for a remote call,
-bind the reachable IP or hostname so the generated certificate includes it and use that name in the URL. The
+`fingerprint` from `.horizon/api.json` (`horizon-server` CLI commands do this automatically). `api.bind`
+takes an IP address and port, not a hostname. A wildcard bind such as `0.0.0.0:8131` is not a certificate
+name: locally, dial `127.0.0.1:8131` instead; for a remote call, bind the reachable IP so the generated
+certificate includes it and use that IP in the URL. The certificate is generated once on the first start:
+changing `api.bind` later keeps the old certificate, so delete `.horizon/api-keystore.p12` and
+`.horizon/api-keystore-password` to regenerate it, or configure `api.tls_keystore`. The
 token and `Host` rules stay the same; a
 `0.0.0.0` bind already accepts any `IP:port` `Host` matching the bind's port. The API can't change
 `[engine]`, `[panel]`, `[api]` or `[discord]`, nor turn on RCON or another remote console.
