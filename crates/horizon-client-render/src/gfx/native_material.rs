@@ -37,6 +37,7 @@ fn horizon_material_fogged(color: vec4<f32>, spherical: f32, cylindrical: f32) -
 // alpha cuts the holes; else the texture's own alpha does, as on Horizon's terrain, and the
 // returned alpha is only translucent terrain's opacity.
 override horizon_material_coverage_pack: bool = false;
+override horizon_material_translucent_coverage_pack: bool = false;
 fn horizon_material_covers(in: HorizonMaterialOut, color: vec4<f32>, cutoff: f32) -> bool {
     if horizon_material_coverage_pack {
         return color.a >= cutoff;
@@ -287,13 +288,18 @@ fn horizon_material_solid_sampled(in: HorizonMaterialOut, multisampled: bool) ->
     return HorizonMaterialMsaa(vec4(0.0), vec4(0u), coverage@depth_msaa@);
 }
 @fragment fn horizon_material_fs_translucent(in: HorizonMaterialOut) -> @location(0) vec4<f32> {
-    // Under `coverage = engine` the texture's alpha cuts: before the material, which would shade
-    // the texel for nothing.
-    if !horizon_material_coverage_pack && horizon_terrain_sprite(in.uv, in.layer & 0x7fffu).a < 0.01 {
+    // Under `translucent_coverage = engine` (or `coverage = engine` when unset) the texture's
+    // alpha cuts: before the material, which would shade the texel for nothing.
+    if !horizon_material_translucent_coverage_pack && horizon_terrain_sprite(in.uv, in.layer & 0x7fffu).a < 0.01 {
         discard;
     }
     let color = horizon_material_faded(in, horizon_material_color(in, true));
-    if !horizon_material_covers(in, color, 0.01) { discard; }
+    let covers = select(
+        horizon_terrain_sprite(in.uv, in.layer & 0x7fffu).a >= 0.01,
+        color.a >= 0.01,
+        horizon_material_translucent_coverage_pack,
+    );
+    if !covers { discard; }
     return horizon_material_fogged(color, in.spherical, in.cylindrical);
 }
 ";
@@ -971,6 +977,7 @@ impl NativeMaterial {
         constants: &[(String, f64)],
         fog: bool,
         coverage: horizon_shader_api::Coverage,
+        translucent_coverage: horizon_shader_api::Coverage,
         vertex: bool,
         displaced: Option<&DisplacedShape<'_>>,
         kept: Option<StageReads>,
@@ -980,7 +987,14 @@ impl NativeMaterial {
         let writes_albedo = targets.albedo;
         let linear = frame.linear;
         let build = |source: &str, group: &wgpu::BindGroupLayout| {
-            let flags = (fog, vertex, writes_surface, coverage, targets);
+            let flags = (
+                fog,
+                vertex,
+                writes_surface,
+                coverage,
+                translucent_coverage,
+                targets,
+            );
             let terrain = (shape, displaced, constants);
             Self::pipelines(device, terrain, (stage, source), group, flags, linear)
         };
@@ -1076,10 +1090,11 @@ impl NativeMaterial {
         ),
         (stage, source): (&CheckedStage, &str),
         frame_group: &wgpu::BindGroupLayout,
-        (fog, vertex, writes_surface, coverage, targets): (
+        (fog, vertex, writes_surface, coverage, translucent_coverage, targets): (
             bool,
             bool,
             bool,
+            horizon_shader_api::Coverage,
             horizon_shader_api::Coverage,
             SurfaceTargets,
         ),
@@ -1110,7 +1125,12 @@ impl NativeMaterial {
         constants.extend(sprite_names.into_iter().zip(shape.sprites));
         constants.push(("horizon_material_fog", f64::from(u8::from(fog))));
         let pack = coverage == horizon_shader_api::Coverage::Pack;
+        let translucent_pack = translucent_coverage == horizon_shader_api::Coverage::Pack;
         constants.push(("horizon_material_coverage_pack", f64::from(u8::from(pack))));
+        constants.push((
+            "horizon_material_translucent_coverage_pack",
+            f64::from(u8::from(translucent_pack)),
+        ));
         let [(_, write_light), (_, linear)] =
             super::linear_blend::frame_constants(shape.format, linear);
         constants.push(("horizon_terrain_HDR_WRITE_LIGHT", write_light));

@@ -164,6 +164,8 @@ pub struct Manifest {
     pub primaries: Primaries,
     /// `[material] coverage`.
     pub material_coverage: Coverage,
+    /// `[material] translucent_coverage`: defaults to `material_coverage` when omitted.
+    pub material_translucent_coverage: Coverage,
     /// `[entity] coverage`.
     pub entity_coverage: Coverage,
     /// 0.2, `[entity] surface`: the entity stage gets `set_surface` and writes the post stage's
@@ -559,6 +561,11 @@ pub struct Stage {
     /// `Manifest::material_coverage` and `Manifest::entity_coverage`.
     #[serde(default)]
     pub coverage: Option<String>,
+    /// The material stage only: overrides `coverage` for translucent terrain (`"engine"` or
+    /// `"pack"`), so solid terrain can keep the depth pre-pass while translucent terrain cuts
+    /// its own holes. Defaults to `coverage` when absent.
+    #[serde(default)]
+    pub translucent_coverage: Option<String>,
     /// 0.2, the entity stage only: whether it gets `set_surface` and writes the post stage's
     /// `scene_surface` where an entity shows (false when absent), `Manifest::entity_surface`.
     #[serde(default)]
@@ -1006,6 +1013,20 @@ impl Manifest {
             Some(p) => return Err(err(format!("frame.primaries {p:?}: bt709 or bt2020"))),
         };
         let material_coverage = Coverage::parse(raw.material.as_ref(), "material").map_err(err)?;
+        let material_translucent_coverage = match raw
+            .material
+            .as_ref()
+            .and_then(|s| s.translucent_coverage.as_deref())
+        {
+            None => material_coverage,
+            Some("engine") => Coverage::Engine,
+            Some("pack") => Coverage::Pack,
+            Some(c) => {
+                return Err(err(format!(
+                    "material.translucent_coverage {c:?}: engine or pack"
+                )));
+            }
+        };
         let entity_coverage = Coverage::parse(raw.entity.as_ref(), "entity").map_err(err)?;
         let fog = match raw.frame.as_ref().and_then(|f| f.fog.as_deref()) {
             None | Some("engine") => Fog::Engine,
@@ -1104,6 +1125,21 @@ impl Manifest {
             return Err(err("`entity_maps` is a key of [entity] only".into()));
         }
         let entity_maps = raw.entity.as_ref().and_then(|s| s.entity_maps) == Some(true);
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .chain(&raw.before_world)
+            .any(|s| s.translucent_coverage.is_some())
+        {
+            return Err(err(
+                "`translucent_coverage` is a key of [material] only".into()
+            ));
+        }
         if raw
             .sky
             .iter()
@@ -1748,6 +1784,7 @@ impl Manifest {
             blend,
             primaries,
             material_coverage,
+            material_translucent_coverage,
             entity_coverage,
             entity_surface,
             entity_maps,
