@@ -723,10 +723,20 @@ fn load_tls(
     settings: &horizon_server_launch::config::Api,
     host: &str,
 ) -> Result<management_tls::Tls, String> {
+    load_tls_with_env(dir, settings, host, |var| std::env::var(var).ok())
+}
+
+fn load_tls_with_env(
+    dir: &Path,
+    settings: &horizon_server_launch::config::Api,
+    host: &str,
+    env_var: impl FnOnce(&str) -> Option<String>,
+) -> Result<management_tls::Tls, String> {
     let (keystore, password) = if !settings.tls_keystore.trim().is_empty() {
         (
             settings.tls_keystore.trim().to_owned(),
-            management_tls::password_from(TLS_PASSWORD_VARIABLE, &settings.tls_keystore_password),
+            env_var(TLS_PASSWORD_VARIABLE)
+                .unwrap_or_else(|| settings.tls_keystore_password.clone()),
         )
     } else {
         let p12 = dir.join(GENERATED_KEYSTORE);
@@ -2632,7 +2642,7 @@ mod tests {
         assert_eq!(status, 200);
         drop(_endpoint);
 
-        // Env var overrides a wrong config password (verified in a clean child process).
+        // Env var overrides a wrong config password.
         write_api_config(
             &dir,
             &format!(
@@ -2641,37 +2651,16 @@ mod tests {
         );
         assert!(start(Shared::new(&dir)).is_err());
 
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "api::tests::tls_env_password_child",
-                "--nocapture",
-            ])
-            .env("HORIZON_TEST_API_DIR", &dir)
-            .env("HORIZON_TEST_API_FP", &expected_fp)
-            .env(TLS_PASSWORD_VARIABLE, &keystore_pw)
-            .output()
-            .unwrap();
-        assert!(
-            child.status.success(),
-            "stdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
+        let wrong_cfg = Config::load(&dir).unwrap().api;
+        assert!(load_tls_with_env(&dir, &wrong_cfg, "127.0.0.1", |_| None).is_err());
+        let overridden = load_tls_with_env(&dir, &wrong_cfg, "127.0.0.1", |var| {
+            assert_eq!(var, TLS_PASSWORD_VARIABLE);
+            Some(keystore_pw.clone())
+        })
+        .unwrap();
+        assert_eq!(overridden.fingerprint, expected_fp);
 
-    #[test]
-    fn tls_env_password_child() {
-        let Ok(dir) = std::env::var("HORIZON_TEST_API_DIR") else {
-            return;
-        };
-        let expected_fp = std::env::var("HORIZON_TEST_API_FP").unwrap();
-        let dir = PathBuf::from(dir);
-        let _endpoint = start(Shared::new(&dir)).unwrap();
-        let info: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(ENDPOINT)).unwrap()).unwrap();
-        assert_eq!(info["fingerprint"], expected_fp);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
