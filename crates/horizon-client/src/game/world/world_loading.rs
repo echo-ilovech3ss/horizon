@@ -18,6 +18,8 @@ pub(super) struct WorldRequest {
     owner: Option<(String, u128)>,
     /// Optional dedicated-server salt mixed into placed-feature decoration seeding (`0` = vanilla).
     feature_seed_salt: i64,
+    /// Optional server salt for frontier-safe structure placement (`horizon-structure-seed-salt`).
+    structure_seed_salt: i64,
 }
 
 pub(super) struct PreparedWorld {
@@ -72,7 +74,13 @@ impl WorldRequest {
             rule_registry,
             owner: None,
             feature_seed_salt: 0,
+            structure_seed_salt: 0,
         })
+    }
+
+    pub fn with_structure_seed_salt(mut self, salt: i64) -> Self {
+        self.structure_seed_salt = salt;
+        self
     }
 
     /// The account this world opens under (`IntegratedServer.getSingleplayerProfile`):
@@ -146,6 +154,7 @@ impl WorldRequest {
             rule_registry,
             owner,
             feature_seed_salt,
+            structure_seed_salt,
         } = self;
         let name = name.as_deref();
         horizon_client::biome::Biomes::forget_missing_warnings();
@@ -232,6 +241,7 @@ impl WorldRequest {
         // under the offline profile moves its owner to the account at open — the player
         // file, its `UUID` and level.dat's `singleplayer_uuid`. Its entities follow as
         // their chunks load (`owner_migration`, `entity_nbt::migrate_player_uuid`).
+        let account = owner.as_ref().map(|(_, account)| *account);
         let owner_migration = owner.and_then(|(player, account)| {
             let old = horizon_protocol::crypto::offline_uuid(&player);
             (old != account).then(|| {
@@ -250,6 +260,16 @@ impl WorldRequest {
                 (old, account)
             })
         });
+        // `MinecraftServer.saveAllChunks` names the profile's own file on every save
+        // (`saveDataTag(worldData, getSingleplayerProfile().id())`): a world with no owner
+        // yet (a vanilla server's, a Realms download) belongs to the account too, so the
+        // first autosave writes the account's player file and not a second one for the
+        // placeholder `offline_uuid("Player")`.
+        if let Some(account) = account
+            && level.player_uuid.is_none()
+        {
+            level.player_uuid = Some(horizon_client::lan::playerdata::uuid_ints(account));
+        }
         // CreateWorldScreen's choices, before streaming reads the generator.
         if created && let Some(o) = create {
             level.hardcore = o.hardcore;
@@ -394,6 +414,7 @@ impl WorldRequest {
                 level.seed,
                 feature_seed_salt,
             ),
+            structure_seed_salt,
             &level.enabled_features,
             biomes.clone(),
             None,
@@ -1273,6 +1294,7 @@ pub(super) fn make_streaming(
     dim: Dim,
     shape: horizon_client::chunk::LevelShape,
     seeds: horizon_world::worldgen::decoration::DecorationSeeds,
+    structure_salt: i64,
     enabled_features: &[String],
     biomes: Arc<Biomes>,
     runtime: Option<&super::runtime_levels::Generate>,
@@ -1303,6 +1325,19 @@ pub(super) fn make_streaming(
         save.set_provenance(open.provenance_on());
     }
     let save = Arc::new(save);
+    let configure_seeds = |inner: &VanillaTerrain| -> Result<()> {
+        if feature_seed_salt != 0 {
+            inner.set_feature_seed_salt(feature_seed_salt);
+        }
+        if structure_salt != 0 {
+            inner.set_spread_seed(save.structure_seed_selector(
+                world_root,
+                dim.id(),
+                structure_salt,
+            )?);
+        }
+        Ok(())
+    };
     if dim == Dim::End {
         // Migrate before any chunk reader can cache the old block entities. A side file it
         // can't read stays where it is and costs only its old exits: the End still opens.
@@ -1457,9 +1492,7 @@ pub(super) fn make_streaming(
         .filter(|_| automatic_structures || flat_decorates)
         .cloned()
     {
-        if feature_seed_salt != 0 {
-            inner.set_feature_seed_salt(feature_seed_salt);
-        }
+        configure_seeds(&inner)?;
         if automatic_structures {
             inner.search_rings_behind();
         }
@@ -1541,9 +1574,7 @@ pub(super) fn make_streaming(
                 res.threads(),
             ),
             ModLevel::Staged(mut inner) => {
-                if feature_seed_salt != 0 {
-                    inner.set_feature_seed_salt(feature_seed_salt);
-                }
+                configure_seeds(&inner)?;
                 inner.add_mod_signs(res.facts());
                 register_sea_level(inner.sea_level());
                 let inner = Arc::new(inner);
@@ -1606,9 +1637,7 @@ pub(super) fn make_streaming(
             builtin_generator_id("noise")
         };
         inner.add_mod_signs(res.facts());
-        if feature_seed_salt != 0 {
-            inner.set_feature_seed_salt(feature_seed_salt);
-        }
+        configure_seeds(&inner)?;
         register_sea_level(inner.sea_level());
         let inner = Arc::new(inner);
         // The first mob a fresh chunk generates needs the mob data: read it now,
@@ -1826,6 +1855,7 @@ mod tests {
                 initial_packs: None,
                 rule_registry: registry.clone(),
                 feature_seed_salt: 0,
+                structure_seed_salt: 0,
             };
             assert!(Arc::ptr_eq(
                 request.create.as_ref().unwrap().rules.registry(),
@@ -2253,6 +2283,7 @@ mod tests {
                     initial_packs: None,
                     rule_registry: Level::default().rule_registry,
                     feature_seed_salt: 0,
+                    structure_seed_salt: 0,
                 };
                 game.load_world(request).unwrap();
                 let overworld = game.level("minecraft:overworld").unwrap();
@@ -2342,6 +2373,7 @@ mod tests {
                             initial_packs: None,
                             rule_registry: Level::default().rule_registry,
                             feature_seed_salt: 0,
+                            structure_seed_salt: 0,
                         };
                         game.load_world(request).unwrap();
                         for (dim, preset, id, biome) in REGIONS {
@@ -2459,6 +2491,7 @@ mod tests {
             owner: None,
             rule_registry: Level::default().rule_registry,
             feature_seed_salt: 0,
+            structure_seed_salt: 0,
         };
         let prepared = request
             .prepare(
@@ -2573,6 +2606,7 @@ mod unused_feature_startup_tests {
                 owner: None,
                 rule_registry: Level::default().rule_registry,
                 feature_seed_salt: 0,
+                structure_seed_salt: 0,
             };
             let result = request.prepare(
                 &loaded.resources,
@@ -2690,6 +2724,7 @@ mod unused_feature_preservation_tests {
             owner: None,
             rule_registry: Level::default().rule_registry,
             feature_seed_salt: 0,
+            structure_seed_salt: 0,
         };
         assert!(
             request

@@ -2395,6 +2395,8 @@ struct Game<'a> {
     guest_view_host: Option<([i32; 4], u32)>,
     /// Whether the player currently swapped into the game is connectionless.
     lan_acting_fake: bool,
+    /// Whether the player currently swapped into the game is the hidden virtual operator.
+    lan_acting_virtual_operator: bool,
     /// The acting guest has a delayed destroy standing: `ServerPlayerGameMode.tick` runs that
     /// branch instead of the dig's, so its dig sends no level event 2019 or 2020 this tick.
     lan_dig_events_held: bool,
@@ -6489,6 +6491,7 @@ impl Game<'_> {
             horizon_client::ticket_levels::ChunkTickets::with_saved_portal(
                 self.save.load_portal_tickets(),
             )
+            .with_travel_only_tickets(self.exploits.disable_vanilla_chunk_loaders)
         };
         // The ride the player's file names, once the vehicle is in the world.
         self.pending_vehicle = level.root_vehicle;
@@ -12323,6 +12326,7 @@ impl<'a> Game<'a> {
             lan_acting_entity: None,
             guest_view_host: None,
             lan_acting_fake: false,
+            lan_acting_virtual_operator: false,
             lan_dig_events_held: false,
             fake_action: Default::default(),
             chat_capture: None,

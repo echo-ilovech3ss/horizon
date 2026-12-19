@@ -1466,16 +1466,36 @@ impl SyncData {
     /// same layer to read that recipe or provider as the server does.
     fn sync_convention_tags(resources: &Path, overlay: &horizon_world::loot::PackOverlay) -> bool {
         const NEEDLES: [&[u8]; 3] = [b"\"c:", b"\"#c:", b"neoforge:enchanting_fuels"];
+        // A `\u` escape can spell a name the raw bytes don't show; the tag reader
+        // decodes it, so look at the decoded strings then.
+        fn decoded(value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::String(s) => {
+                    s.starts_with("c:")
+                        || s.starts_with("#c:")
+                        || s.contains("neoforge:enchanting_fuels")
+                }
+                serde_json::Value::Array(a) => a.iter().any(decoded),
+                serde_json::Value::Object(o) => o.values().any(decoded),
+                _ => false,
+            }
+        }
         let names = |bytes: &[u8]| {
             NEEDLES
                 .iter()
                 .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle))
+                || (bytes.windows(2).any(|w| w == b"\\u")
+                    && serde_json::from_slice::<serde_json::Value>(bytes)
+                        .is_ok_and(|v| decoded(&v)))
         };
+        // The built-in `neoforge:enchanting_fuels` holds a `c:` reference too, so a
+        // pack file extending it needs the layer below it.
         !horizon_items::content_namespaces::namespaces(resources).is_empty()
-            || overlay
-                .files
-                .iter()
-                .any(|(key, files)| key.contains("/c:") || files.iter().any(|bytes| names(bytes)))
+            || overlay.files.iter().any(|(key, files)| {
+                key.contains("/c:")
+                    || key == "tags/neoforge:item/enchanting_fuels"
+                    || files.iter().any(|bytes| names(bytes))
+            })
     }
 
     /// `TagNetworkSerialization.serializeTagsToNetwork`: bind each registry
@@ -1670,6 +1690,16 @@ mod tests {
             ["minecraft:sticks", "test:extra"]
         );
 
+        // Nor does a file of another `neoforge:` tag, which holds no convention reference.
+        let files = [(
+            "tags/neoforge:item/custom".to_owned(),
+            vec![br#"{"values":["minecraft:stick"]}"#.to_vec()],
+        )];
+        assert_eq!(
+            sent_names(&horizon_world::loot::PackOverlay::new(&files)),
+            ["minecraft:sticks", "neoforge:custom"]
+        );
+
         // A pack naming a convention tag (in a tag value, a recipe, or as a tag file of
         // its own in `c:`) brings the layer the server resolves it with.
         for (key, json) in [
@@ -1680,6 +1710,13 @@ mod tests {
             ),
             (
                 "tags/c:item/ingots/gold",
+                r#"{"values":["minecraft:stick"]}"#,
+            ),
+            // An escaped name, as the tag reader decodes it.
+            ("tags/test:item/extra", r##"{"values":["#\u0063:ingots"]}"##),
+            // A file extending a built-in `neoforge:` tag, which holds `c:` references.
+            (
+                "tags/neoforge:item/enchanting_fuels",
                 r#"{"values":["minecraft:stick"]}"#,
             ),
         ] {
