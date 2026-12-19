@@ -53,7 +53,7 @@ shared = ["common.wgsl"]   # optional: WGSL put before every stage's file, in or
 
 [sky]                      # each stage is optional, but a pack has at least one
 file = "sky.wgsl"
-clouds = true              # optional: false when the pack draws its own clouds
+clouds = true              # optional: false, an option id (on while non-zero), or { option = "clouds", values = [1] }
 sun = true                 # optional: false when the pack draws its own sun
 moon = true                # optional: false when the pack draws its own moon
 stars = true               # optional: false when the pack draws its own stars
@@ -333,6 +333,10 @@ An overlay showing what each pass draws (F3 already shows what each costs).
 
 ## Changelog
 
+- 2026-12-19: API 0.2 (addition): `[sky] clouds` now also accepts an option id (`clouds = "<option>"`,
+  keeping Minecraft's clouds while the option is non-zero) or a table (`clouds = { option = "<option>", values = [1] }`,
+  keeping them when an `int` or `choice` option matches one of the listed values) (#25321). Boolean `true` and
+  `false` keep their existing behavior, and an option referenced only by `[sky] clouds` needs no `override`.
 - 2026-12-16: API 0.2 (fix): block entities kept on the GPU (chests, signs, banners, shulker boxes and the
   other cached ones) cast into a pack's `shadow_map` like the rest of the entities, in view or not (#24899, step 5 of #14583).
   No WGSL name changes.
