@@ -1284,6 +1284,8 @@ pub(super) struct IntConst<'a> {
     pub(super) is_unsigned: bool,
     pub(super) expr: Vec<&'a str>,
     pub(super) span: (usize, usize),
+    /// Token index of the declared name; initializers only see constants declared before it.
+    pub(super) name_at: usize,
 }
 
 /// Collect global `const int`/`const uint` scalar initializers visible in `tokens`.
@@ -1359,6 +1361,7 @@ pub(super) fn collect_int_consts<'a>(tokens: &[&'a str]) -> BTreeMap<&'a str, In
                                     is_unsigned,
                                     expr: expr_idx.iter().map(|&j| tokens[j]).collect(),
                                     span: (first, last),
+                                    name_at: *name_idx,
                                 },
                             );
                         }
@@ -1450,6 +1453,7 @@ fn eval_int_const_tracking<'a>(
         &mut memo,
         &mut used_max,
         &mut hit_depth_cap,
+        usize::MAX,
     );
     let mut folded = BTreeMap::new();
     if let Some(val) = v.and_then(ConstVal::to_non_negative_u32) {
@@ -1517,11 +1521,14 @@ struct ConstantSize<'w, 'c> {
     memo: &'w mut BTreeMap<&'c str, Option<(ConstVal, bool)>>,
     used_work_group_max: &'w mut bool,
     hit_depth_cap: &'w mut bool,
+    /// Only constants whose declared name sits before this token index may be resolved.
+    visible_before: usize,
 }
 
 const MAX_CONST_DEPTH: usize = 64;
 
 impl<'w, 'c> ConstantSize<'w, 'c> {
+    #[allow(clippy::too_many_arguments)]
     fn eval_with(
         words: &[&'c str],
         consts: &BTreeMap<&'c str, IntConst<'c>>,
@@ -1530,6 +1537,7 @@ impl<'w, 'c> ConstantSize<'w, 'c> {
         memo: &mut BTreeMap<&'c str, Option<(ConstVal, bool)>>,
         used_work_group_max: &mut bool,
         hit_depth_cap: &mut bool,
+        visible_before: usize,
     ) -> Option<ConstVal> {
         if visiting.len() >= MAX_CONST_DEPTH {
             *hit_depth_cap = true;
@@ -1544,6 +1552,7 @@ impl<'w, 'c> ConstantSize<'w, 'c> {
             memo,
             used_work_group_max,
             hit_depth_cap,
+            visible_before,
         };
         let v = p.bit_or()?;
         (p.at == words.len()).then_some(v)
@@ -1747,13 +1756,16 @@ impl<'w, 'c> ConstantSize<'w, 'c> {
                 Some(ConstVal::I32(value))
             }
             ident if scan::is_ident(ident) => {
+                let decl = self.consts.get(ident)?;
+                if decl.name_at >= self.visible_before {
+                    return None;
+                }
                 if let Some(&cached) = self.memo.get(ident) {
                     return cached.map(|(v, used)| {
                         *self.used_work_group_max |= used;
                         v
                     });
                 }
-                let decl = self.consts.get(ident)?;
                 if self.visiting.contains(&ident) {
                     return None;
                 }
@@ -1768,6 +1780,7 @@ impl<'w, 'c> ConstantSize<'w, 'c> {
                     self.memo,
                     &mut child_used,
                     &mut child_depth_cap,
+                    decl.name_at,
                 )
                 .map(|v| (v.to_declared(decl.is_unsigned), child_used));
                 self.visiting.pop();
@@ -4471,6 +4484,38 @@ in VertexData {{ {member} }} vIn;
                 "case: {src}"
             );
         }
+    }
+
+    #[test]
+    fn forward_referenced_named_constants_in_layout_are_rejected() {
+        let err = Err("`local_size_x` is not a size Horizon can work out".into());
+
+        // A named constant whose initializer reads one declared later is a forward reference even
+        // though both declarations precede the layout; it must not be folded.
+        let via_max = "const int A = min(B, 8);\n\
+                       const int B = gl_MaxComputeWorkGroupSize.x;\n\
+                       layout(local_size_x = A) in;\n\
+                       void main() {}";
+        assert_eq!(work_group_size(via_max), err, "case: {via_max}");
+
+        let plain = "const int A = min(B, 8);\n\
+                     const int B = 4;\n\
+                     layout(local_size_x = A) in;\n\
+                     void main() {}";
+        assert_eq!(work_group_size(plain), err, "case: {plain}");
+
+        // Backward references between constants still resolve and fold.
+        let backward = "const int B = gl_MaxComputeWorkGroupSize.x;\n\
+                        const int A = min(B, 8);\n\
+                        layout(local_size_x = A) in;\n\
+                        void main() {}";
+        assert_eq!(
+            work_group_size(backward).as_deref(),
+            Ok("const int B = 1024;\n\
+                const int A = 8;\n\
+                layout(local_size_x = 8) in;\n\
+                void main() {}")
+        );
     }
 
     #[test]
