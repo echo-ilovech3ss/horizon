@@ -182,7 +182,7 @@ pub use native_hooks::{PhantomSpawnResult, Shake, SleepProblem};
 pub use native_mob_draw::{MobRender, PlayerRender};
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc,
@@ -420,6 +420,7 @@ struct GameLevel<'w> {
     facts: &'w BlockFacts,
     collision: &'w BlockCollisionRegistry<'w>,
     events: &'w mut Vec<LevelEvent>,
+    queued_explosions: &'w mut VecDeque<QueuedExplosion>,
     dimension: LevelDimension,
     darken: i32,
     /// The environment of the level's dimension (`SUN_ANGLE`).
@@ -993,6 +994,19 @@ struct QueuedLevelEvent {
     pos: [i32; 3],
     data: i32,
     source: Option<horizon_world::level::LevelEventPlayer>,
+}
+
+/// A blast a level write queued (`LevelWriteHost::explode`): it goes off as
+/// `LevelRef::explode` would set it off when the write's level events play
+/// (`process_level_events`), in the order queued.
+struct QueuedExplosion {
+    level: mod_api::LevelRef,
+    source: Option<mod_api::EntityRef>,
+    center: [f64; 3],
+    radius: f32,
+    fire: bool,
+    interaction: mod_api::ExplosionInteraction,
+    settings: mod_api::ExplosionSettings,
 }
 
 /// Physical and scaled GUI dimensions last reported by `window_resize`.
@@ -1790,6 +1804,9 @@ struct Game<'a> {
     /// The chunks `postprocess_chunks` runs generation's marks on, kept per level.
     postprocess_ready: horizon_client::postprocess_ready::PostprocessReady,
     level_events: Vec<LevelEvent>,
+    /// Blasts level writes queued (`LevelWriteHost::explode`), in the order queued. They
+    /// go off when `process_level_events` plays the writes' events.
+    queued_explosions: VecDeque<QueuedExplosion>,
     /// Falling models by state and selected-model slot list; cleared on pack/atlas replacement.
     falling_vertices: RefCell<FallingVertexCache>,
     /// Scratch for one falling model's slot list, reused across the blocks of a frame.
@@ -2395,6 +2412,8 @@ struct Game<'a> {
     guest_view_host: Option<([i32; 4], u32)>,
     /// Whether the player currently swapped into the game is connectionless.
     lan_acting_fake: bool,
+    /// Whether the player currently swapped into the game is the hidden virtual operator.
+    lan_acting_virtual_operator: bool,
     /// The acting guest has a delayed destroy standing: `ServerPlayerGameMode.tick` runs that
     /// branch instead of the dig's, so its dig sends no level event 2019 or 2020 this tick.
     lan_dig_events_held: bool,
@@ -2455,7 +2474,7 @@ struct Game<'a> {
     ui: chat::UiState,
     combat: combat::CombatTracker,
     /// Each guest's own `CombatTracker`, out of `combat` between turns.
-    guest_combat: std::collections::HashMap<u32, combat::CombatTracker>,
+    guest_combat: horizon_client::fast_hash::FxHashMap<u32, combat::CombatTracker>,
     mount: mounts::MountState,
     stats: stats::Stats,
     score: scoreboard::ScoreState,
@@ -2496,7 +2515,7 @@ struct Game<'a> {
     block_entity_tick_shapes: Option<Box<block_entity_tick_shapes::Scope>>,
     wasm_dispatch_failures: horizon_mod_runtime::dispatch_failures::DispatchFailures,
 }
-use horizon_gameplay::dim::Dim;
+use horizon_gameplay::{dim::Dim, permission_service};
 
 fn facing_offset(facing: &str) -> [i32; 3] {
     match facing {
@@ -3499,6 +3518,7 @@ impl Game<'_> {
             facts: self.res.facts(),
             collision: self.collision,
             events: &mut self.level_events,
+            queued_explosions: &mut self.queued_explosions,
             dimension,
             darken,
             environment,
@@ -3839,6 +3859,25 @@ impl Game<'_> {
     }
     /// Side effects reported by the behaviour library, in vanilla order.
     fn process_level_events(&mut self) -> Result<()> {
+        // Blasts a level write queued go off first, as `LevelRef::explode` sets them off
+        // now that the write is done: the blocks they break queue their own level events
+        // below. A blast queued by one of these blasts' writes runs after it, in order.
+        // One refused here (a stale source, refused settings) explodes nothing.
+        // Blasts are popped one at a time from the front, never taken as a detached
+        // batch: a blast's writes can reenter this through a nested `level_set`, and
+        // a nested drain must still run blasts queued earlier (still in this queue)
+        // before one queued during the blast now running.
+        while let Some(blast) = self.queued_explosions.pop_front() {
+            let _ = self.level_explode(
+                blast.level,
+                blast.source,
+                blast.center,
+                blast.radius,
+                blast.fire,
+                blast.interaction,
+                blast.settings,
+            );
+        }
         let events = std::mem::take(&mut self.level_events);
         self.lan_record_events(&events);
         dispense_fixture::record_events(&events);
@@ -6152,7 +6191,15 @@ impl Game<'_> {
         self.mark_entity(out.len(), "minecraft:experience_orb");
         // ItemPickupParticle: the render state extracted at partial tick 1.
         let taken = self.pickups.live.iter().filter_map(|p| match &p.taken {
-            pickups::Taken::Orb(o) => Some((&**o, pickups::position(p, alpha), 1.0)),
+            // The taken orb is frozen, but its pose history follows the pickup
+            // flight so `position_at(partial)` lands on the drawn position.
+            pickups::Taken::Orb(o) => Some(orb_draw::OrbFrame {
+                orb: o,
+                at: pickups::position(p, alpha),
+                previous: pickups::position(p, 0.0),
+                position: pickups::position(p, alpha),
+                partial: 1.0,
+            }),
             _ => None,
         });
         self.orb_geometry(camera, taken, None, out);
@@ -6489,6 +6536,7 @@ impl Game<'_> {
             horizon_client::ticket_levels::ChunkTickets::with_saved_portal(
                 self.save.load_portal_tickets(),
             )
+            .with_travel_only_tickets(self.exploits.disable_vanilla_chunk_loaders)
         };
         // The ride the player's file names, once the vehicle is in the world.
         self.pending_vehicle = level.root_vehicle;
@@ -10533,13 +10581,18 @@ impl Game<'_> {
                         // MC-266429, off by default: on macOS with Shift held,
                         // the wheel arrived horizontal and vanilla's negated
                         // value runs the hotbar backwards.
+                        // The fix recomputes the wheel from the steps, replacing
+                        // `on_scroll`'s value.
                         #[cfg(all(target_os = "macos", feature = "horizon-extras"))]
-                        let wheel = macos_shift_hotbar_scroll::adjusted_wheel(
-                            horizontal_steps,
-                            vertical_steps,
-                            self.has_shift_down(),
-                            self.settings.extras.macos_shift_hotbar_scroll_fix,
-                        );
+                        let wheel = {
+                            let _ = wheel;
+                            macos_shift_hotbar_scroll::adjusted_wheel(
+                                horizontal_steps,
+                                vertical_steps,
+                                self.has_shift_down(),
+                                self.settings.extras.macos_shift_hotbar_scroll_fix,
+                            )
+                        };
                         self.hotbar_wheel_step(wheel, vertical_steps);
                     }
                     if self.screen == Screen::Chat && d != 0.0 {
@@ -12013,6 +12066,7 @@ impl<'a> Game<'a> {
             random_tick_sections: Default::default(),
             postprocess_ready: Default::default(),
             level_events: Vec::new(),
+            queued_explosions: VecDeque::new(),
             falling_vertices: Default::default(),
             falling_slots: Default::default(),
             falling_index: Default::default(),
@@ -12323,6 +12377,7 @@ impl<'a> Game<'a> {
             lan_acting_entity: None,
             guest_view_host: None,
             lan_acting_fake: false,
+            lan_acting_virtual_operator: false,
             lan_dig_events_held: false,
             fake_action: Default::default(),
             chat_capture: None,
@@ -12460,12 +12515,17 @@ pub(crate) fn run_with(
     }
     let started = Instant::now();
     // A dedicated server times its spans always, so its slow ring holds the steps of a lag spike (microseconds a tick).
-    if options.spikes.is_none()
-        && options.execution_role == execution_role::ExecutionRole::DedicatedServer
-    {
+    // Wall times only: reading each span's CPU time costs a syscall, and a report asks for it itself.
+    let ring_only = options.spikes.is_none()
+        && options.execution_role == execution_role::ExecutionRole::DedicatedServer;
+    if ring_only {
         options.spikes = Some(dedicated::SLOW_TICK_MS);
     }
-    tick_profile::want_spans(tick_profile::SPANS_SPIKES, options.spikes.is_some());
+    tick_profile::want_spans(
+        tick_profile::SPANS_SPIKES,
+        options.spikes.is_some() && !ring_only,
+    );
+    tick_profile::want_spans(tick_profile::SPANS_RING, ring_only);
     // A player who allows performance statistics also says what their slow frames spent their
     // time in: this thread, which draws the frames, times its steps (wall time only).
     if options.execution_role.is_client()

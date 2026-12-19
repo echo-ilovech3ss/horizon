@@ -408,6 +408,40 @@ fn translucent_pulled(info: &wgpu::AdapterInfo, multi_draw: bool, flat_page_grou
     info.backend == wgpu::Backend::Gl && !multi_draw && flat_page_groups
 }
 
+/// The parts of a mesh's solid quads that its draws hold, each with its group: group 0's draws
+/// come first (`[..opaque_end]`), then group 1's (`[cutout_start..]`). Without `split`, one
+/// group of every quad. Metal's two solid passes (`tiled_solid_gpu`) put a fading mesh's quads
+/// all in the cutout pass, whose shader fades them. A shader pack drawing solid and cutout
+/// terrain with programs of their own (`pack`, `PackPost::split_terrain`) picks a quad's part by
+/// its layer alone, fading or not, but a distant tile's lava by its sprite, which the mesh's
+/// parts don't know: each part's program gets all of a tile's quads, and leaves out the others.
+fn solid_parts(split: bool, pack: bool, fading: bool, tile: bool) -> &'static [(u8, Quads)] {
+    match (split, pack, fading, tile) {
+        (false, ..) => &[(0, Quads::All)],
+        (true, true, _, true) => &[(0, Quads::All), (1, Quads::All)],
+        (true, true, _, false) | (true, false, false, _) => {
+            &[(0, Quads::Opaque), (1, Quads::Cutout)]
+        }
+        (true, false, true, _) => &[(1, Quads::All)],
+    }
+}
+
+/// Where Metal's opaque pass ends and its cutout pass starts in phase 1's draws, for the game's
+/// own passes. Lists laid out for a split pack (`pack_split`) put a fading section's opaque
+/// quads in the first group, which the opaque pass clips: both passes then take all of phase 1.
+fn metal_solid_bounds(
+    pack_split: bool,
+    opaque_end: usize,
+    cutout_start: usize,
+    phase1_draws: u32,
+) -> (u32, u32) {
+    if pack_split {
+        (phase1_draws, 0)
+    } else {
+        (opaque_end as u32, cutout_start as u32)
+    }
+}
+
 /// Whether the adapter is one of Apple's tiled GPUs: the only ones where a
 /// discard costs hidden-surface removal enough to split solid terrain into
 /// opaque and cutout passes. Metal is just the API on a Mac — Intel and AMD
@@ -679,9 +713,9 @@ fn mesh_lod_solid_ranges(
     }
 }
 
-/// On Vulkan, naga's SPIR-V writer leaves a loop it proves finite without the bound wgpu forces
-/// on every loop (`naga::back::bounded_loop`, THIRD_PARTY_NOTICES.md), so the driver's compiler
-/// sees its trip count; its HLSL and MSL writers still bound them all.
+/// On Vulkan and Metal, naga's SPIR-V and MSL writers leave a loop they prove finite without the
+/// bound wgpu forces on every loop (`naga::back::bounded_loop`, THIRD_PARTY_NOTICES.md), so the
+/// driver's compiler sees its trip count; its HLSL writer still bounds them all.
 /// `HORIZON_SHADER_LOOP_PROOFS=0` bounds every loop of every shader again, for A/B checks: read
 /// once, before the renderer makes its first pipeline.
 fn shader_loop_proofs() {
@@ -9646,11 +9680,7 @@ impl Renderer {
         if let Some(arrays) = &self.pbr_maps
             && let Some(pair) = arrays.first()
         {
-            let selected = self.animations.changed().iter().filter_map(|&layer| {
-                self.animations
-                    .current_frame(layer)
-                    .map(|frame| (layer, frame))
-            });
+            let selected = self.animations.changed_frames().iter().copied();
             let size = pair[0].width();
             let levels = pair[0].mip_level_count();
             let changed = self.material_animations.animate(
@@ -10670,6 +10700,19 @@ impl Renderer {
                 .as_ref()
                 .and_then(|p| p.1.as_ref())
                 .is_some_and(|p| p.has_terrain());
+        // A pack drawing solid and cutout terrain with programs of their own gets each part's
+        // quads in draws of their own, as Metal's two solid passes do (`PackPost::split_terrain`),
+        // on the frames it draws terrain itself: those whose draws are flat as its programs
+        // read them (`pack_draws_terrain`; a frame with a pack's terrain is flat wherever flat
+        // draws are on, unless they find no room). Elsewhere the game's own passes draw these
+        // lists, laid out for them.
+        let pack_split = pack_terrain
+            && (self.flat.is_some() && self.flat_on) == self.pack_terrain_flat
+            && self
+                .pack_post
+                .as_ref()
+                .and_then(|p| p.1.as_ref())
+                .is_some_and(|p| p.split_terrain());
         // `LevelRenderer.extractSectionDrawGroups`' fade-in time, for the instances.
         let fade_ms = self.chunk_fade_millis(frame.chunk_fade);
         // GPU culling's fading sections, decided at `fades.now`: before the gate, the record
@@ -11156,15 +11199,18 @@ impl Renderer {
         // On Apple's tiled GPUs, phase 1 goes the opaque quads of every list,
         // then the cutout ones (`Part`), each solid pass drawing its own:
         // `[..opaque_draws]`, then the rest; phase 2 likewise. A fading list's
-        // quads all draw in the cutout pass.
+        // quads all draw in the cutout pass. A split shader pack's two programs get the
+        // same two groups on any GPU, each quad by its part alone, fading or not, and a
+        // distant tile's quads in both (`solid_parts`).
         let split_solid = tiled_solid_gpu(&self.info) && !msaa_on;
-        let parts = |fading: bool| -> &'static [(u8, Quads)] {
-            match (split_solid, fading) {
-                (false, _) => &[(0, Quads::All)],
-                (true, false) => &[(0, Quads::Opaque), (1, Quads::Cutout)],
-                (true, true) => &[(1, Quads::All)],
-            }
-        };
+        let parts_split = split_solid || pack_split;
+        // The pack's two lists end at phase 1 (`TerrainList::SolidOpaque`): its terrain is
+        // never occlusion culled.
+        debug_assert!(
+            !(pack_split && cull.is_some()),
+            "a pack's terrain has no phase 2"
+        );
+        let parts = |fading: bool| solid_parts(parts_split, pack_split, fading, false);
         let (mut opaque_draws, mut phase2_opaque) = (0, 0);
         debug_assert!(
             !(split_solid && gpu_frame),
@@ -11198,7 +11244,7 @@ impl Renderer {
                 };
                 let instances = u32::from(first_phase);
                 let mut indices = 0;
-                if !split_solid {
+                if !parts_split {
                     let start = draws.len();
                     facing_runs_from(
                         &s.sides,
@@ -11309,7 +11355,7 @@ impl Renderer {
             };
             let instances = u32::from(first_phase);
             let mut indices = 0;
-            let parts = parts(v.fade != 0);
+            let parts = solid_parts(parts_split, pack_split, v.fade != 0, true);
             let mut runs = [(0, 0, 0); 2];
             for (run, &(group, part)) in runs.iter_mut().zip(parts) {
                 let start = draws.len();
@@ -11368,7 +11414,7 @@ impl Renderer {
             .regroup(&mut self.draws, &mut self.draw_pages, 0);
         let phase1_draws = self.draws.len() as u32;
         // Draws `[..opaque_end]` hold opaque quads, `[cutout_start..phase1_draws]` cutout ones.
-        let (opaque_end, cutout_start) = if split_solid {
+        let (opaque_end, cutout_start) = if parts_split {
             (opaque_draws, opaque_draws)
         } else {
             (phase1_draws as usize, 0)
@@ -14085,8 +14131,14 @@ impl Renderer {
                 None => {
                     // Without a native material, on Metal, the opaque pass, then the
                     // cutout one (terrain.wgsl's `opaque_quad`), each over phase 1's
-                    // and phase 2's lists with quads for it.
-                    let (opaque, cutout) = (opaque_end as u32, cutout_start as u32);
+                    // and phase 2's lists with quads for it. Lists laid out for a split
+                    // pack (`pack_split`) reach here when its flat tables found no room
+                    // (`Flat::prepare`): their groups go by part alone, so a fading section's
+                    // opaque quads sit in the first one, which the opaque pass would clip. Both
+                    // passes then go over all of phase 1 (a pack frame has no phase 2): the
+                    // two shaders keep complementary quads, so each still draws once.
+                    let (opaque, cutout) =
+                        metal_solid_bounds(pack_split, opaque_end, cutout_start, phase1_draws);
                     type Draws = std::ops::Range<u32>;
                     let passes: &[(&wgpu::RenderPipeline, Draws, Draws)] = match material {
                         None if split_solid => &[
@@ -15366,6 +15418,10 @@ impl Renderer {
                             let [shadow, shadow_translucent] = flat.shadow_calls;
                             let calls = match list {
                                 L::Solid => &flat.calls[..flat.solid_calls],
+                                L::SolidOpaque => &flat.calls[..flat.pass_calls[0]],
+                                L::SolidCutout => {
+                                    &flat.calls[flat.pass_calls[1]..flat.phase1_calls]
+                                }
                                 L::Translucent => flat.translucent_calls(),
                                 L::ShadowSolid => &flat.calls[shadow..shadow_translucent],
                                 L::ShadowTranslucent => flat.shadow_translucent_calls(),
@@ -15397,6 +15453,10 @@ impl Renderer {
                             rp.set_vertex_buffer(1, self.instances.slice(..));
                             let (first, count) = match list {
                                 L::Solid => (0, solid_draws),
+                                L::SolidOpaque => (0, opaque_end as u32),
+                                L::SolidCutout => {
+                                    (cutout_start as u32, phase1_draws - cutout_start as u32)
+                                }
                                 L::Translucent => (solid_draws, translucent_draws),
                                 L::ShadowSolid => (shadow_first, shadow_solid),
                                 L::ShadowTranslucent => {
@@ -15404,7 +15464,9 @@ impl Renderer {
                                 }
                             };
                             let arena = match list {
-                                L::Solid | L::ShadowSolid => &self.arena,
+                                L::Solid | L::SolidOpaque | L::SolidCutout | L::ShadowSolid => {
+                                    &self.arena
+                                }
                                 L::Translucent | L::ShadowTranslucent => {
                                     self.translucent_arena.as_ref().unwrap_or(&self.arena)
                                 }
@@ -16692,6 +16754,8 @@ fn facing_runs_from(
 
 #[cfg(test)]
 mod frame_policy_tests;
+#[cfg(test)]
+mod solid_parts_tests;
 
 fn want_packed_layout(
     has_flat: bool,

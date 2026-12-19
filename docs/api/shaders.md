@@ -337,6 +337,14 @@ An overlay showing what each pass draws (F3 already shows what each costs).
   keeping Minecraft's clouds while the option is non-zero) or a table (`clouds = { option = "<option>", values = [1] }`,
   keeping them when an `int` or `choice` option matches one of the listed values) (#25321). Boolean `true` and
   `false` keep their existing behavior, and an option referenced only by `[sky] clouds` needs no `override`.
+- 2026-12-19: API 0.2 (change, experimental; an older 0.2 build refuses a pack past 16 `[[resource]]` entries, 4
+  `[[before_world]]` entries or 32 MiB of buffers): a pack may declare 32 `[[resource]]` entries (was 16), still from
+  binding 96 of group 3, two bindings each, now up to 159; 8 `[[before_world]]` entries (was 4), as many as compute
+  `[[post]]` entries; and keep 256 MiB of buffers together (was 32 MiB), room for a ray-traced pack's caustics,
+  generated noise and the tables each effect with history keeps, without merging unrelated jobs into one pass
+  (#25315). Every pack that passed still passes, unchanged; fixed-size textures stay at 32 MiB and the frame's compute
+  invocations at their cap. The device still bounds each pass: the game refuses at load a buffer past the device's
+  largest storage binding, resources that don't fit in video memory, or a pass binding more than the device takes.
 - 2026-12-16: API 0.2 (fix): block entities kept on the GPU (chests, signs, banners, shulker boxes and the
   other cached ones) cast into a pack's `shadow_map` like the rest of the entities, in view or not (#24899, step 5 of #14583).
   No WGSL name changes.

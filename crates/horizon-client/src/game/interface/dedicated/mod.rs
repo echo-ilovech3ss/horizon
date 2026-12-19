@@ -49,6 +49,7 @@ mod management;
 pub(super) mod report;
 mod status;
 mod transfer;
+mod virtual_op;
 
 /// Records one of the management protocol's world-upgrade events for the supervisor to forward.
 pub(in crate::game) fn record_world_upgrade(kind: &str, fields: serde_json::Value) {
@@ -978,16 +979,26 @@ fn parse_exploits(
 ) -> std::result::Result<horizon_server_files::exploits::Exploits, String> {
     use horizon_server_files::exploits::Exploits;
     let mut table = toml::from_str::<toml::Table>(text).map_err(|e| e.to_string())?;
-    match table.remove("exploits") {
-        Some(section) => section
-            .try_into::<Exploits>()
-            .map_err(|e| format!("[exploits]: {e}")),
-        None => Ok(Exploits::default()),
+    // A rolling /restart keeps the old supervisor alive. It rejects newer
+    // [exploits] keys, but forwards scalar [properties] settings.
+    let key = "disable_vanilla_chunk_loaders";
+    let mut section = table
+        .remove("exploits")
+        .unwrap_or_else(|| toml::Value::Table(toml::Table::new()));
+    if let Some(exploits) = section.as_table_mut()
+        && !exploits.contains_key(key)
+        && let Some(value @ toml::Value::Boolean(_)) =
+            table.get("properties").and_then(|props| props.get(key))
+    {
+        exploits.insert(key.into(), value.clone());
     }
+    section
+        .try_into::<Exploits>()
+        .map_err(|e| format!("[exploits]: {e}"))
 }
 
-/// `server.toml`'s `[exploits]` (docs/server.md): opt-in toggles to patch vanilla duplication
-/// exploits. All default to `false` (1:1 vanilla 26.3 parity) without the file or section, and
+/// `server.toml`'s `[exploits]` (docs/server.md): opt-in controls for chunk loading and item
+/// duplication. All default to `false` (1:1 vanilla 26.3 parity) without the file or section, and
 /// (with an error logged) when the section is invalid.
 fn load_exploits() -> horizon_server_files::exploits::Exploits {
     use horizon_server_files::exploits::Exploits;
@@ -1000,11 +1011,12 @@ fn load_exploits() -> horizon_server_files::exploits::Exploits {
                 log(
                     "INFO",
                     &format!(
-                        "Exploit toggles active (server.toml [exploits]): disable_rail_duplication={}, disable_carpet_duplication={}, disable_gravity_block_duplication={}, disable_tnt_duplication={}",
+                        "Exploit toggles active (server.toml [exploits]): disable_rail_duplication={}, disable_carpet_duplication={}, disable_gravity_block_duplication={}, disable_tnt_duplication={}, disable_vanilla_chunk_loaders={}",
                         exploits.disable_rail_duplication,
                         exploits.disable_carpet_duplication,
                         exploits.disable_gravity_block_duplication,
                         exploits.disable_tnt_duplication,
+                        exploits.disable_vanilla_chunk_loaders,
                     ),
                 );
             }
@@ -1690,6 +1702,7 @@ const OVERLOAD_WARNING_INTERVAL: Duration = Duration::from_secs(15);
 const ADMIN_FEEDBACK_PROPERTY: &str = "horizon-admin-feedback-to-ops";
 /// Optional 64-bit salt mixed into placed-feature decoration seeding (`0` / unset = vanilla).
 const FEATURE_SEED_SALT_PROPERTY: &str = "horizon-feature-seed-salt";
+const STRUCTURE_SEED_SALT_PROPERTY: &str = "horizon-structure-seed-salt";
 
 fn parse_feature_seed_salt(raw: Option<&str>) -> std::result::Result<i64, &'static str> {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -2195,6 +2208,8 @@ pub(in crate::game) struct ServerState {
     max_players: usize,
     /// `network-compression-threshold`, for the capture's settings.
     compression: i32,
+    /// Opt-in server-side virtual operator (`server.toml [virtual_operator]`).
+    virtual_operator: virtual_op::VirtualOperatorSettings,
     /// The mutable `gamemode` server property (`DedicatedServer.gameMode`).
     game_mode: i32,
     /// The mutable `force-gamemode` server property (`DedicatedServer.forceGameMode`).
@@ -2646,6 +2661,8 @@ impl Game<'_> {
         // Load `[entities]` before mod startup hooks and level opens so mods reading or
         // partially overriding spawn limits see `server.toml`'s configured defaults.
         load_entities();
+        // Apply the ticket policy before the first level restores saved portal tickets.
+        self.exploits = load_exploits();
         log("INFO", &format!("Preparing level \"{level_name}\""));
         let folder = world_dir.to_string_lossy().into_owned();
         // The mods' common and server configs, read before the server starts.
@@ -2672,6 +2689,21 @@ impl Game<'_> {
                 "Feature decoration seed salting enabled (horizon-feature-seed-salt)",
             );
         }
+        let structure_seed_salt =
+            parse_feature_seed_salt(props.raw.get(STRUCTURE_SEED_SALT_PROPERTY)).map_err(
+                |why| {
+                    format!(
+                        "{STRUCTURE_SEED_SALT_PROPERTY}: {why}; use a decimal or 0x-prefixed hexadecimal 64-bit integer, or remove the line"
+                    )
+                },
+            )?;
+        self.levels.set_structure_seed_salt(structure_seed_salt);
+        if structure_seed_salt != 0 {
+            log(
+                "INFO",
+                "Structure placement seed salting enabled (horizon-structure-seed-salt)",
+            );
+        }
         // The registries the server sends are read on a helper thread while the world prepares, as
         // single player's server thread does (`integrated::serve`): they need only the item data.
         // `adopt` keeps them only for a world without data packs of its own.
@@ -2685,7 +2717,8 @@ impl Game<'_> {
             None,
             Arc::new(crate::game::api_values::game_rule_registry()),
         )?
-        .with_feature_seed_salt(feature_seed_salt);
+        .with_feature_seed_salt(feature_seed_salt)
+        .with_structure_seed_salt(structure_seed_salt);
         request.initial_packs = initial_packs;
         let prepared = self.prepare_world_and_rules(request)?;
         *startup_began = true;
@@ -2924,7 +2957,6 @@ impl Game<'_> {
         // The server's rule, kept on the server side: the window's own PvP option stays the
         // player's and is never overwritten by server.toml.
         self.set_pvp_legacy_rules(load_combat());
-        self.exploits = load_exploits();
         self.read_runtime_level_cap(|key| props.raw.get(key));
         self.set_mod_http(load_mod_http());
         // Horizon's far ring (docs/hosting.md): server.toml's `max_view_distance`.
@@ -2941,6 +2973,14 @@ impl Game<'_> {
                 log(
                     "INFO",
                     &format!("Sending saved chunks up to {far} chunks away (max_view_distance)"),
+                );
+            }
+            if supervised()
+                && let Err(error) = host.hub.load_restart_players(&world_dir)
+            {
+                log(
+                    "WARN",
+                    &format!("Could not restore restart protection: {error}"),
                 );
             }
             host.hub.set_anticheat(anticheat);
@@ -2996,6 +3036,7 @@ impl Game<'_> {
         }
         // The dedicated server's open is complete before its first tick.
         self.native_lifecycle_world_ready();
+        let virtual_operator = virtual_op::load_settings();
         let mut state = ServerState {
             lists,
             console,
@@ -3035,6 +3076,7 @@ impl Game<'_> {
                 props.simulation_distance.max(0) as u32,
             ),
             max_players: props.max_players.max(0) as usize,
+            virtual_operator,
         };
         horizon_client::server_perf::warm_hardware();
         if let Some(file) = std::env::var_os("HORIZON_TRACE").filter(|f| !f.is_empty()) {
@@ -3058,6 +3100,7 @@ impl Game<'_> {
         let mut next = Instant::now();
         // The panic that ended the tick loop, when one did.
         let mut crashed: Option<String> = None;
+        let mut loop_err: Option<Box<dyn std::error::Error>> = None;
         self.fns.permission = Some(props.function_permission_level.clamp(0, 4) as u8);
         let watchdog = Watchdog::start(props.max_tick_time);
         let _stop_watchdog = StopWatchdog(watchdog.clone());
@@ -3070,6 +3113,11 @@ impl Game<'_> {
         let mut watchdog_stats_at: Option<Instant> = None;
         // `/stop`, or a stop signal (the shutdown hook's `halt`): either way the players and levels are
         // saved below, after the wait `[transfer]` may make (transfer.rs).
+        if supervised()
+            && let Some(host) = &self.lan
+        {
+            host.hub.start_restart_window();
+        }
         while !self.stop_now(&state) {
             self.server_tick_deadline = Some(next + self.clock.tick_duration());
             let tick_start = Instant::now();
@@ -3127,8 +3175,11 @@ impl Game<'_> {
                     ),
                 );
                 // The pause transition is an autosave, not a forced /save-all.
-                if auto_save(&state) {
-                    self.save_game_if_storage_healthy(true)?;
+                if auto_save(&state)
+                    && let Err(err) = self.save_game_if_storage_healthy(true)
+                {
+                    loop_err = Some(err);
+                    break;
                 }
             }
             if !paused && !auto_save(&state) {
@@ -3176,7 +3227,11 @@ impl Game<'_> {
                 }
             }));
             match ticked {
-                Ok(result) => result?,
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    loop_err = Some(err);
+                    break;
+                }
                 Err(payload) => {
                     crashed = Some(panic_message(payload.as_ref()));
                     break;
@@ -3263,11 +3318,19 @@ impl Game<'_> {
         if let Some(watchdog) = &watchdog {
             watchdog.running.store(false, Ordering::Relaxed);
         }
+        // Always despawn any active virtual operator (closing its native menu) on both normal and
+        // error/panic exits, without letting a close-hook panic prevent the shutdown save.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.despawn_virtual_operator();
+        }));
         self.finish_perf_capture(&mut state, StopReason::Shutdown);
         let done = report::log_saved(&mut state.perf, true);
         self.perf_captures_done(done);
-        match crashed {
-            Some(message) => std::panic::resume_unwind(Box::new(message)),
+        if let Some(message) = crashed {
+            std::panic::resume_unwind(Box::new(message));
+        }
+        match loop_err {
+            Some(err) => Err(err),
             None => Ok(()),
         }
     }
@@ -3560,6 +3623,15 @@ impl Game<'_> {
         })
     }
 
+    pub(in crate::game) fn schedule_restart(&self, reason: &str) -> Text {
+        if supervised()
+            && let Some(host) = &self.lan
+        {
+            return host.hub.schedule_restart(reason);
+        }
+        Text::translate("horizon.commands.restart.unsupervised", &[])
+    }
+
     /// MinecraftServer.sendSystemMessage: what the console is told; while
     /// the console runs a command, the replies vanilla broadcasts go to the
     /// operators too.
@@ -3769,10 +3841,25 @@ impl Game<'_> {
         match command {
             // Horizon's own, unlike its tree entry also here without the supervisor, to say why it does nothing.
             "restart" => {
-                let mut lists = lists.lock().unwrap();
-                let reply = request_restart(supervised(), &mut lists.stop);
-                drop(lists);
+                let reply = self.schedule_restart(&rest.join(" "));
                 self.console_reply(reply);
+            }
+            // Horizon's own, on the console only: opt-in server-side virtual operator (virtual_op.rs).
+            // When disabled (or invoked without console state), preserve any mod-registered `vop` root.
+            "vop" if state.as_ref().is_some_and(|s| s.virtual_operator.enabled) => {
+                if let Some(state) = state {
+                    self.console_vop(state, line);
+                }
+            }
+            "vop" if self.native_commands.level("vop").is_none() => {
+                if state.is_none() {
+                    log("INFO", "vop runs from the console only");
+                } else {
+                    log(
+                        "INFO",
+                        "Virtual operator is disabled (set [virtual_operator] enabled = true in server.toml)",
+                    );
+                }
             }
             // Horizon's own, on the console only: a performance report (report.rs).
             "horizon-report" | "horizon-trace" => {
@@ -5098,6 +5185,19 @@ mod tests {
     }
 
     #[test]
+    fn rolling_restart_accepts_the_loader_property_until_the_supervisor_upgrades() {
+        let compatibility = "[properties]\ndisable_vanilla_chunk_loaders = true\n[exploits]\ndisable_rail_duplication = true\n";
+        let settings = super::parse_exploits(compatibility).unwrap();
+        assert!(settings.disable_vanilla_chunk_loaders && settings.disable_rail_duplication);
+        let explicit = format!("{compatibility}disable_vanilla_chunk_loaders = false\n");
+        assert!(
+            !super::parse_exploits(&explicit)
+                .unwrap()
+                .disable_vanilla_chunk_loaders
+        );
+    }
+
+    #[test]
     fn exploits_section_defaults_to_vanilla_and_refuses_unknown_keys() {
         use super::parse_exploits;
         use horizon_server_files::exploits::Exploits;
@@ -5109,17 +5209,19 @@ mod tests {
                 disable_carpet_duplication: false,
                 disable_gravity_block_duplication: false,
                 disable_tnt_duplication: false,
+                disable_vanilla_chunk_loaders: false,
             })
         );
         assert_eq!(
             parse_exploits(
-                "[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\ndisable_tnt_duplication = true\n"
+                "[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\ndisable_tnt_duplication = true\ndisable_vanilla_chunk_loaders = true\n"
             ),
             Ok(Exploits {
                 disable_rail_duplication: true,
                 disable_carpet_duplication: true,
                 disable_gravity_block_duplication: true,
                 disable_tnt_duplication: true,
+                disable_vanilla_chunk_loaders: true,
             })
         );
         for bad in [

@@ -379,7 +379,7 @@ impl Game<'_> {
         // A player frozen for a hand-over must keep its saved record unchanged.
         motion.invulnerable = abilities.invulnerable || g.handover.is_some();
         // `ServerPlayer.isInvulnerableTo`'s connection term, as of now.
-        motion.client_loaded = g.client_loaded();
+        motion.client_loaded = g.client_loaded() && !g.restart_protected();
         // The mods' collision exclusions are the guest's (arismoko/horizon#3717).
         motion
             .collision_exclusions
@@ -574,7 +574,11 @@ impl Game<'_> {
         if let Some(p) = self.player.as_mut() {
             p.spawn_protection = spawn_protection_area;
         }
-        let acting_fake = std::mem::replace(&mut self.lan_acting_fake, !g.participates_online());
+        let acting_fake = std::mem::replace(&mut self.lan_acting_fake, g.is_fake());
+        let acting_virtual_operator = std::mem::replace(
+            &mut self.lan_acting_virtual_operator,
+            g.is_virtual_operator(),
+        );
         g.residency.put_back();
         self.hook.finish_loan();
         self.bind_current_hook_residency();
@@ -696,6 +700,7 @@ impl Game<'_> {
             death_cause,
             acting,
             acting_fake,
+            acting_virtual_operator,
             known_movement,
             packets,
             entity_events,
@@ -722,7 +727,7 @@ impl Game<'_> {
         let turn_events = self
             .player
             .as_mut()
-            .map(|p| std::mem::take(&mut p.events))
+            .map(|p| std::mem::replace(&mut p.events, TURN_EVENT_POOL.take()))
             .unwrap_or_default();
         // A turn opened inside this one is still open (see below): the state in place is that
         // turn's player's, so the callbacks would tell it as this player's.
@@ -859,6 +864,7 @@ impl Game<'_> {
             building_boxes,
             acting,
             acting_fake,
+            acting_virtual_operator,
             known_movement,
             packets,
             entity_events,
@@ -956,7 +962,7 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             unreachable!("LanHost dropped inside a guest turn; closes are deferred");
         };
-        if host.hub.guests[i].participates_online() {
+        if host.hub.guests[i].receives_packets() {
             for packet in outgoing {
                 host.hub.send_to(conn, &packet);
             }
@@ -964,7 +970,7 @@ impl Game<'_> {
         // ServerPlayer.connection.send: the guest's own entity events.
         let entity_id = host.hub.guests[i].entity_id;
         let outgoing_events = std::mem::replace(&mut self.guest_entity_events, entity_events);
-        if host.hub.guests[i].participates_online() {
+        if host.hub.guests[i].receives_packets() {
             for event in outgoing_events {
                 host.hub.send_to(
                     conn,
@@ -981,7 +987,7 @@ impl Game<'_> {
         }
         // ServerItemCooldowns.onCooldownStarted: the guest's own cooldown.
         let outgoing_cooldowns = std::mem::replace(&mut self.guest_cooldowns, cooldown_events);
-        if host.hub.guests[i].participates_online() {
+        if host.hub.guests[i].receives_packets() {
             for (group, duration) in outgoing_cooldowns {
                 host.hub.send_to(
                     conn,
@@ -1007,6 +1013,7 @@ impl Game<'_> {
             self.lan_acting_spawn_protection,
         ) = acting;
         self.lan_acting_fake = acting_fake;
+        self.lan_acting_virtual_operator = acting_virtual_operator;
         self.known_movement = known_movement;
         self.lan_building_boxes = building_boxes;
         play.death_cause = std::mem::replace(&mut self.ui.death_cause, death_cause);
@@ -1304,7 +1311,8 @@ impl Game<'_> {
                 self.provenance_finished_guests.push(conn);
             }
         }
-        for event in turn_events {
+        let mut turn_events = turn_events;
+        for event in turn_events.drain(..) {
             match event {
                 MotionEvent::Health(horizon_client::health::HealthEvent::DamageBroadcast {
                     source,
@@ -1313,6 +1321,9 @@ impl Game<'_> {
                 MotionEvent::LavaBurn { pitch } => self.guest_lava_burn(conn, pitch),
                 _ => {}
             }
+        }
+        if turn_events.capacity() <= 64 {
+            TURN_EVENT_POOL.set(turn_events);
         }
         self.stat_criteria_changed(&name, stat_events);
         self.finish_ender_request(conn);
@@ -1486,6 +1497,12 @@ impl Game<'_> {
         self.mode = crate::game::game_mode::mode_from_id(id);
         self.creative = self.mode == GameMode::Creative;
     }
+}
+
+thread_local! {
+    /// The empty event list the next turn's body starts with: the last turn's, emptied, so its
+    /// events (a move records one each) do not grow a list afresh every tick.
+    static TURN_EVENT_POOL: std::cell::Cell<Vec<MotionEvent>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 #[cfg(test)]

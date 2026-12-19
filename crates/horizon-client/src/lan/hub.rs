@@ -1120,7 +1120,12 @@ impl Hub {
         let mut out: Vec<Vec<Guest>> = (0..regions).map(|_| Vec::new()).collect();
         let mut kept = Vec::with_capacity(self.guests.len());
         for g in self.guests.take_rows() {
-            match region_of(g.conn) {
+            // Virtual operators stay pinned to the server-thread hub so region splits never
+            // move or duplicate them across hubs.
+            match (!g.is_virtual_operator())
+                .then(|| region_of(g.conn))
+                .flatten()
+            {
                 Some(r) if r < regions => {
                     if g.placed && g.participates_online() && !self.lan.shared.roster_has(g.conn) {
                         self.publish_guest(&g);
@@ -1165,7 +1170,7 @@ impl Hub {
         let mut out = Vec::new();
         let mut kept = Vec::with_capacity(self.guests.len());
         for g in self.guests.take_rows() {
-            if conns.contains(&g.conn) {
+            if conns.contains(&g.conn) && !g.is_virtual_operator() {
                 out.push(g);
             } else {
                 kept.push(g);
@@ -1777,6 +1782,22 @@ impl Hub {
             .simulation_iter()
             .filter(|g| g.placed && g.participates_online())
     }
+    /// The active dedicated-server virtual operator guest, if spawned.
+    pub fn virtual_operator(&self) -> Option<&Guest> {
+        self.guests
+            .iter()
+            .find(|g| g.placed && g.is_virtual_operator())
+    }
+    /// A placed guest eligible to receive direct packets (online network player or active virtual
+    /// operator), matched by UUID. Never falls back to a virtual operator while a real network
+    /// player with the same UUID is connecting or present.
+    pub fn packet_recipient(&self, uuid: u128) -> Option<&Guest> {
+        if let Some(online) = self.guests.find_by_uuid(uuid, |g| g.participates_online()) {
+            return online.placed.then_some(online);
+        }
+        self.guests
+            .find_by_uuid(uuid, |g| g.placed && g.is_virtual_operator())
+    }
     /// [`Self::online_players`] whose name is `name` in any ASCII case, in the same order, from the guests' name
     /// index: a lookup by name (`PlayerList.getPlayerByName`) no longer visits every player.
     pub fn online_players_named(&self, name: &str) -> impl Iterator<Item = &Guest> {
@@ -1920,7 +1941,11 @@ impl Hub {
     pub fn send_low_disk_space_warning(&self) {
         let body =
             super::Body::shared(C::LowDiskSpaceWarning(horizon_protocol::packets::Empty).encode());
-        for g in self.guests.iter().filter(|g| g.placed && g.permission >= 3) {
+        for g in self
+            .guests
+            .iter()
+            .filter(|g| g.placed && g.participates_online() && g.permission >= 3)
+        {
             g.sender.send_many([body.clone()]);
         }
     }
@@ -1944,7 +1969,7 @@ impl Hub {
     pub fn system_message_to(&self, content: Tag, hears: impl Fn(&str) -> bool) {
         self.send_system(
             content,
-            |g| hears(&g.name),
+            |g| g.participates_online() && hears(&g.name),
             |e| e.info.name.as_deref().is_some_and(&hears),
         );
     }
@@ -1965,7 +1990,11 @@ impl Hub {
         if self.hidden.contains_key(&actor) {
             self.system_message_to_guests(
                 content,
-                |g| (g.uuid == actor || self.sees_from(g, actor)) && hears(&g.name),
+                |g| {
+                    g.participates_online()
+                        && (g.uuid == actor || self.sees_from(g, actor))
+                        && hears(&g.name)
+                },
                 |e| {
                     (e.uuid == actor || self.sees(e.permission, actor))
                         && e.info.name.as_deref().is_some_and(&hears)
@@ -1977,7 +2006,11 @@ impl Hub {
     }
     /// `ServerPlayer.sendSystemMessage` to the guest with `uuid`, in any dimension.
     pub fn system_message_to_player(&self, uuid: u128, content: Tag) {
-        self.send_system(content, |g| g.uuid == uuid, |e| e.uuid == uuid);
+        self.send_system(
+            content,
+            |g| g.receives_packets() && g.uuid == uuid,
+            |e| e.uuid == uuid,
+        );
     }
     /// `ServerPlayer.sendSystemMessage(Component, false)` to the placed guests `to` picks: not to one whose
     /// chat is hidden (`acceptsSystemMessages`: HIDDEN, 2, takes only an overlay). The players of the other hubs
@@ -2552,6 +2585,13 @@ impl Hub {
         let entity_id = *ctx.next_entity as i32;
         let conn = j.conn;
         let mut guest = Guest::new(j, entity_id, ctx.spawn, self.config.view_distance);
+        guest.restart_grace = self
+            .lan
+            .shared
+            .restart
+            .lock()
+            .unwrap()
+            .grant(guest.uuid, std::time::Instant::now());
         self.bind_raw_player(&guest, entity_id);
         guest.last_action_tick = self.ticks;
         guest.game_mode = self.config.default_game_mode;
@@ -3584,7 +3624,37 @@ impl Hub {
                     .guests
                     .find_index_by_uuid(j.uuid, |g| !g.participates_online())
                 {
-                    let guest = self.guests.remove(i);
+                    let reason = if self.guests[i].is_virtual_operator() {
+                        let reason = format!(
+                            "displaced by joining player {} ({})",
+                            j.name,
+                            horizon_protocol::crypto::uuid_string(j.uuid)
+                        );
+                        log::warn!("[vop] despawned: {reason}");
+                        reason
+                    } else {
+                        String::new()
+                    };
+                    let guest = self.remove_guest(i, &reason);
+                    events.push(self.leave_event(guest));
+                }
+                // A joining real player whose username matches an active virtual operator
+                // (case-insensitively) also displaces the virtual operator cleanly so the real
+                // player is never kicked, hijacked, or shadowed by a duplicate name.
+                loop {
+                    let Some(i) = self.guests.name_indexes(&j.name).find(|&i| {
+                        let g = &self.guests[i];
+                        g.is_virtual_operator() && g.name.eq_ignore_ascii_case(&j.name)
+                    }) else {
+                        break;
+                    };
+                    let reason = format!(
+                        "displaced by joining player {} ({})",
+                        j.name,
+                        horizon_protocol::crypto::uuid_string(j.uuid)
+                    );
+                    log::warn!("[vop] despawned: {reason}");
+                    let guest = self.remove_guest(i, &reason);
                     events.push(self.leave_event(guest));
                 }
                 // An older participating guest with this profile does not
@@ -3800,15 +3870,7 @@ impl Hub {
             self.broadcast_light_changes(ctx.world);
             self.broadcast_block_changes(ctx.world);
         });
-        // ServerGamePacketListenerImpl.tick: the actions handled since the last tick are
-        // acknowledged after the block changes they made were sent, so a client's predicted
-        // blocks settle on the server's states.
-        for g in self.guests.iter().filter(|g| self.here(g)) {
-            let sequence = g.ack_up_to.replace(-1);
-            if sequence >= 0 {
-                g.send(&C::BlockChangedAck(play::BlockChangedAck { sequence }));
-            }
-        }
+        self.send_acknowledgements(ctx.world);
         crate::spans::time("lan_containers", || self.sync_containers(ctx.world));
         self.node_sight_dirty |= self.sync_shared_names();
         self.sync_hidden();
@@ -3977,6 +4039,12 @@ impl Hub {
         }
         if std::env::var_os("HORIZON_NET_DEBUG").is_some() {
             log::info!("[lan] {} left: {reason}", g.name);
+        }
+        // Hidden virtual operators were never announced to real players, never entered the
+        // roster, and never had an entity or anticheat record: do not broadcast PlayerInfoRemove,
+        // RemoveEntities, or "left the game" chat when they are kicked or displaced.
+        if g.is_virtual_operator() {
+            return g;
         }
         if let Some(ac) = self.anticheat.as_deref_mut() {
             // The same player already in again (a second login took over): it goes on with the
@@ -6076,6 +6144,9 @@ impl Hub {
                 g.known_moves = g.received_moves;
                 // ServerPlayer.tick: tickClientLoadTimeout.
                 g.load_timeout = g.load_timeout.saturating_sub(1);
+                if g.restart_grace.is_some() && !g.restart_protected() {
+                    g.restart_grace = None;
+                }
                 // The game has handled last tick's events: what it left (a use it dropped) is not this tick's.
                 g.use_on_waits.clear();
             });
@@ -6143,12 +6214,20 @@ impl Hub {
                 self.guests[i].vehicle_good,
                 |to| self.moved_far(i, to),
             );
-            if acted {
+            if acted || matches!(&packet, S::PickItemFromBlock(_) | S::PickItemFromEntity(_)) {
+                let guest = &self.guests[i];
+                if guest.restart_grace.is_some()
+                    && guest.client_loaded()
+                    && !matches!(&packet, S::PlayerInput(p) if p.flags == 0)
+                    && !matches!(&packet, S::SetCarriedItem(p) if p.slot as usize == guest.selected)
                 {
-                    let value = self.ticks;
-                    self.guests
-                        .update(i, |guest| guest.last_action_tick = value);
+                    guest.restart_action(std::time::Instant::now());
                 }
+            }
+            if acted {
+                let value = self.ticks;
+                self.guests
+                    .update(i, |guest| guest.last_action_tick = value);
             }
             match packet {
                 // hasClientLoaded: these handlers ignore the player's actions until
@@ -7010,6 +7089,34 @@ impl Hub {
         }
         let cells = self.support_cells(i, self.guests[i].position);
         self.send_support_cells(self.guests[i].conn, cells.as_slice(), ctx);
+    }
+
+    /// ServerGamePacketListenerImpl.tick: the actions handled since the last tick are
+    /// acknowledged after the block changes they made were sent, so a client's predicted
+    /// blocks settle on the server's states.
+    ///
+    /// A client that predicted a break dropped the block's block entity with it, and ignores
+    /// block entity data until the acknowledgement puts the block back, with a new, empty one.
+    /// So a refused break's block entity goes out again here, after the acknowledgement, and its
+    /// synced attachments with the next `flush_attachment_sync`. NeoForge's
+    /// client asks `onDestroyedByPlayer` itself and never predicts such a break; ours can't.
+    pub(super) fn send_acknowledgements(&mut self, world: &World) {
+        let mut snapshots = Vec::new();
+        for g in self.guests.iter().filter(|g| self.here(g)) {
+            let sequence = g.ack_up_to.replace(-1);
+            if sequence >= 0 {
+                g.send(&C::BlockChangedAck(play::BlockChangedAck { sequence }));
+            }
+            for (level, pos) in g.corrected_blocks.take() {
+                if g.placed_in(&level)
+                    && let Some(data) = self.corrected_block_entity(g, world, pos)
+                {
+                    g.send(&data);
+                    queue_snapshots(&mut snapshots, g.uuid, [Holder::BlockEntity(pos)]);
+                }
+            }
+        }
+        self.attachment_snapshots.append(&mut snapshots);
     }
 
     /// Acknowledge a block interaction (ClientboundBlockChangedAckPacket).

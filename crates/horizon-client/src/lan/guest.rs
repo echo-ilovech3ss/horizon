@@ -177,6 +177,9 @@ const GLIDE_LANDING: u8 = 20;
 pub enum GuestKind {
     Network,
     Fake,
+    /// Dedicated-server console virtual operator: hidden from players/simulation/tab/list/sleep/mobs,
+    /// captures outbound chat/actionbar/title/menu packets into an in-memory ring buffer.
+    VirtualOperator,
 }
 
 struct GuestInit {
@@ -528,6 +531,7 @@ pub struct Guest {
     /// (ServerGamePacketListenerImpl.clientLoadedTimeoutTimer): 60 at join and
     /// after a respawn, 0 once it comes.
     pub load_timeout: u8,
+    pub(super) restart_grace: Option<std::sync::Arc<super::restart::Grace>>,
     /// The hub tick until which `loading` excuses a hovering move from floating: set at a join and
     /// a respawn, and moved by nothing else.
     pub loading_exempt_until: u64,
@@ -696,6 +700,10 @@ pub struct Guest {
     pub last_death: Option<(String, [i32; 3])>,
     /// The last action sequence to acknowledge at the next tick (-1: none).
     pub ack_up_to: std::cell::Cell<i32>,
+    /// The blocks this client was told it got wrong since the last tick (`send_block_correction`).
+    /// Their block entities are sent after the acknowledgement. Each is of the level named: one
+    /// left over when the player changes level is not the new level's block.
+    pub corrected_blocks: std::cell::RefCell<Vec<(horizon_core::LevelName, [i32; 3])>>,
     /// The locator bar's `waypoint_transmit_range` and `waypoint_receive_range` of the body (None each
     /// without the attribute), as read when its attributes had the revision given
     /// (`lan_waypoints::guest_waypoint_attributes`).
@@ -908,6 +916,43 @@ impl Guest {
         guest
     }
 
+    /// Creates an opt-in server-side virtual operator actor with permission level 4,
+    /// creative abilities, no TCP socket, and a bounded in-memory packet capture sink.
+    pub fn virtual_operator(
+        conn: u32,
+        uuid: u128,
+        name: String,
+        entity_id: i32,
+        (dimension, position): (String, [f64; 3]),
+        motion: Option<PlayerMotion>,
+        sink: Arc<super::virtual_op::CaptureSink>,
+    ) -> Self {
+        let init = GuestInit {
+            conn,
+            uuid,
+            name,
+            properties: Vec::new(),
+            info: ClientInformation::new(2),
+            brand: "horizon-vop".into(),
+            sender: PlayerSender::virtual_capture(sink),
+            latency: Arc::default(),
+            address: ([127, 0, 0, 1], 0).into(),
+            expected: false,
+        };
+        let mut guest =
+            Self::with_defaults(GuestKind::VirtualOperator, init, entity_id, position, 2);
+        guest.placed = true;
+        guest.loaded = true;
+        guest.loading = false;
+        guest.load_timeout = 0;
+        guest.permission = 4;
+        guest.game_mode = CREATIVE;
+        guest.abilities.update_for_mode(CREATIVE);
+        guest.dimension = dimension.into();
+        guest.motion = motion.map(Box::new);
+        guest
+    }
+
     /// Sends the play disconnect with `reason` and keeps `text` (the reason as the log's
     /// "lost connection" line gives it, as vanilla's), once: while the disconnect is pending a
     /// second one is refused and the first reason stands. Whether this call started it.
@@ -937,6 +982,15 @@ impl Guest {
     /// answers, and what may `perform_action`.
     pub fn is_fake(&self) -> bool {
         self.kind == GuestKind::Fake
+    }
+    /// Whether this guest is a dedicated-server virtual operator actor (`[virtual_operator]`).
+    pub fn is_virtual_operator(&self) -> bool {
+        self.kind == GuestKind::VirtualOperator
+    }
+    /// Whether packets sent directly to this guest (`Guest::send`) should be delivered:
+    /// network players over their connection, and virtual operators into their capture sink.
+    pub fn receives_packets(&self) -> bool {
+        matches!(self.kind, GuestKind::Network | GuestKind::VirtualOperator)
     }
     /// Whether the guest is online and placed in level `dimension`: one of the
     /// level's players (`ServerLevel.players`).
@@ -1100,6 +1154,7 @@ impl Guest {
             loaded: false,
             loading: true,
             load_timeout: CLIENT_LOADED_TIMEOUT,
+            restart_grace: None,
             loading_exempt_until: 0,
             unsent_exempt_until: 0,
             center: None,
@@ -1175,6 +1230,7 @@ impl Guest {
             sent_stuck: (0, 0),
             last_death: None,
             ack_up_to: std::cell::Cell::new(-1),
+            corrected_blocks: Default::default(),
             waypoint_ranges: std::cell::Cell::new(None),
             waypoint_icon: Default::default(),
             sent_selected: 0,
@@ -1256,7 +1312,7 @@ impl Guest {
             .send_many(run.iter().filter_map(|(_, s)| s.body()));
     }
     pub fn send(&self, packet: &play::Clientbound) {
-        if !self.participates_online() {
+        if !self.receives_packets() {
             return;
         }
         if self.record.is_some() {

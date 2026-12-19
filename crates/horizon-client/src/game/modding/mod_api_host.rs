@@ -546,6 +546,16 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
             support,
         )
     }
+    fn is_solid_render(&self, pos: [i32; 3]) -> Option<bool> {
+        if !(self.world.shape.contains_y(pos[1]) && self.world.loaded(pos[0], pos[2])) {
+            return None;
+        }
+        Some(
+            self.facts
+                .get(self.world.block(pos[0], pos[1], pos[2]))
+                .solid_render,
+        )
+    }
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         use mod_api::__private::game::Fields;
         let fields = entity.fields();
@@ -980,6 +990,9 @@ where
     fn block_state(&self, pos: [i32; 3]) -> Option<mod_api::BlockState> {
         mod_api::LevelHost::block_state(&*self.level, pos)
     }
+    fn is_solid_render(&self, pos: [i32; 3]) -> Option<bool> {
+        mod_api::LevelHost::is_solid_render(&*self.level, pos)
+    }
     fn state_block(&self, state: mod_api::BlockState) -> Option<&str> {
         mod_api::LevelHost::state_block(&*self.level, state)
     }
@@ -1213,6 +1226,19 @@ where
 
     fn level_event(&mut self, id: i32, pos: [i32; 3], data: i32) -> bool {
         self.level.native_level_event(id, pos, data)
+    }
+
+    fn explode(
+        &mut self,
+        source: Option<mod_api::EntityRef>,
+        center: [f64; 3],
+        radius: f32,
+        fire: bool,
+        interaction: mod_api::ExplosionInteraction,
+        settings: mod_api::ExplosionSettings,
+    ) -> bool {
+        self.level
+            .native_queued_explosion(source, center, radius, fire, interaction, settings)
     }
 
     fn update_neighbors(

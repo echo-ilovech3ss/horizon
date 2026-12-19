@@ -16,6 +16,7 @@ use horizon_platform::server_files::mod_http::ModHttp;
 use horizon_platform::server_files::properties::{
     DIFFICULTIES, GAME_MODES, ServerProperties, SystemEntropy,
 };
+use horizon_platform::server_files::virtual_operator::VirtualOperatorConfig;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, path::Path};
 
@@ -149,13 +150,13 @@ enabled = true               # false pauses it and keeps the webhook
 # ambient = 2
 # water_ambient = 5
 
-# Vanilla duplication exploits stay enabled by default (1:1 26.3 parity; docs/server.md).
-# Set any of these to true to disable that duplication path:
+# Set individual toggles to disable vanilla chunk loaders or duplication (docs/server.md).
 # [exploits]
 # disable_rail_duplication = true
 # disable_carpet_duplication = true
 # disable_gravity_block_duplication = true
 # disable_tnt_duplication = true
+# disable_vanilla_chunk_loaders = true  # load travel destinations without ticking them
 
 # Players in separate areas of a level are ticked in parallel, each area (a region) on a thread of its own
 # (docs/hosting.md). Not vanilla's serial tick, so off. To turn it on:
@@ -169,6 +170,14 @@ enabled = true               # false pauses it and keeps the webhook
 # local_hosts = ["nas.lan:8080"]   # names that may resolve to a local address (a name in hosts may not)
 # max_body_kib = 1024        # the longest response body, 1 to 8192
 # timeout_seconds = 10       # the longest a request may take, 1 to 30
+#
+# Server-side virtual operator for driving player-scoped mod commands and menus from the console/RCON (`vop`).
+# Hidden from players, tab list, `/list`, sleep voting, and mob caps. Off by default:
+# [virtual_operator]
+# enabled = true
+# name = "VirtualOp"         # 1 to 16 printable ASCII characters without spaces
+# uuid = ""                  # optional fixed UUID; empty derives a deterministic VirtualOperator v3 UUID
+# log_capacity = 256         # bounded in-memory capture ring buffer size (16 to 4096)
 "##;
 
 /// Each typed setting: its section, its name, and the vanilla key it writes.
@@ -286,7 +295,7 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
-    /// `[exploits]` (docs/server.md): opt-in vanilla duplication toggles, read by the game; written only when not default.
+    /// `[exploits]` (docs/server.md): opt-in chunk loading and duplication toggles, read by the game; written only when not default.
     #[serde(default, skip_serializing_if = "Exploits::is_default")]
     pub exploits: Exploits,
     /// `[regions]` (docs/hosting.md): region ticking, passed to the game; written only when it isn't the default.
@@ -300,6 +309,10 @@ pub struct Config {
     /// written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Proxy::is_default")]
     pub proxy: Proxy,
+    /// `[virtual_operator]`: opt-in server-side virtual admin actor for the console (`vop`);
+    /// written only when it isn't the default.
+    #[serde(default, skip_serializing_if = "VirtualOperatorConfig::is_default")]
+    pub virtual_operator: VirtualOperatorConfig,
 }
 
 /// `[regions]`: `enabled = true` ticks the world by resident regions on threads of their own (the game's
@@ -1010,6 +1023,7 @@ impl Config {
         self.prune_chunks.check()?;
         self.entities.check()?;
         self.mod_http.check()?;
+        self.virtual_operator.check()?;
         if !(1..=3600).contains(&self.proxy.hold_seconds) {
             return Err("proxy.hold_seconds must be from 1 to 3600".into());
         }
@@ -1515,6 +1529,34 @@ fn windows_rename_path(path: &Path) -> io::Result<Vec<u16>> {
     }
     wide.push(0);
     Ok(wide)
+}
+
+/// A running older supervisor only accepts the loader toggle in `[properties]`.
+/// Promote it once the upgraded supervisor owns the server directory.
+pub fn promote_loader_toggle(dir: &Path) -> Result<(), String> {
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join(FILE);
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let key = "disable_vanilla_chunk_loaders";
+    let Some(value) = doc
+        .get_mut("properties")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|props| props.remove(key))
+        .and_then(|item| item.as_bool())
+    else {
+        return Ok(());
+    };
+    if doc
+        .get("exploits")
+        .and_then(|section| section.get(key))
+        .is_none()
+    {
+        set(&mut doc, "exploits", key, &toml::Value::Boolean(value));
+    }
+    let updated = doc.to_string();
+    Config::parse(&updated)?;
+    replace(&path, &updated).map_err(|e| e.to_string())
 }
 
 /// Sets one typed setting in `server.toml` (`whitelist on`), keeping the owner's comments.
@@ -2290,6 +2332,31 @@ words_file = \"../a.txt\"
     }
 
     #[test]
+    fn upgrading_the_supervisor_moves_a_loader_property_once_and_respects_an_explicit_setting() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-loader-toggle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        let key = "disable_vanilla_chunk_loaders";
+        for (explicit, expected) in [
+            ("", true),
+            ("[exploits]\ndisable_vanilla_chunk_loaders = false", false),
+        ] {
+            let text = format!("[properties]\n{key} = true\nother = 1 # keep\n{explicit}\n");
+            std::fs::write(&path, text).unwrap();
+            promote_loader_toggle(&dir).unwrap();
+            let config = Config::load(&dir).unwrap();
+            assert_eq!(config.exploits.disable_vanilla_chunk_loaders, expected);
+            assert!(!config.properties.contains_key(key));
+            let updated = std::fs::read_to_string(&path).unwrap();
+            assert!(updated.contains("other = 1 # keep"));
+            promote_loader_toggle(&dir).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn exploits_toggles_default_to_vanilla_and_round_trip() {
         let def = Config::default().exploits;
         assert!(def.is_default());
@@ -2297,6 +2364,7 @@ words_file = \"../a.txt\"
         assert!(!def.disable_carpet_duplication);
         assert!(!def.disable_gravity_block_duplication);
         assert!(!def.disable_tnt_duplication);
+        assert!(!def.disable_vanilla_chunk_loaders);
         assert!(!TEMPLATE.lines().any(|l| l.trim() == "[exploits]"));
         let rendered_default = render(&Config::default());
         assert!(
@@ -2304,7 +2372,7 @@ words_file = \"../a.txt\"
             "{rendered_default}"
         );
         let smp = Config::parse(&format!(
-            "{TEMPLATE}\n[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\ndisable_tnt_duplication = true\n"
+            "{TEMPLATE}\n[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\ndisable_tnt_duplication = true\ndisable_vanilla_chunk_loaders = true\n"
         ))
         .unwrap();
         assert!(!smp.exploits.is_default());
@@ -2312,6 +2380,7 @@ words_file = \"../a.txt\"
         assert!(smp.exploits.disable_carpet_duplication);
         assert!(smp.exploits.disable_gravity_block_duplication);
         assert!(smp.exploits.disable_tnt_duplication);
+        assert!(smp.exploits.disable_vanilla_chunk_loaders);
         assert_eq!(Config::parse(&render(&smp)).unwrap(), smp);
         // Partial section keeps omitted toggles at vanilla false.
         let partial = Config::parse("[exploits]\ndisable_rail_duplication = true\n").unwrap();
@@ -2319,7 +2388,9 @@ words_file = \"../a.txt\"
         assert!(!partial.exploits.disable_carpet_duplication);
         assert!(!partial.exploits.disable_gravity_block_duplication);
         assert!(!partial.exploits.disable_tnt_duplication);
+        assert!(!partial.exploits.disable_vanilla_chunk_loaders);
         // Unknown keys and wrong types are refused.
+        assert!(Config::parse("[exploits]\ndisable_vanilla_chunk_loaders = 0\n").is_err());
         assert!(Config::parse("[exploits]\ndisable_rail_duplication = 0\n").is_err());
         assert!(Config::parse("[exploits]\ndisable_unknown_duplication = true\n").is_err());
     }
@@ -2747,5 +2818,31 @@ words_file = \"../a.txt\"
         let mut c = Config::default();
         c.anticheat.log = "logs/anticheat.log".into();
         c.check().unwrap();
+    }
+
+    #[test]
+    fn virtual_operator_section_is_opt_in_and_validated() {
+        let default = Config::parse("").unwrap();
+        assert!(!default.virtual_operator.enabled);
+        assert!(
+            !toml::to_string(&default)
+                .unwrap()
+                .contains("virtual_operator")
+        );
+
+        let enabled = Config::parse(
+            "[virtual_operator]\nenabled = true\nname = \"OpsBot\"\nlog_capacity = 128\n",
+        )
+        .unwrap();
+        assert!(enabled.virtual_operator.enabled);
+        assert_eq!(enabled.virtual_operator.name, "OpsBot");
+        assert_eq!(enabled.virtual_operator.log_capacity, 128);
+        enabled.check().unwrap();
+
+        assert!(
+            Config::parse("[virtual_operator]\nenabled = true\nname = \"bad name\"\n").is_err()
+        );
+
+        assert!(Config::parse("[virtual_operator]\nunknown_key = true\n").is_err());
     }
 }

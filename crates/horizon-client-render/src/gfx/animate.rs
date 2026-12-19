@@ -61,6 +61,7 @@ enum Writer {
     Cpu {
         frames: Vec<Vec<u8>>,
         textures: Vec<wgpu::Texture>,
+        scratch: Vec<u8>,
     },
 }
 
@@ -72,6 +73,8 @@ pub(crate) struct SpriteAnimator {
     size: u32,
     /// The layers the last `animate` rewrote, counted over all arrays.
     changed: Vec<u32>,
+    /// The `(layer, frame)` pairs the last `animate` rewrote (for material companions).
+    changed_frames: Vec<(u32, usize)>,
     /// Whether each sprite layer has an animation.
     is_animated: Vec<bool>,
     /// Layers whose uploaded animation chains hold a texel with alpha > 252
@@ -270,9 +273,11 @@ impl SpriteAnimator {
                 writer: Writer::Cpu {
                     frames,
                     textures: textures.to_vec(),
+                    scratch: Vec::new(),
                 },
                 size,
                 changed: Vec::new(),
+                changed_frames: Vec::new(),
                 is_animated,
                 opaque_alpha_layers,
                 has_modes,
@@ -356,6 +361,7 @@ impl SpriteAnimator {
             writer: Writer::Gpu { jobs, pipeline },
             size,
             changed: Vec::new(),
+            changed_frames: Vec::new(),
             is_animated,
             opaque_alpha_layers,
             has_modes,
@@ -413,13 +419,9 @@ impl SpriteAnimator {
         &self.changed
     }
 
-    /// The frame selected for this layer, including animation modes.
-    pub(super) fn current_frame(&self, layer: u32) -> Option<usize> {
-        self.sprites
-            .iter()
-            .find(|s| s.animation.layer == layer)?
-            .shown
-            .map(|b| b.frame)
+    /// The `(layer, frame)` pairs the last `animate` rewrote (for material companions).
+    pub(super) fn changed_frames(&self) -> &[(u32, usize)] {
+        &self.changed_frames
     }
 
     /// [`Self::animate_with`] with the Polytone animation modes' inputs the renderer was last given.
@@ -459,9 +461,13 @@ impl SpriteAnimator {
         if self.collect(tick, inputs, active) == 0 {
             return;
         }
-        let (jobs, pipeline) = match &self.writer {
+        let (jobs, pipeline) = match &mut self.writer {
             Writer::Gpu { jobs, pipeline } => (jobs, pipeline),
-            Writer::Cpu { frames, textures } => {
+            Writer::Cpu {
+                frames,
+                textures,
+                scratch,
+            } => {
                 for group in &mut self.groups {
                     let (frames, texture) = (&frames[group.buffer], &textures[group.array]);
                     for job in group.jobs.as_chunks::<JOB_BYTES>().0 {
@@ -469,6 +475,7 @@ impl SpriteAnimator {
                         let job: [u32; 5] = std::array::from_fn(|i| u32::from_le_bytes(words[i]));
                         for level in 0..texture.mip_level_count() {
                             let width = self.size >> level;
+                            mix_level(frames, job, width, scratch);
                             uploads.texture(
                                 encoder,
                                 wgpu::TexelCopyTextureInfo {
@@ -483,7 +490,7 @@ impl SpriteAnimator {
                                 },
                                 width,
                                 width,
-                                &mix_level(frames, job, width),
+                                scratch,
                             );
                         }
                     }
@@ -524,6 +531,7 @@ impl SpriteAnimator {
     ) -> usize {
         let mut count = 0;
         self.changed.clear();
+        self.changed_frames.clear();
         for sprite in &mut self.sprites {
             if let Some(active) = active {
                 let layer = sprite.animation.layer as usize;
@@ -539,6 +547,8 @@ impl SpriteAnimator {
             }
             sprite.shown = Some(blend);
             self.changed.push(sprite.animation.layer);
+            self.changed_frames
+                .push((sprite.animation.layer, blend.frame));
             let job = [
                 sprite.layer,
                 sprite.frames[blend.frame],
@@ -591,9 +601,16 @@ fn pipeline(device: &wgpu::Device) -> Option<(wgpu::ComputePipeline, wgpu::BindG
 }
 
 /// `animate.wgsl` on the CPU: one `width` wide level of a job
-/// (`[layer, current, next, millis, edge]`) from `frames`' chains.
-fn mix_level(frames: &[u8], [_, current, next, millis, edge]: [u32; 5], width: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity((width * width * 4) as usize);
+/// (`[layer, current, next, millis, edge]`) from `frames`' chains, written into `out`.
+fn mix_level(
+    frames: &[u8],
+    [_, current, next, millis, edge]: [u32; 5],
+    width: u32,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve((width * width * 4) as usize);
+    let inv = 1000 - millis;
     for y in 0..width {
         for x in 0..width {
             let texel = if width >= edge {
@@ -609,12 +626,13 @@ fn mix_level(frames: &[u8], [_, current, next, millis, edge]: [u32; 5], width: u
                 continue;
             }
             let b = &frames[at(next)..at(next) + 4];
-            out.extend(a.iter().zip(b).map(|(&a, &b)| {
-                ((u32::from(a) * (1000 - millis) + u32::from(b) * millis + 500) / 1000) as u8
-            }));
+            out.extend(
+                a.iter().zip(b).map(|(&a, &b)| {
+                    ((u32::from(a) * inv + u32::from(b) * millis + 500) / 1000) as u8
+                }),
+            );
         }
     }
-    out
 }
 
 /// The first level's edge of a layer's chains: its native side when that is a power of two
@@ -1136,17 +1154,20 @@ mod tests {
         let count = animator.collect(1, None, Some(&active));
         assert_eq!(count, 1);
         assert_eq!(animator.changed, vec![1]);
+        assert_eq!(animator.changed_frames(), [(1, 1)]);
 
         // When active is empty, 0 are collected
         let count = animator.collect(2, None, Some(&[0]));
         assert_eq!(count, 0);
         assert!(animator.changed.is_empty());
+        assert!(animator.changed_frames().is_empty());
 
         // When active is [3, 5], both 3 and 5 are collected
         let active = [1_u64 << 3 | 1_u64 << 5];
         let count = animator.collect(3, None, Some(&active));
         assert_eq!(count, 2);
         assert_eq!(animator.changed, vec![3, 5]);
+        assert_eq!(animator.changed_frames(), [(3, 0), (5, 0)]);
 
         // When active is None, all out-of-date sprites update
         let count = animator.collect(5, None, None);
