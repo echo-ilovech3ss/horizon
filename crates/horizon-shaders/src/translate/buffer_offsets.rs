@@ -647,7 +647,8 @@ fn type_layout<'a>(
             let name = tokens[*name_at];
             let b = if let Some(b) = builtin_layout(name, layout) {
                 b
-            } else if let Some(def) = structs.get(name) {
+            } else {
+                let def = structs.get(name)?;
                 if visiting.contains(&name) {
                     return None;
                 }
@@ -663,8 +664,6 @@ fn type_layout<'a>(
                 );
                 visiting.pop();
                 result?
-            } else {
-                return None;
             };
             (b, dims.as_slice())
         }
