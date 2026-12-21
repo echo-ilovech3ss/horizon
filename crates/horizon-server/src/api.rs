@@ -823,6 +823,7 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
         endpoint["fingerprint"] = json!(tls.fingerprint);
     }
     write_private(&path, endpoint.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let failures = Mutex::new(VecDeque::new());
     let handle = move |request: &Request| {
         // A page in a browser can't send the token, and a rebound DNS name can't pass as this address.
         let authorised = request
@@ -830,6 +831,10 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
             .and_then(|h| h.strip_prefix("Bearer "))
             .is_some_and(|t| same_token(t.trim(), &token));
         if !authorised {
+            // Only wrong tokens are slowed: a stranger's guesses must not lock the owner out.
+            if !note_failure(&mut failures.lock().unwrap(), Instant::now()) {
+                return Response::error(429, "too many wrong tokens: wait a minute");
+            }
             return Response::error(401, "missing or wrong token (see .horizon/api.json)");
         }
         if !request
@@ -855,6 +860,16 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
     };
     served.map_err(|e| e.to_string())?;
     Ok(Endpoint(path))
+}
+
+/// Counts a wrong token; false once [`panel::FAILURES_PER_MINUTE`] of them came in the last minute.
+fn note_failure(failures: &mut VecDeque<Instant>, now: Instant) -> bool {
+    failures.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
+    if failures.len() >= panel::FAILURES_PER_MINUTE {
+        return false;
+    }
+    failures.push_back(now);
+    true
 }
 
 /// The API's routes, for the CLI (with the token) and the panel (with a session).
@@ -1327,6 +1342,19 @@ mod tests {
             Some("v2")
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn wrong_tokens_are_limited_per_minute() {
+        let (mut failures, start) = (VecDeque::new(), Instant::now());
+        for _ in 0..10 {
+            assert!(note_failure(&mut failures, start));
+        }
+        assert!(!note_failure(
+            &mut failures,
+            start + Duration::from_secs(59)
+        ));
+        assert!(note_failure(&mut failures, start + Duration::from_secs(60)));
     }
 
     #[test]
@@ -2519,7 +2547,7 @@ mod tests {
     fn tls_true_with_no_keystore_generates_reuses_and_pins() {
         use std::io::Read;
         let dir = tls_test_dir("tls-self-signed");
-        let token = "a-token-for-tls-testing";
+        let token = "a-token-for-tls-testing-on-a-public-bind";
         write_api_config(
             &dir,
             &format!("[api]\nbind = \"0.0.0.0:0\"\ntoken = \"{token}\"\ntls = true\n"),

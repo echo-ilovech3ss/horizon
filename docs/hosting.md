@@ -719,7 +719,8 @@ name: locally, dial `127.0.0.1:8131` instead; for a remote call, bind the reacha
 certificate includes it and use that IP in the URL. The certificate is generated once on the first start:
 changing `api.bind` later keeps the old certificate, so delete `.horizon/api-keystore.p12` and
 `.horizon/api-keystore-password` to regenerate it, or configure `api.tls_keystore`. The
-token and `Host` rules stay the same; a
+token and `Host` rules stay the same, except that a token of your own must be 32 characters or more on an address
+that isn't loopback or tailnet, and after 10 wrong tokens in a minute further wrong ones get `429`; a
 `0.0.0.0` bind already accepts any `IP:port` `Host` matching the bind's port. The API can't change
 `[engine]`, `[panel]`, `[api]` or `[discord]`, nor turn on RCON or another remote console.
 

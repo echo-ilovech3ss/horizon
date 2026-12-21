@@ -29,7 +29,7 @@ const SESSION_HEADER: &str = "x-horizon-session";
 /// How long a login link works.
 const LINK_LIFE: Duration = Duration::from_secs(600);
 /// Failed logins allowed per minute before the panel refuses them for a while.
-const FAILURES_PER_MINUTE: usize = 10;
+pub(crate) const FAILURES_PER_MINUTE: usize = 10;
 const SESSIONS: usize = 32;
 /// A session unused this long ends: an open page polls every second, so this ends closed tabs and asleep machines.
 const SESSION_IDLE: Duration = Duration::from_secs(12 * 60 * 60);

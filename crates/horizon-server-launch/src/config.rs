@@ -676,11 +676,18 @@ impl Api {
     }
 
     fn check(&self) -> Result<(), String> {
-        self.address()?;
+        let address = self.address()?;
         let token = self.token.trim();
         if !token.is_empty() && (token.len() < 16 || token.chars().any(|c| !c.is_ascii_graphic())) {
             return Err(
                 "api.token must be 16 characters or more, without spaces (or \"\": a random one)"
+                    .into(),
+            );
+        }
+        if !token.is_empty() && token.len() < 32 && !private(address.ip()) {
+            return Err(
+                "api.token must be 32 characters or more when api.bind is not loopback or tailnet \
+                 (or \"\": a random one)"
                     .into(),
             );
         }
