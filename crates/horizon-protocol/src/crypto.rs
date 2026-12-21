@@ -7,7 +7,14 @@ use sha1::{Digest, Sha1};
 
 mod blocks;
 pub use blocks::Blocks as Aes128;
+#[cfg(not(target_arch = "x86_64"))]
 use blocks::LANES;
+
+pub mod session;
+pub use session::{
+    KeyExchange, OPTION_COMPRESSION, OPTION_ENCRYPTION, Peer, SessionInfo, SessionKeys, Side,
+    public_key_from_der,
+};
 
 /// AES/CFB8 stream state for one direction of a connection.
 #[derive(Clone)]
@@ -32,6 +39,11 @@ impl Cfb8 {
     /// Decryption knows every ciphertext byte up front, so the registers of
     /// [`LANES`] bytes in a row are known together and encrypted at once.
     pub fn decrypt(&mut self, data: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.aes.cfb8_decrypt(&mut self.register, data);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         for run in data.chunks_mut(LANES) {
             // The register, then this run's ciphertext: byte i's register
             // is window[i..i + 16].
@@ -180,6 +192,7 @@ pub fn uuid_string(u: u128) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::blocks::LANES;
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {

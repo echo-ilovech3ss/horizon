@@ -48,6 +48,13 @@ impl Stream {
             Self::Detached => Ok(()),
         }
     }
+    fn read_timeout(&self) -> std::io::Result<Option<Duration>> {
+        match self {
+            Self::Tcp(s) => s.read_timeout(),
+            Self::Memory(p) => Ok(*p.timeout.lock().unwrap()),
+            Self::Detached => Ok(None),
+        }
+    }
     fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_write_timeout(timeout),
@@ -396,6 +403,10 @@ impl Connection {
         self.reader.older_client = session.clone();
         self.writer.older_client = session;
     }
+    /// The older release this connection's client speaks to ([`Self::adapt`]), `None` for the pinned one.
+    pub fn older_server(&self) -> Option<crate::adapter::ServerVersion> {
+        self.reader.adapter.as_ref().map(|s| s.version)
+    }
     /// The older release this connection's client is on ([`Self::serve_older`]), `None` for the pinned one.
     pub fn older_client(&self) -> Option<crate::adapter::ServerVersion> {
         self.reader.older_client.as_ref().map(|s| s.version)
@@ -410,14 +421,43 @@ impl Connection {
         self.reader.threshold = t;
         self.writer.threshold = t;
     }
+    /// Connection.setupInboundCompression: what arrives is read with `threshold` (negative disables).
+    pub fn set_compression_inbound(&mut self, threshold: i32) {
+        self.reader.threshold = usize::try_from(threshold).ok();
+    }
+    /// Connection.setupOutboundCompression: what is sent is written with `threshold`.
+    pub fn set_compression_outbound(&mut self, threshold: i32) {
+        self.writer.threshold = usize::try_from(threshold).ok();
+    }
     /// Connection.setEncryptionKey: both directions keyed with the shared secret.
     pub fn enable_encryption(&mut self, secret: &[u8; 16]) {
-        let mut decrypt = Cfb8::new(secret, secret);
+        self.enable_encryption_keys((secret, secret), (secret, secret));
+    }
+    /// Connection.setInboundEncryptionKey: only what arrives is decrypted from now on.
+    pub fn enable_inbound_encryption(&mut self, key: &[u8; 16], iv: &[u8; 16]) {
+        let mut decrypt = Cfb8::new(key, iv);
         // Bytes already read past the last packet were sent encrypted.
         let r = &mut self.reader;
         decrypt.decrypt(&mut r.buffer[r.start..r.end]);
         self.reader.decrypt = Some(decrypt);
-        self.writer.encrypt = Some(Cfb8::new(secret, secret));
+    }
+    /// Connection.setOutboundEncryptionKey: only what is sent is encrypted from now on.
+    pub fn enable_outbound_encryption(&mut self, key: &[u8; 16], iv: &[u8; 16]) {
+        self.writer.encrypt = Some(Cfb8::new(key, iv));
+    }
+    /// Connection.setEncryptionKey with 26.4's per-direction keys and IVs: `inbound` decrypts what
+    /// arrives, `outbound` encrypts what is sent, each as `(key, iv)`.
+    pub fn enable_encryption_keys(
+        &mut self,
+        inbound: (&[u8; 16], &[u8; 16]),
+        outbound: (&[u8; 16], &[u8; 16]),
+    ) {
+        let mut decrypt = Cfb8::new(inbound.0, inbound.1);
+        // Bytes already read past the last packet were sent encrypted.
+        let r = &mut self.reader;
+        decrypt.decrypt(&mut r.buffer[r.start..r.end]);
+        self.reader.decrypt = Some(decrypt);
+        self.writer.encrypt = Some(Cfb8::new(outbound.0, outbound.1));
     }
     pub fn send(&mut self, body: &[u8]) -> Result<()> {
         self.writer.send(body)
@@ -738,6 +778,9 @@ impl ConnReader {
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
         Ok(self.stream.set_read_timeout(timeout)?)
     }
+    pub fn read_timeout(&self) -> Result<Option<Duration>> {
+        Ok(self.stream.read_timeout()?)
+    }
     /// Reads give up at `deadline`, however slowly the bytes come: each read of the socket waits
     /// no longer than what is left of it (nor than `read`, the timeout outside it), and one that
     /// would start after it fails as a read timeout. A plain read timeout restarts with every
@@ -765,6 +808,17 @@ impl Framing {
         match self {
             Self::Memory => Ok(body.to_vec()),
             Self::Network(t) => frame::contents(body, t),
+        }
+    }
+    /// Prepare contents, clearing and reusing `out`.
+    pub fn contents_into(self, body: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Memory => {
+                out.clear();
+                out.extend_from_slice(body);
+                Ok(())
+            }
+            Self::Network(t) => frame::contents_into(body, t, out),
         }
     }
     /// Prepare contents, retaining ownership when no compression is needed.
@@ -829,6 +883,14 @@ impl ConnWriter {
         self.adapter
             .as_ref()
             .and_then(|a| a.legacy_secure_chat_enforcement())
+    }
+
+    /// The hashed biome seed an older server sent last ([`crate::adapter::Session::biome_seed`]), live
+    /// after the writer moved to another thread; `None` for the pinned release, whose chunks carry their
+    /// biomes zoomed.
+    pub fn biome_seed_observer(&self) -> impl Fn() -> Option<i64> + Send + Sync + 'static {
+        let adapter = self.adapter.clone();
+        move || adapter.as_ref().map(|a| a.biome_seed())
     }
 
     /// Observe live secure-chat metadata after moving the writer to another thread.
@@ -989,6 +1051,45 @@ impl ConnWriter {
             return Ok(());
         }
         self.send_contents(&self.contents(body)?)
+    }
+    /// Frame one packet body (VarInt id + payload) into `out` without writing it yet,
+    /// mirroring [`Self::send`] for batched writers.
+    pub fn frame_body_into(
+        &mut self,
+        body: &[u8],
+        scratch: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if !self.for_client_is_plain() {
+            for body in self.for_client(body)? {
+                self.framing().contents_into(&body, scratch)?;
+                self.frame_into(scratch, out);
+            }
+            return Ok(());
+        }
+        if let Some(a) = self.adapter.clone() {
+            if let Some(body) = a.serverbound(body)? {
+                self.framing().contents_into(&body, scratch)?;
+                self.frame_into(scratch, out);
+            }
+            for body in a.take_outgoing() {
+                self.framing().contents_into(&body, scratch)?;
+                self.frame_into(scratch, out);
+            }
+            return Ok(());
+        }
+        self.framing().contents_into(body, scratch)?;
+        self.frame_into(scratch, out);
+        Ok(())
+    }
+    /// Write bytes already framed by [`Self::frame_into`] or [`Self::frame_body_into`].
+    pub fn write_framed(&mut self, framed: &[u8]) -> Result<()> {
+        #[cfg(windows)]
+        if self.write_limit.is_some() {
+            return self.write_frame(&mut [IoSlice::new(framed)]);
+        }
+        self.stream.write_all(framed)?;
+        Ok(())
     }
     /// Send a frame whose contents [`Self::contents`] made for this transport.
     pub fn send_contents(&mut self, contents: &[u8]) -> Result<()> {
@@ -1313,8 +1414,8 @@ mod tests {
     }
 
     /// A published body for an older client is in that client's numbering: the rewriter reads it
-    /// under this release's id and what it makes goes back down. 1.21.4 numbers custom_payload one
-    /// up from 26.3.
+    /// under this release's id and what it makes goes back down. 1.21.5 numbers custom_payload
+    /// 26, one up from pinned 26.4's 25 (1.21.4's 25 is the pinned one now).
     #[test]
     fn a_rewriter_reads_an_older_clients_published_payload() {
         use crate::packets::custom_payload::CustomPayload;
@@ -1331,7 +1432,7 @@ mod tests {
                 true
             }
         }
-        let version = crate::adapter::ServerVersion::V1_21_4;
+        let version = crate::adapter::ServerVersion::V1_21_5;
         let body = Clientbound::CustomPayload(CustomPayload {
             channel: "test:small".into(),
             data: vec![1, 2],
@@ -1375,7 +1476,8 @@ mod tests {
             Clientbound::AddEntity(AddEntity {
                 id: 5,
                 uuid: 9,
-                kind: 100,
+                // Pinned 100 has no 1.21.4 counterpart (the spawn would be dropped); 1 maps to 1.
+                kind: 1,
                 position: [1.5, 64.0, -3.25],
                 velocity: [0.25, 0.5, -0.125],
                 pitch: 0,

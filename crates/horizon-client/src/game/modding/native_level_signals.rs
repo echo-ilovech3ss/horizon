@@ -187,6 +187,9 @@ impl LevelHost for ReadLevel<'_, '_> {
         }
         self.game.block_entity_data(entity)
     }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        self.game.block_entity_data_at(pos)
+    }
     fn block_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::BlockState> {
         self.game.world.block(x, y, z).try_into_api().ok()
     }
@@ -317,6 +320,13 @@ impl LevelHost for ReadLevel<'_, '_> {
             face,
             support,
         )
+    }
+    fn is_solid_render(&self, pos: [i32; 3]) -> Option<bool> {
+        if !self.game.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return None;
+        }
+        let state = self.game.world.block(pos[0], pos[1], pos[2]);
+        Some(self.game.res.facts().get(state).solid_render)
     }
     fn can_see_sky(&self, pos: [i32; 3]) -> Option<bool> {
         Some(super::native_viewed_levels::world_can_see_sky(

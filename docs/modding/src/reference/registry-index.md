@@ -6,6 +6,18 @@ Submit your project page and version file in a pull request on horizon-mods ([Pu
 Versions are pinned by SHA-256. The launcher and website read schema 1 of `index.json`.
 The format is defined by `horizon_mod_package::index` and `horizon_mod_package::modpack`.
 
+## Using 26.4 and 26.3 packages on 26.4.1
+
+Keep the original `game`, file and hash together. The 26.4.1 launcher can offer a release built for 26.4 (the release just before it, with the same registries) or for 26.3 (26.4 never shipped as a nightly, so 26.3 players move straight to 26.4.1) under these rules.
+
+- Content and WebAssembly mods need API 0.2. WebAssembly versions whose `mod.wasm` imports removed host calls or uses the pre-named-calls transport are skipped by "Works with my build" and the version picker. The launcher also checks the downloaded manifest for game internals and `mod.wasm` imports before installation.
+- Native source needs a uses table for its pin and matching API fingerprints in the selected SDK. Mods that touch game code, including mixins, loops and internals, need a new pin. Native binaries still require the exact build and target.
+- Horizon shaders need a shader API line served by the installed game. Shaders-folder packs have no API line.
+- Resource and data packs display an older-version warning. The game checks the pack's declared format range when enabling it.
+- Modpacks keep their exact game requirement.
+
+The launcher still checks revocations, capabilities, hashes and signatures. This exception covers exactly two pairs, 26.4 → 26.4.1 and 26.3 → 26.4.1 (`PREVIOUS_GAMES`). Packages built for any other game, 26.2 included, are not offered across versions.
+
 ## Repository page fields
 
 Place `horizon-registry.toml` at your repository root in the newest release tag
@@ -26,7 +38,7 @@ entry leaves out.
     "categories": ["utility"], "tags": ["hud"], "screenshots": ["https://...png"],
     "versions": [{
       "version": "0.1.0", "published": "2026-10-24", "changelog": "",
-      "api": "0.2", "side": "client", "capabilities": ["registries"], "game": "26.3",
+      "api": "0.2", "side": "client", "capabilities": ["registries"], "game": "26.4.1",
       "file": { "name": "coords_hud-0.1.0.hmod", "url": "https://github.com/horizon-rust/horizon-mods/releases/download/...",
                 "size": 438, "sha256": "e113...", "signature": "untrusted comment: ...\n...\ntrusted comment: ...\n...\n" }
     }]
@@ -57,6 +69,7 @@ entry leaves out.
 | `side`, `capabilities` | A mod's, read from its manifest during validation. |
 | `game` | The Minecraft version it is for. |
 | `requires` | A modpack's mods: `{ id, version, sha256 }`, each a version in this index with that hash. |
+| `wasm` | Optional object recorded for WebAssembly mods (`.hmod` with `[wasm]`): `denied_calls` (host `Owner::method` imports refused by this Horizon, omitted when empty), `legacy_transport` (true for pre-named-calls binaries importing `horizon::host` without named `Owner::method#<sig>` calls, omitted when false), and `sdk` (`made_for` build id from `uses.json`, when present). Absent for content mods and older index entries. |
 | `file` | A plain name with the kind's extension (`.hmod`, `.hpack`, `.zip`, `.hshader`), an `https://` URL (the registry's release `https://github.com/horizon-rust/horizon-mods/releases/download/<id>-<version>/<name>`, or an asset of the project's own repository, `https://github.com/<owner>/<repo>/releases/download/<tag>/<name>`: the launcher accepts exactly these shapes), the size (at most 64 MiB), the lowercase hex SHA-256, and the `.minisig` text when the project has a key. |
 | `revoked` | Files taken down: one file by `sha256`, or every version of `id` without it. The launcher refuses to install them and turns installed copies off with the reason. |
 
@@ -106,7 +119,7 @@ name = "Cozy"
 version = "1.0.0"
 description = "Coordinates and a calm render distance."
 authors = ["Horizon"]
-game = "26.3"
+game = "26.4.1"
 
 [[mods]]
 id = "coords_hud"

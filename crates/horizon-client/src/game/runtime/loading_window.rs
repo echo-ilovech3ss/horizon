@@ -290,7 +290,6 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
 /// options, packs, mods, control socket, benchmark and world selection the
 /// old `run` did after loading. `None` means a harness or dedicated run
 /// finished here instead.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn start_game<'a>(
     res: &'a Arc<Resources>,
     pack: PackResources,
@@ -494,14 +493,10 @@ pub(super) fn start_game<'a>(
                 .with_user(|| game.options.player_name());
             title.last_server = game.settings.file.string("lastServer");
             title.skip_multiplayer_warning = game.settings.file.bool("skipMultiplayerWarning");
-            // Gui.addInitialScreens: the accessibility onboarding comes first,
-            // and having queued it makes the initial title keep its logo
-            // through the fade-in (`new TitleScreen(true, LogoRenderer(keep))`).
-            let onboarding = game.settings.file.bool("onboardAccessibility");
-            if onboarding {
+            // Gui.addInitialScreens: the accessibility onboarding comes first.
+            if game.settings.file.bool("onboardAccessibility") {
                 title.start_onboarding();
             }
-            title.start_title_fade(onboarding);
             game.show_title(title);
         }
     }

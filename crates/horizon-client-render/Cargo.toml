@@ -19,6 +19,7 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "saf
 horizon-assets = { path = "../horizon-assets" }
 horizon-client-core = { path = "../horizon-client-core" }
 horizon-client-input = { path = "../horizon-client-input" }
+horizon-controllers = { path = "../horizon-controllers" }
 horizon-splitscreen = { path = "../horizon-splitscreen" }
 horizon-command = { path = "../horizon-command" }
 horizon-core = { path = "../horizon-core" }
@@ -37,6 +38,7 @@ horizon-protocol = { path = "../horizon-protocol" }
 horizon-pvp-hud = { path = "../horizon-pvp-hud" }
 horizon-shader-api = { path = "../horizon-shader-api" }
 horizon-shaders = { path = "../horizon-shaders" }
+horizon-simd = { path = "../horizon-simd" }
 horizon-system = { path = "../horizon-system" }
 horizon-threads = { path = "../horizon-threads" }
 horizon-world = { path = "../horizon-world" }

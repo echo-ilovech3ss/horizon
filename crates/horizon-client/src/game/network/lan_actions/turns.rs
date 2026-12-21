@@ -379,7 +379,7 @@ impl Game<'_> {
         // A player frozen for a hand-over must keep its saved record unchanged.
         motion.invulnerable = abilities.invulnerable || g.handover.is_some();
         // `ServerPlayer.isInvulnerableTo`'s connection term, as of now.
-        motion.client_loaded = g.client_loaded();
+        motion.client_loaded = g.client_loaded() && !g.restart_protected();
         // The mods' collision exclusions are the guest's (arismoko/horizon#3717).
         motion
             .collision_exclusions
@@ -727,7 +727,7 @@ impl Game<'_> {
         let turn_events = self
             .player
             .as_mut()
-            .map(|p| std::mem::take(&mut p.events))
+            .map(|p| std::mem::replace(&mut p.events, TURN_EVENT_POOL.take()))
             .unwrap_or_default();
         // A turn opened inside this one is still open (see below): the state in place is that
         // turn's player's, so the callbacks would tell it as this player's.
@@ -1311,7 +1311,8 @@ impl Game<'_> {
                 self.provenance_finished_guests.push(conn);
             }
         }
-        for event in turn_events {
+        let mut turn_events = turn_events;
+        for event in turn_events.drain(..) {
             match event {
                 MotionEvent::Health(horizon_client::health::HealthEvent::DamageBroadcast {
                     source,
@@ -1320,6 +1321,9 @@ impl Game<'_> {
                 MotionEvent::LavaBurn { pitch } => self.guest_lava_burn(conn, pitch),
                 _ => {}
             }
+        }
+        if turn_events.capacity() <= 64 {
+            TURN_EVENT_POOL.set(turn_events);
         }
         self.stat_criteria_changed(&name, stat_events);
         self.finish_ender_request(conn);
@@ -1385,16 +1389,7 @@ impl Game<'_> {
     /// reaches every player around but the hurt one, whose own client plays it
     /// from `handleDamageEvent` (arismoko/horizon#4149).
     pub(super) fn guest_hurt_sound(&mut self, conn: u32, sound: &str) {
-        let Some(at) = self
-            .lan
-            .as_ref()
-            .and_then(|host| host.hub.guest(conn))
-            .map(|g| g.position)
-        else {
-            return;
-        };
-        self.audio.play_unshared(sound, Some(at), 1.0, 1.0);
-        self.send_level_sound(LevelSound::new(sound, at, 1.0, 1.0), Some(conn));
+        self.own_sound(conn, sound, 1.0, 1.0);
     }
 
     /// `Entity.lavaHurt`'s GENERIC_BURN for a guest whose lava hit landed:
@@ -1493,6 +1488,12 @@ impl Game<'_> {
         self.mode = crate::game::game_mode::mode_from_id(id);
         self.creative = self.mode == GameMode::Creative;
     }
+}
+
+thread_local! {
+    /// The empty event list the next turn's body starts with: the last turn's, emptied, so its
+    /// events (a move records one each) do not grow a list afresh every tick.
+    static TURN_EVENT_POOL: std::cell::Cell<Vec<MotionEvent>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 #[cfg(test)]

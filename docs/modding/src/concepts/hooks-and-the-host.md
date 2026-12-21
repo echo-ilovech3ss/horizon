@@ -202,6 +202,8 @@ announces the bound defaults; it does not rebind those defaults.
 
 `LevelHost` also carries redstone signal reads (`try_signal`, `try_direct_signal`, `try_direct_signal_to`, `try_best_neighbor_signal`, `try_has_neighbor_signal`) and `collision_shape(pos)`. The existing `LevelTicksHost` signal methods keep their non-optional results. Each `try_` signal read returns `Option`: `Some` on hosts that carry the simulation's ticks (placement, survival, tick, and shape-update hooks) and `None` where the callback's level has no signal view. `collision_shape(pos)` returns the block-local collision boxes at `pos` (empty for no collision; `None` for unloaded positions or outside the build height, without loading a chunk).
 
+`LevelHost` also provides `block_entity_data_at(pos)`: it reads the current block entity at a position as saved data without identity metadata, the same shape as `block_entity_data(entity)`. It returns `None` when no block entity is there, its chunk is not loaded, or the view cannot read one. This is the read to use from a hook that knows a position without an entity handle, such as `analog_output`.
+
 `LevelHost` has no random access: a draw from a read-only hook inside a level write would shift the level's random sequence away from vanilla's order. A hook that may draw is given a `LevelRandomHost`.
 `LevelRandomHost::with_random` draws from the level on the side running the hook.
 On the server it advances the same stream as `LevelRef::with_random`. On the client
@@ -213,7 +215,8 @@ same value when predicting movement.
 mod draws come in vanilla's order. Damage listeners (`living_incoming_damage`, `living_damage_pre`, `living_damage_post`) can call `level.hit()` on their `LevelRandomHost` to borrow a `HitHost` with read-only live views of the victim (`HitHost::victim`) and causing entity (`HitHost::causing`) as `LivingView`s, plus read-only access to their attachments via `view.holder()` (writes refuse with `AttachmentError::ReadOnlyHolder`). On wasm, `level.hit()` returns `None`: live bodies cannot cross the guest boundary. `LevelTicksHost` adds scheduling through
 `schedule_block_tick` and `schedule_fluid_tick`, while
 `LevelWriteHost` adds random access, `set_block`, `set_block_property`, `play_sound` and
-`send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events).
+`send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events)
+and `explode` (a queued `Level.explode`, going off when the write's events play).
 In a native `BlockPart::tick_block` callback, call `level.game_time()` on the
 `LevelWriteHost` passed to the callback. It returns `Some(tick)` in game ticks
 since the world started, using the same clock as the scheduler. It returns

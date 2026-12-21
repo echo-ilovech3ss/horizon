@@ -10,7 +10,7 @@
 //! by `post_glsl` and bound as vanilla binds it (`SamplerInfo`, `Globals`, the pass's
 //! own uniform blocks, a sampler per input: a target's colour or depth, or a
 //! `textures/effect/` image). Horizon's own WGSL stand-ins (`post_chain.wgsl`) for the
-//! vanilla `core/screenquad`, `post/rotscale`, `post/invert`, `post/blit`, `post/bits`,
+//! vanilla `core/screentriangle`, `post/rotscale`, `post/invert`, `post/blit`, `post/bits`,
 //! `post/color_convolve`, `post/box_blur` and `post/spiderclip` are only the fallback
 //! for a pass whose GLSL is missing or does not translate. A chain that cannot load
 //! (an unknown shader without a stand-in, a target the frame has no equivalent of)
@@ -335,8 +335,9 @@ impl Config {
 }
 
 /// A stand-in for a vanilla vertex shader: its entry point and uniform block.
-const VERTEX: [(&str, &str, &str); 2] = [
+const VERTEX: [(&str, &str, &str); 3] = [
     ("minecraft:core/screenquad", "vs_quad_gl", ""),
+    ("minecraft:core/screentriangle", "vs_quad_gl", ""),
     ("minecraft:post/rotscale", "vs_rotscale", "RotScaleConfig"),
 ];
 // The stand-ins are the fallback for a pass whose GLSL is missing or does not translate.
@@ -968,7 +969,6 @@ impl PostEffects {
     }
 
     /// A pass over the resources' own GLSL (`PostChain.createPass`).
-    #[allow(clippy::too_many_arguments)]
     fn translated_pass(
         root: &ResourceSource,
         device: &wgpu::Device,
@@ -1286,7 +1286,6 @@ impl PostEffects {
     /// depth buffer, for a pass that reads the depth of `minecraft:main` (it must
     /// allow `TEXTURE_BINDING`; without it that depth reads as 1). Returns whether
     /// any chain ran.
-    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         device: &wgpu::Device,
@@ -1554,7 +1553,6 @@ impl PostEffects {
         pass.draw(0..3, 0..1);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_chain(
         &mut self,
         device: &wgpu::Device,
@@ -1725,7 +1723,6 @@ impl PostEffects {
     }
 
     /// `PostPass.addToFrame`'s execution for a translated pass.
-    #[allow(clippy::too_many_arguments)]
     fn draw_translated(
         &self,
         device: &wgpu::Device,
@@ -1812,7 +1809,6 @@ impl PostEffects {
     }
 
     /// `PostPass.addToFrame`'s execution: one fullscreen triangle.
-    #[allow(clippy::too_many_arguments)]
     fn run_pass(
         &mut self,
         device: &wgpu::Device,
@@ -1940,12 +1936,12 @@ mod tests {
     const INVERT_THEN_BLIT: &str = r#"{
         "targets": { "swap": {} },
         "passes": [
-            { "vertex_shader": "minecraft:core/screenquad",
+            { "vertex_shader": "minecraft:core/screentriangle",
               "fragment_shader": "minecraft:post/invert",
               "inputs": [ { "sampler_name": "In", "target": "minecraft:main" } ],
               "output": "swap",
               "uniforms": { "InvertConfig": [ { "name": "InverseAmount", "type": "float", "value": 1.0 } ] } },
-            { "vertex_shader": "minecraft:core/screenquad",
+            { "vertex_shader": "minecraft:core/screentriangle",
               "fragment_shader": "minecraft:post/blit",
               "inputs": [ { "sampler_name": "In", "target": "swap", "bilinear": true } ],
               "output": "minecraft:main",
@@ -2262,7 +2258,7 @@ mod tests {
         };
         let root = scratch(
             "unknown",
-            r#"{"passes":[{"vertex_shader":"minecraft:core/screenquad","fragment_shader":"minecraft:post/nope",
+            r#"{"passes":[{"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"minecraft:post/nope",
                 "inputs":[{"sampler_name":"In","target":"minecraft:main"}],"output":"minecraft:main"}]}"#,
         );
         let source = ResourceSource::directory(root.clone());
@@ -2366,10 +2362,10 @@ mod tests {
         let root = scratch(
             "upright",
             r#"{"targets":{"swap":{}},"passes":[
-            {"vertex_shader":"minecraft:core/screenquad","fragment_shader":"minecraft:post/blit",
+            {"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"minecraft:post/blit",
              "inputs":[{"sampler_name":"In","target":"minecraft:main"}],"output":"swap",
              "uniforms":{"BlitConfig":[{"name":"ColorModulate","type":"vec4","value":[1.0,1.0,1.0,1.0]}]}},
-            {"vertex_shader":"minecraft:core/screenquad","fragment_shader":"minecraft:post/blit",
+            {"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"minecraft:post/blit",
              "inputs":[{"sampler_name":"In","target":"swap"}],"output":"minecraft:main",
              "uniforms":{"BlitConfig":[{"name":"ColorModulate","type":"vec4","value":[1.0,1.0,1.0,1.0]}]}}]}"#,
         );
@@ -2699,7 +2695,7 @@ mod tests {
         let Some((device, queue)) = device() else {
             return;
         };
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         let source = ResourceSource::directory(root.clone());
         if !root
             .join("assets/minecraft/post_effect/invert.json")
@@ -2734,7 +2730,7 @@ mod tests {
         let Some((device, queue)) = device() else {
             return;
         };
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         let source = ResourceSource::directory(root.clone());
         if !root
             .join("assets/minecraft/post_effect/invert.json")

@@ -199,7 +199,6 @@ impl Game<'_> {
     /// Plays sound event `sound` at `at` with an explicit `seed`, leaving out
     /// `except` if given (`ServerLevel.playSeededSound(except, x, y, z, ...)`).
     /// Does not advance the sound-seed stream.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn level_play_seeded_sound(
         &mut self,
         level: LevelRef,
@@ -270,7 +269,6 @@ impl Game<'_> {
     /// and optionally bound to `binding.entity`, drawing from the sound-seed
     /// stream only when `seed` is `None` (`Level.playSeededSound` passes one):
     /// false when it can't be sent.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn native_queue_sound(
         &mut self,
         level: LevelRef,
@@ -393,6 +391,28 @@ impl Game<'_> {
                 force: false,
             },
         )
+    }
+    /// `level_send_particles` for a mod's own particle type with four numbers of its own
+    /// (`ParticleOptions::data`): a provider reads them as `ModParticle::state` when the
+    /// particle spawns. False for any other type and for a non-finite number.
+    pub(super) fn level_send_particles_data(
+        &mut self,
+        level: LevelRef,
+        options: &ParticleOptions,
+        data: [f32; 4],
+        at: [f64; 3],
+        spread: [f64; 3],
+        speed: f64,
+        count: i32,
+    ) -> bool {
+        if options.mod_particle.is_none() || !data.into_iter().all(f32::is_finite) {
+            return false;
+        }
+        let options = ParticleOptions {
+            data,
+            ..options.clone()
+        };
+        self.level_send_particles(level, &options, None, at, spread, speed, count)
     }
     /// `level_send_particles` around each of `positions`, in order, in one call: all of
     /// them are queued or none, if any would be refused. Each is still a request of its own,
@@ -838,7 +858,7 @@ mod tests {
                 game.lan_global_events,
                 [("minecraft:overworld", 1023, [1, 64, 2], 0)]
             );
-            assert_eq!(game.lan_entity_events, [(10, 3)]);
+            assert_eq!(game.queued_entity_packets(), [(10, 3)]);
 
             let sent = packets(&rx);
             assert_eq!(sent.len(), 2);

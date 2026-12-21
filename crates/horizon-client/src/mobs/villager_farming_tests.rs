@@ -9,7 +9,7 @@ fn resources() -> &'static std::path::Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         let scratch = std::env::temp_dir().join(format!("fresh-farming-{}", std::process::id()));
         let dir = scratch.join("mod");
         let mut files = vec![(
@@ -116,6 +116,7 @@ fn mod_farmland_is_a_secondary_site_and_farming_target() {
                 level,
                 events: &mut events,
                 now: 1000,
+                delta: 1,
                 refresh: false,
             };
             assert!(harvest().try_start(&mut m, &mut cx));
@@ -180,6 +181,7 @@ fn mod_crops_are_harvested_only_at_their_vanilla_templates_max_age() {
                         level,
                         events: &mut events,
                         now: 1000,
+                        delta: 1,
                         refresh: false,
                     },
                     &mut 0,
@@ -216,6 +218,7 @@ fn farmer_plants_a_declared_items_block() {
                     level,
                     events: &mut events,
                     now: 1000,
+                    delta: 1,
                     refresh: false,
                 },
                 &mut 0,
@@ -267,6 +270,7 @@ fn farming_uses_the_first_tagged_block_item_and_consumes_one_seed() {
                     level,
                     events: &mut events,
                     now: 1000,
+                    delta: 1,
                     refresh: false,
                 },
                 &mut 0,
@@ -302,6 +306,7 @@ fn farming_uses_the_first_tagged_block_item_and_consumes_one_seed() {
                     level,
                     events: &mut events,
                     now: 1001,
+                    delta: 1,
                     refresh: false,
                 },
                 &mut 0,
@@ -486,6 +491,7 @@ fn planting_posts_block_place_with_villager_and_crop_state() {
                     level: &mut test_level.level(),
                     events: &mut events,
                     now: 1000,
+                    delta: 1,
                     refresh: false,
                 },
                 &mut 0,

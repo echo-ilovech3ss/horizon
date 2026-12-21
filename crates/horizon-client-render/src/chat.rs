@@ -895,6 +895,13 @@ impl Chat {
     pub fn shows(&self, source: ChatSource) -> bool {
         self.abilities.shows(source)
     }
+    /// ChatComponent.clearMessages(true) reloads command history after
+    /// clearing the ordinary messages typed on this connection.
+    pub fn clear_with_history(&mut self) {
+        self.clear();
+        self.recent.clear();
+        self.recent.extend(self.commands.iter().cloned());
+    }
     pub fn clear(&mut self) {
         self.messages.clear();
         self.lines.clear();
@@ -1730,9 +1737,11 @@ fn byte_at(s: &str, chars: usize) -> usize {
 fn chars_to(s: &str, byte: usize) -> usize {
     s[..byte.min(s.len())].chars().count()
 }
-/// `Mth.clamp(int)`: the minimum wins over a smaller maximum.
+/// `CommandSuggestions.getScreenX` (26.4): `Math.clamp(v, 0, Math.max(0, hi))`,
+/// so a usage box wider than the input clamps to the 0 minimum instead of
+/// taking the smaller maximum `Mth.clamp` (26.3) gave.
 fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
-    if v < lo { lo } else { v.min(hi) }
+    v.clamp(lo, hi.max(lo))
 }
 /// `CommandSuggestions.getLastWordIndex`: after the last whitespace run.
 fn last_word_index(s: &str) -> usize {

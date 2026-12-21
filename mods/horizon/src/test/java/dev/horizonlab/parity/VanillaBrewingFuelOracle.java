@@ -14,14 +14,13 @@ import net.minecraft.world.item.component.BrewingFuel;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.loot.LootContext;
 
 /** Calls native stack lookup, slot predicates, provider records and serverTick without a server. */
 public final class VanillaBrewingFuelOracle {
     static LootContext context;
     static final class World extends ServerLevel {
-        World() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
+        World() { super(null, null, null, null, null, null, List.of(), false); }
         @Override public void blockEntityChanged(BlockPos pos) {}
         @Override public void updateNeighbourForOutputSignal(BlockPos pos, Block block) {}
     }

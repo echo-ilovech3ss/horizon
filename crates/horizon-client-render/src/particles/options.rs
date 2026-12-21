@@ -11,7 +11,8 @@ pub struct ParticleOptions {
     /// RGB(A) for dust, spells, entity effects and tinted leaves.
     pub color: [f32; 4],
     /// `DustParticleOptions.scale`, `PowerParticleOption.power`, `SpellParticleOption.power`,
-    /// `SculkChargeParticleOptions.roll`, `ShriekParticleOption.delay`.
+    /// `SculkChargeParticleOptions.roll`, `ShriekParticleOption.delay`,
+    /// `BubbleColumnUpParticleOptions.popChance`, `WaterCurrentDownParticleOptions.radius`.
     pub scale: f32,
     /// `DustColorTransitionOptions.toColor` (`color` is the from colour).
     pub to_color: [f32; 3],
@@ -40,6 +41,8 @@ pub struct ParticleOptions {
     /// `nextInt(40) + 10` after constructing the particle. Set by the client for an older
     /// server only, never read from the wire.
     pub legacy_trail_lifetime: bool,
+    /// A mod particle type's own numbers (`ModParticle::state` at spawn); zero otherwise.
+    pub data: [f32; 4],
     pub source: Option<std::sync::Arc<str>>,
     pub polytone_seed: Option<std::sync::Arc<super::polytone::Seed>>,
 }
@@ -59,6 +62,7 @@ impl ParticleOptions {
             mod_particle: None,
             legacy_entity_effect: None,
             legacy_trail_lifetime: false,
+            data: [0.0; 4],
             polytone_seed: None,
             source: None,
         }
@@ -125,6 +129,20 @@ impl ParticleOptions {
         Self {
             scale: roll,
             ..Self::simple(ParticleType::SculkCharge)
+        }
+    }
+    /// `BubbleColumnUpParticleOptions(popChance)` (`HALF_POP` is 0.5).
+    pub fn bubble_column_up(pop_chance: f32) -> Self {
+        Self {
+            scale: pop_chance,
+            ..Self::simple(ParticleType::BubbleColumnUp)
+        }
+    }
+    /// `WaterCurrentDownParticleOptions(radius)` (`DEFAULT` is 0.5).
+    pub fn current_down(radius: f32) -> Self {
+        Self {
+            scale: radius,
+            ..Self::simple(ParticleType::CurrentDown)
         }
     }
     /// `ShriekParticleOption(delay)`.

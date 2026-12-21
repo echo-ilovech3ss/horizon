@@ -73,7 +73,7 @@ public final class VanillaPlayerTickOracle {
 
         /** The fixture allocates past this, since the level's own set-up would start a server. */
         Scene() {
-            super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            super(null, null, null, null, null, null, List.of(), false);
         }
 
         @Override
@@ -314,7 +314,9 @@ public final class VanillaPlayerTickOracle {
         var factory = new net.minecraft.world.level.chunk.PalettedContainerFactory(
             net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY),
             Blocks.AIR.defaultBlockState(), null,
-            net.minecraft.world.level.chunk.Strategy.createForBiomes(ids), biome, null);
+            biome,
+            net.minecraft.world.level.chunk.Strategy.createForBiomes(ids), null,
+            net.minecraft.world.level.chunk.Strategy.createForBiomes(ids), null);
         scene.chunk = new net.minecraft.world.level.chunk.ProtoChunk(
             new net.minecraft.world.level.ChunkPos(0, 0),
             net.minecraft.world.level.chunk.UpgradeData.EMPTY,
@@ -343,7 +345,7 @@ public final class VanillaPlayerTickOracle {
         }
         out.append(']');
         Files.writeString(Path.of(args[0]), out + "\n");
-        if (args.length > 1) {
+        if (args.length > 2) {
             // The sleeper's tick (Player.tick's bed-rule branch, then
             // LivingEntity's bed-gone check): a standing bed whose rule
             // refuses stops the sleep at counter 100, a missing bed wakes
@@ -385,7 +387,7 @@ public final class VanillaPlayerTickOracle {
                     .append('}');
             }
             sleepOut.append(']');
-            Files.writeString(Path.of(args[1]), sleepOut + "\n");
+            Files.writeString(Path.of(args[2]), sleepOut + "\n");
         }
         System.exit(0);
     }

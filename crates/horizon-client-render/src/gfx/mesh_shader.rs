@@ -4,7 +4,6 @@
 //! 2D indirect dispatch safety, 4-band front-to-back compaction, and two-phase conservative
 //! reversed-Z Hi-Z meshlet occlusion culling.
 
-#[allow(unused_imports)]
 pub use crate::mesher::meshlet::{GpuMeshlet, MeshletDesc};
 
 /// The mesh shader feature in wgpu.
@@ -12,11 +11,8 @@ pub(in crate::gfx) const MESH_SHADER: wgpu::Features = wgpu::Features::EXPERIMEN
 
 /// Default quads emitted per mesh shader workgroup (1 lane per quad, 16 quads = 64 verts, 32 prims,
 /// halving LDS usage for ~2x higher RDNA2 CU occupancy).
+#[cfg(test)]
 pub const MESH_SLICE_QUADS: u32 = 16;
-
-/// Default workgroup size used by the direct mesh shader (1 lane per quad).
-#[allow(dead_code)]
-pub const MESH_WORKGROUP_SIZE: u32 = MESH_SLICE_QUADS;
 
 /// Pass filter selecting only opaque, non-fading quads (`fs_opaque` / `ms_vis_opaque`).
 pub const PASS_OPAQUE: u32 = 1;
@@ -43,6 +39,7 @@ const CUTOUT_SCAN_SUMS_INDIRECT_OFFSET: u64 = 96;
 const CULL_MIN_STORAGE_BUFFERS: u32 = 10;
 
 /// Margin matching `mesher/sides.rs` when testing eye-to-bucket plane orientation.
+#[cfg(test)]
 const MESHLET_MARGIN: f32 = 1.0 / 16.0;
 
 /// Distance squared (blocks^2) beyond which a single-frame camera move is treated as a teleport
@@ -191,7 +188,6 @@ pub(in crate::gfx) fn mesh_frame_allowed(inputs: &MeshGateInputs) -> bool {
 }
 
 /// Whether `device` was opened with mesh shaders.
-#[allow(dead_code)]
 pub(in crate::gfx) fn on(device: &wgpu::Device) -> bool {
     device.features().contains(MESH_SHADER)
 }
@@ -271,7 +267,7 @@ pub(in crate::gfx) fn resolve_with(
 }
 
 /// Resolves the switch from an optional `HORIZON_MESH_SHADER` value alone (setting = `Mdi`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(in crate::gfx) fn resolve(var: Option<&std::ffi::OsStr>) -> Switch {
     resolve_with(var, crate::graphics::TerrainPipelineMode::Mdi)
 }
@@ -281,11 +277,45 @@ pub(in crate::gfx) fn switch_with(setting: crate::graphics::TerrainPipelineMode)
     resolve_with(std::env::var_os(ENV_VAR).as_deref(), setting)
 }
 
+/// Minimum useful mesh dispatch capacity for enabling the terrain mesh pipeline.
+///
+/// The cull pass dispatches slices per arena page and clamps each dispatch to device limits.
+/// Apple7/Apple8 report only 1,024 workgroups, which can truncate ordinary scenes (#24141).
+/// This threshold avoids selecting mesh on those devices; the per-page frame check also guards
+/// against overflow on devices with higher limits.
+pub(in crate::gfx) const MIN_MESH_DISPATCH_WORKGROUPS: u32 = 1 << 16;
+
+/// Most workgroups one 2D mesh dispatch can launch under `limits`, as `write_2d_mesh_dispatch`
+/// shapes it: `x` capped by the per-dimension and total limits, `y` by what the total leaves.
+pub(in crate::gfx) fn mesh_dispatch_capacity(limits: &wgpu::Limits) -> u64 {
+    let max_dim = limits.max_mesh_workgroups_per_dimension.clamp(1, 65_535);
+    let max_total = limits.max_mesh_workgroup_total_count.max(1);
+    dispatch_capacity(max_dim, max_total)
+}
+
+fn dispatch_capacity(max_dim: u32, max_total: u32) -> u64 {
+    let wg_x = max_dim.min(max_total);
+    u64::from(wg_x) * u64::from(max_dim.min(max_total / wg_x))
+}
+
+fn pages_fit_dispatch(
+    mut counts: impl Iterator<Item = usize>,
+    slices_per_meshlet: usize,
+    capacity: u64,
+) -> bool {
+    counts.all(|count| (count as u64).saturating_mul(slices_per_meshlet as u64) <= capacity)
+}
+
+/// Whether `limits` offer enough capacity to make the mesh pipeline useful.
+pub(in crate::gfx) fn dispatch_fits_frame(limits: &wgpu::Limits) -> bool {
+    mesh_dispatch_capacity(limits) >= u64::from(MIN_MESH_DISPATCH_WORKGROUPS)
+}
+
 /// Computes the adapter offer status for hardware mesh shaders (`MeshPipelineOffer`).
 pub(super) fn adapter_offer(adapter: &wgpu::Adapter) -> crate::graphics::MeshPipelineOffer {
     if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
         crate::graphics::MeshPipelineOffer::Software
-    } else if adapter.features().contains(MESH_SHADER) {
+    } else if adapter.features().contains(MESH_SHADER) && dispatch_fits_frame(&adapter.limits()) {
         crate::graphics::MeshPipelineOffer::Offered
     } else {
         crate::graphics::MeshPipelineOffer::Unsupported
@@ -349,7 +379,7 @@ pub(in crate::gfx) fn shader_with(cfg: MeshShaderConfig) -> String {
 }
 
 /// Assembled terrain + direct mesh shader WGSL source (`MeshShaderConfig::default()`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(in crate::gfx) fn shader() -> String {
     shader_with(MeshShaderConfig::default())
 }
@@ -360,7 +390,7 @@ pub(in crate::gfx) fn vis_shader_with(cfg: MeshShaderConfig) -> String {
 }
 
 /// Assembled terrain + Visbuffer direct mesh shader WGSL source (`MeshShaderConfig::default()`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(in crate::gfx) fn vis_shader() -> String {
     vis_shader_with(MeshShaderConfig::default())
 }
@@ -368,12 +398,6 @@ pub(in crate::gfx) fn vis_shader() -> String {
 /// GPU-side meshlet culling + compaction + Hi-Z compute shader WGSL source for `cfg`.
 pub(in crate::gfx) fn cull_shader_with(cfg: MeshShaderConfig) -> String {
     expand_mesh_wgsl(include_str!("../terrain_mesh_cull.wgsl"), cfg)
-}
-
-/// GPU-side meshlet culling + compaction + Hi-Z compute shader WGSL source.
-#[allow(dead_code)]
-pub(in crate::gfx) fn cull_shader() -> String {
-    cull_shader_with(MeshShaderConfig::default())
 }
 
 /// Computes safe 2D indirect workgroup dimensions `(wg_x, wg_y, 1)` for `total` workgroups
@@ -397,7 +421,7 @@ pub fn seen_bitset_words(resident_count: usize) -> usize {
 }
 
 /// Front-to-back distance band (`0..4` opaque, `4` cutout) matching `terrain_mesh_cull.wgsl::band_for`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn band_for_distance_sq(is_cutout: bool, dist_sq: f32) -> u32 {
     if is_cutout {
         4
@@ -413,7 +437,7 @@ pub fn band_for_distance_sq(is_cutout: bool, dist_sq: f32) -> u32 {
 }
 
 /// Number of mesh workgroup slices (`<= slice_quads` quads each) needed for `quad_count`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn meshlet_slices_for(quad_count: u8, slice_quads: u32) -> u32 {
     if quad_count == 0 {
         0
@@ -423,7 +447,7 @@ pub fn meshlet_slices_for(quad_count: u8, slice_quads: u32) -> u32 {
 }
 
 /// CPU reference matching `terrain_mesh_cull.wgsl::meshlet_facing`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn meshlet_facing(desc: &MeshletDesc, rel_eye: [f32; 3], rel_low: f32) -> bool {
     if desc.is_unbounded() {
         return true;
@@ -442,7 +466,7 @@ pub fn meshlet_facing(desc: &MeshletDesc, rel_eye: [f32; 3], rel_low: f32) -> bo
 }
 
 /// CPU reference matching `terrain_mesh_cull.wgsl::meshlet_in_frustum`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn meshlet_in_frustum(desc: &MeshletDesc, origin: [f32; 3], planes: &[[f32; 4]; 6]) -> bool {
     if desc.is_unbounded() {
         return true;
@@ -570,7 +594,7 @@ pub(in crate::gfx) fn terrain_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 }
 
 /// Mesh-stage-compatible `@group(0)` layout.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(in crate::gfx) fn group0_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("Terrain mesh group 0"),
@@ -579,7 +603,6 @@ pub(in crate::gfx) fn group0_layout(device: &wgpu::Device) -> wgpu::BindGroupLay
 }
 
 /// Mesh-stage-compatible `@group(1)` layout for an arena page.
-#[allow(dead_code)]
 pub(in crate::gfx) fn group1_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
         binding,
@@ -905,6 +928,15 @@ pub(in crate::gfx) struct MeshSectionStore {
 
 #[allow(dead_code)]
 impl MeshSectionStore {
+    /// Each page uses separate opaque and cutout dispatches; conservatively bound either one.
+    pub fn pages_fit_dispatch(&self) -> bool {
+        pages_fit_dispatch(
+            self.table.pages.values().map(|page| page.resident_count),
+            self.config.max_slices_per_meshlet() as usize,
+            dispatch_capacity(self.max_mesh_wg_dim, self.max_mesh_wg_total),
+        )
+    }
+
     fn invalidate_page(&mut self, page: u32) {
         if let Some(pg) = self.gpu_pages.get_mut(&page) {
             pg.prepared_revision = 0;
@@ -962,10 +994,6 @@ impl MeshSectionStore {
         for page in dead {
             self.retire_page(page);
         }
-    }
-
-    pub fn has_gpu_page(&self, page: u32) -> bool {
-        self.gpu_pages.contains_key(&page)
     }
 
     pub fn clear(&mut self) {
@@ -1260,7 +1288,6 @@ impl MeshSectionStore {
 
     /// Uploads dirty resident meshlets once per page revision, resets `seen_bits` on page revision
     /// changes or camera teleports, and executes Phase 1 compute culling + 4-band compaction.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_gpu_cull_pages<'a>(
         &mut self,
         device: &wgpu::Device,
@@ -1584,7 +1611,6 @@ fn create_page_bind_group(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_cull_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -1813,7 +1839,6 @@ pub(in crate::gfx) fn create_mesh_terrain_pipeline(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::gfx) fn create_mesh_terrain_pipeline_cached(
     device: &wgpu::Device,
     layout: Option<&wgpu::PipelineLayout>,
@@ -1848,7 +1873,6 @@ pub(in crate::gfx) fn create_mesh_terrain_pipeline_cached(
 /// Builds a direct mesh-only (`task: None`) pipeline with caller-specified color targets,
 /// depth compare/write state, and multisample state (shared by vanilla terrain, visbuffer,
 /// and future MRT / MSAA / v0.2 material pipelines).
-#[allow(clippy::too_many_arguments)]
 pub(in crate::gfx) fn create_mesh_terrain_pipeline_with(
     device: &wgpu::Device,
     label: Option<&str>,
@@ -1949,7 +1973,6 @@ impl MeshTerrain {
     /// Also returns the measured [`TerrainBackend`] recommendation so `Renderer::new` can apply
     /// `Auto (Flat)` / `Auto (MDI)` on the default path even when mesh shaders are not chosen
     /// or not offered by the adapter.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_autotuned(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2041,7 +2064,6 @@ impl MeshTerrain {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::gfx) fn new_with_config(
         device: &wgpu::Device,
         group0: &wgpu::BindGroupLayout,
@@ -2208,7 +2230,6 @@ impl MeshTerrain {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_gpu_cull_frame(
         &mut self,
         device: &wgpu::Device,
@@ -2347,6 +2368,42 @@ impl MeshTerrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_dispatch_capacity_applies_per_page() {
+        assert!(pages_fit_dispatch([512].into_iter(), 2, 1024));
+        assert!(!pages_fit_dispatch([1025].into_iter(), 1, 1024));
+        assert!(pages_fit_dispatch([512, 512].into_iter(), 2, 1024));
+    }
+
+    #[test]
+    fn mesh_dispatch_must_fit_a_frame() {
+        let limits = |dim, total| wgpu::Limits {
+            max_mesh_workgroups_per_dimension: dim,
+            max_mesh_workgroup_total_count: total,
+            ..Default::default()
+        };
+        // Metal Apple7/Apple8 (M1/M2): 1024 per draw drops all but 1024 slices of a frame (#24141).
+        assert_eq!(mesh_dispatch_capacity(&limits(1024, 1024)), 1024);
+        assert!(!dispatch_fits_frame(&limits(1024, 1024)));
+        // Metal Apple9 (2^20): x = 65 535 (dimension clamp), y = 2^20 / 65 535 = 16.
+        assert_eq!(
+            mesh_dispatch_capacity(&limits(1 << 20, 1 << 20)),
+            65_535 * 16
+        );
+        assert!(dispatch_fits_frame(&limits(1 << 20, 1 << 20)));
+        // Desktop Vulkan/D3D12: 65 535 per dimension, 2^22 total.
+        // x = 65 535, y = floor(2^22 / 65 535) = 64.
+        assert_eq!(
+            mesh_dispatch_capacity(&limits(65_535, 1 << 22)),
+            65_535 * 64
+        );
+        assert!(dispatch_fits_frame(&limits(65_535, 1 << 22)));
+        // Total below the dimension limit caps x and leaves one row.
+        assert_eq!(mesh_dispatch_capacity(&limits(65_535, 4096)), 4096);
+        // A device that reports no mesh limits is treated as one workgroup.
+        assert_eq!(mesh_dispatch_capacity(&limits(0, 0)), 1);
+    }
 
     fn validate_wgsl(label: &str, source: &str) -> naga::Module {
         let module = naga::front::wgsl::parse_str(source)
@@ -3026,7 +3083,7 @@ mod tests {
         let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
         let view_proj = proj * view;
         let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes.map(|p| p.to_array());
+        let planes = frustum.planes().map(|p| p.to_array());
 
         let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = view_proj.to_cols_array_2d();
@@ -3617,7 +3674,7 @@ mod tests {
         let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
         let view_proj = proj * view;
         let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes.map(|p| p.to_array());
+        let planes = frustum.planes().map(|p| p.to_array());
 
         let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = view_proj.to_cols_array_2d();
@@ -4702,7 +4759,7 @@ mod tests {
         let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
         let view_proj = proj * view;
         let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes.map(|p| p.to_array());
+        let planes = frustum.planes().map(|p| p.to_array());
 
         let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = view_proj.to_cols_array_2d();
@@ -5391,7 +5448,7 @@ mod tests {
         let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
         let view_proj = proj * view;
         let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes.map(|p| p.to_array());
+        let planes = frustum.planes().map(|p| p.to_array());
 
         let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = view_proj.to_cols_array_2d();

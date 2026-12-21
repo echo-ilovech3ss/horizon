@@ -100,7 +100,12 @@ impl<'de> Deserialize<'de> for Properties {
                 while let Some((Shared(k), Shared(v))) = map.next_entry()? {
                     pairs.push((k, v));
                 }
-                Ok(Properties(BlockProperties::from_shared(pairs)))
+                Ok(Properties(STRINGS.with(
+                    |s| match s.borrow_mut().as_mut() {
+                        Some(strings) => BlockProperties::from_shared_list(pairs, strings),
+                        None => BlockProperties::from_shared(pairs),
+                    },
+                )))
             }
         }
         deserializer.deserialize_map(PropertiesVisitor)
@@ -196,7 +201,7 @@ mod tests {
     #[test]
     fn matches_the_tree_built_registry() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3/facts.json");
+            .join("../../.local/horizon-client/26.4.1/facts.json");
         let Ok(bytes) = std::fs::read(&path) else {
             eprintln!("skipped: no prepared facts.json");
             return;

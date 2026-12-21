@@ -2860,7 +2860,7 @@ impl Game<'_> {
     ) {
         self.fire_anvil_craft_post(player, name, pos, craft);
     }
-    /// A smithing result was prepared for a server player at `pos`. Change it before it is sent.
+    /// Supply a result when no smithing recipe matched. To change or clear an existing result, use `prepare_smithing_result`.
     pub(in crate::game) fn native_prepare_smithing(
         &mut self,
         player: u128,
@@ -2870,7 +2870,7 @@ impl Game<'_> {
     ) {
         self.fire_prepare_smithing(player, name, pos, result);
     }
-    /// A crafting-grid result was prepared for a server player; `pos` is the crafting table, or None for the inventory grid. Change `result` before it is sent.
+    /// Supply a result when no crafting recipe matched. To change or clear an existing result, use `prepare_item_craft_result`.
     pub(in crate::game) fn native_prepare_item_craft(
         &mut self,
         player: u128,
@@ -5037,7 +5037,7 @@ impl Game<'_> {
         }
         self.apply_screen_with_mod_book(Screen::Mod, Some(owner));
         if !replacing_sub && self.mod_screen().is_some() {
-            self.native_replaced_screen = Some(Screen::Inventory);
+            self.native_replaced_screen = Some(ReplacedScreen::Stock(Screen::Inventory));
         }
         self.mod_screen() == Some(mod_id)
     }

@@ -822,7 +822,7 @@ pub(super) fn stage_pack(
     let frame_models = super::frames::bake_frames(&source);
     let mut creative = Creative::load(&root)?;
     creative
-        .set_pack_modifiers(horizon_client::polytone_creative_tabs::TabModifier::read_all(&root));
+        .set_pack_modifiers(horizon_client::pack_hooks::formats().creative_tab_modifiers(&root));
     progress.set(3);
     Ok(StagedPack {
         root,
@@ -1115,7 +1115,7 @@ mod tests {
     fn resource_pack_overrides_mod_and_vanilla() {
         use std::fs;
         let vanilla =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         assert!(
             vanilla.join("facts.json").is_file(),
             "prepared vanilla data required"
@@ -1292,7 +1292,7 @@ mod tests {
         wait_for_worker(&reload);
         let start = Instant::now();
         assert!(reload.finished(Some(start)).is_none());
-        reload.overlay.frame(start, 1.0);
+        reload.overlay.frame(start, 1.0, 0.0);
         let before = start + Duration::from_millis(999);
         assert!(reload.finished(Some(before)).is_none());
         let ready = start + Duration::from_secs(1);

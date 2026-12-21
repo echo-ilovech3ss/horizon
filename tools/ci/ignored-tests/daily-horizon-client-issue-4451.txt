@@ -1120,6 +1120,7 @@ horizon-client game::native_block_entity_refs::tests::a_level_hook_set_block_rep
 horizon-client game::native_block_entity_refs::tests::an_abort_puts_back_the_lock_and_the_loot_table_roll lib daily resources
 horizon-client game::native_block_entity_refs::tests::block_entities_in_a_box_are_listed_by_position lib daily resources
 horizon-client game::native_block_entity_refs::tests::player_opens_provider_and_refuses_non_provider lib daily resources
+horizon-client game::native_block_entity_refs::tests::reads_a_loaded_block_entity_by_position_from_level_views lib daily resources
 horizon-client game::native_block_entity_refs::tests::removing_a_block_entity_keeps_its_block lib daily resources
 horizon-client game::native_block_entity_refs::tests::retained_handles_reject_replacements_and_rollback_restores_identity lib daily resources
 horizon-client game::native_block_entity_refs::tests::viewers_follow_open_menus_per_level_and_leave_out_fake_players lib daily resources
@@ -1726,6 +1727,7 @@ horizon-client game::native_level_refs::tests::block_transform_preview_preserves
 horizon-client game::native_level_refs::tests::bounds_reads_follow_the_level_without_loading_chunks lib daily resources
 horizon-client game::native_level_refs::tests::check_light_queues_the_cell_with_the_light_edits lib daily resources
 horizon-client game::native_level_refs::tests::chunk_ticket_diagnostics_distinguish_direct_sources_and_propagated_status lib daily resources
+horizon-client game::native_level_refs::tests::compact_ticket_footprints_control_exact_ticking_area lib daily resources
 horizon-client game::native_level_refs::tests::fluid_flow_reads_the_current_that_pushes_entities lib daily resources
 horizon-client game::native_level_refs::tests::fluid_queries_answer_vanilla_values_at_a_position lib daily resources
 horizon-client game::native_level_refs::tests::forced_chunk_changes_the_ticket_sources_and_the_saved_set lib daily resources

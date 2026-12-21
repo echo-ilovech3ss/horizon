@@ -254,6 +254,7 @@ horizon_client::game::native_server::registered_commands::NativeCommandState::bu
 horizon_server_files::duration::DurationUnit  #21268
 horizon_server_files::duration::duration_parts  #21268
 horizon_server_files::duration::parse_duration  #21268
+horizon_world::worldgen::dripstone::LargeDripstoneFeature  #21345
 horizon_client::game::closest_space::closest_space_nudge  #21543
 horizon_client::game::prediction::close  #21543
 horizon_client::game::prediction::entity_near  #21543
@@ -267,7 +268,6 @@ horizon_client::game::Game<'_>::location_armor  kind=field  #21822
 horizon_client::game::enchant_effects::armor_changes  kind=fn  #21822
 horizon_items::primary_items::PrimaryAnswerTable  #22848
 horizon_items::primary_items::PrimaryAnswers  #22848
-horizon_client::game::world_entry::Game<'_>::resolve_parts  kind=method  #22848
 horizon_client_render::gfx::Frame<'_>::pvp  kind=field  #15379
 horizon_client_render::pvp::Frame  kind=struct  #15379
 horizon_client::game::load_conditions::Game<'_>::condition_root_needs_reload  #19801
@@ -364,6 +364,13 @@ horizon_client::game::deflect::redirectable  #22416
 horizon_client::game::explosion::redirectable_projectile_kind  #22416
 horizon_client::game::lan_actions::attack_checks::arrow_attackable  #22416
 horizon_client::game::creatures::pickable_projectile_hitboxes_into  #22416
+horizon_client_render::sound_events::Sentinel  #22313
+horizon_world::entity_fluid::FluidTagId  #22313
+horizon_client::game::commands::effects::Game<'_>::effect_arg  #22313
+horizon_client::game::commands::effects::Tracker::changed  kind=field  #22313
+horizon_client::game::commands::effects::effect_name  #22313
+horizon_client::game::screens::reporting_active  #22313
+horizon_client::game::screens::icon_id  #22313
 horizon_client::game::lan_screen::port_error  kind=fn  #22571
 horizon_client::game::armor_stands::Game<'_>::first_shulker_join  #22986
 horizon_client::game::commands::Game<'_>::clone_between  #22896
@@ -377,6 +384,9 @@ horizon_client::game::commands::Game<'_>::take_loot_table  #22866
 horizon_client::game::commands::Game<'_>::write_pending_loot  #22866
 horizon_client::game::native_block_entity_refs::Game<'_>::write_block_entity_data  #22866
 horizon_client::game::remote_camera::CameraEntities<'_>::holds  #23269
+horizon_client::game::dispenser::LAUNCH  #22313
+horizon_client::game::dispenser::optional_event  #22313
+horizon_client::game::dispenser::set_success  #22313
 horizon_client::game::perspective::Game<'_>::snap_player_model_pitch  kind=method  #23289
 horizon_client::game::campfire::Game<'_>::campfire_result_enabled  kind=method  #23371
 horizon_client_render::audio::Muffle  #21122
@@ -606,3 +616,54 @@ horizon_client_lib::lan::anticheat::StrikeStore  kind=struct  #25176
 horizon_client_lib::lan::hub::HostEvent::Ban::name  kind=field  #25176
 horizon_client_lib::lan::hub::HostEvent::Ban::reason  kind=field  #25176
 horizon_client_lib::lan::hub::HostEvent::Ban::uuid  kind=field  #25176
+horizon_client::game::lan_actions::eye_columns  #16643
+
+# The server permission service moved from horizon-client into horizon-gameplay (#25480).
+horizon_client::game::permission_service  kind=mod  #25480
+horizon_client::game::permission_service::DEFAULT_HANDLER_ID  kind=const  #25480
+horizon_client::game::permission_service::DefaultHandler  kind=struct  #25480
+horizon_client::game::permission_service::DefaultHandler::defaults  kind=field  #25480
+horizon_client::game::permission_service::DefaultHandler::levels  kind=field  #25480
+horizon_client::game::permission_service::HandlerFactory  kind=type  #25480
+horizon_client::game::permission_service::LevelSource  kind=type  #25480
+horizon_client::game::permission_service::MAX_HANDLER_ID_LEN  kind=const  #25480
+horizon_client::game::permission_service::ModAnswer  kind=struct  #25480
+horizon_client::game::permission_service::ModAnswer::answer  kind=field  #25480
+horizon_client::game::permission_service::ModAnswer::mod_id  kind=field  #25480
+horizon_client::game::permission_service::ModAnswers  kind=trait  #25480
+horizon_client::game::permission_service::NodeKey  kind=type  #25480
+horizon_client::game::permission_service::NodePolicy  kind=enum  #25480
+horizon_client::game::permission_service::PermissionHandler  kind=trait  #25480
+horizon_client::game::permission_service::PermissionService  kind=struct  #25480
+horizon_client::game::permission_service::PermissionService::factories  kind=field  #25480
+horizon_client::game::permission_service::PermissionService::failed  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::finish_gathering  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::for_region  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::gathered  kind=field  #25480
+horizon_client::game::permission_service::PermissionService::handler  kind=field  #25480
+horizon_client::game::permission_service::PermissionService::is_initialized  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::levels  kind=field  #25480
+horizon_client::game::permission_service::PermissionService::mark_setup_failed  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::new  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::node_policy  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::nodes  kind=field  #25480
+horizon_client::game::permission_service::PermissionService::query_with  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::register_handler_factory  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::register_node  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::set_level_source  kind=method  #25480
+horizon_client::game::permission_service::PermissionService::unanswered  kind=method  #25480
+horizon_client::game::permission_service::check_default  kind=fn  #25480
+
+# Creative now stores pack_hooks::TabModifier trait objects. The Polytone layouts
+# behind that hook are no longer reachable from the game's internals.
+horizon_polytone::creative_tabs::Addition  kind=struct  #15370
+horizon_polytone::creative_tabs::ItemPredicate  kind=enum  #15370
+horizon_polytone::creative_tabs::TabModifier  kind=struct  #15370
+
+# The graphics benchmark's autotune groups, scene measurements and vsync profile variants.
+horizon_bench::autotune::Group  kind=enum  #25540
+horizon_bench::autotune::SceneMeasurement  kind=struct  #25540
+horizon_client::game::graphics_tuning::Tuning::effective_recommendation  kind=method  #25540
+horizon_client::game::graphics_tuning::Tuning::vsync  kind=field  #25540
+horizon_client::game::graphics_tuning::profile_with_api  kind=fn  #25540
+horizon_client_lib::multiplayer::valid_icon  kind=fn  #18759

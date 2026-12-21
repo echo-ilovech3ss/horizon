@@ -7,7 +7,7 @@
 //! server the screen shows the server's menu (`ClientboundMountScreenOpenPacket`)
 //! and its clicks go out as container clicks; a server's players get theirs
 //! from game/network/lan_mount_menu.rs.
-use super::{Game, Screen};
+use super::{Game, ReplacedScreen, Screen};
 use horizon_client::{
     hud::{HudBatch, rgba},
     items::ItemStack,
@@ -162,14 +162,15 @@ impl Game<'_> {
         else {
             return false;
         };
-        // A stale identity from a replaced inventory must not survive into the
-        // mount menu; clearing after showing would wipe a fresh identity.
-        if self.native_replaced_screen == Some(Screen::Inventory) {
-            self.native_replaced_screen = None;
-        }
         // `handleMountScreenOpen` sizes the mount container from the
         // packet's columns (`getInventorySize(columns) == columns * 3`); the
         // caller has already held a non-positive or absurd count in bounds.
+        // A stale stock-inventory replacement identity must not carry into
+        // the mount menu; `show_mount_menu` records a fresh one if the mount
+        // screen itself is replaced.
+        if self.native_replaced_screen == Some(ReplacedScreen::Stock(Screen::Inventory)) {
+            self.native_replaced_screen = None;
+        }
         let columns = columns.min(MAX_MOUNT_COLUMNS);
         self.mount_menu.open = Some(Open {
             mob: entity,
@@ -648,7 +649,6 @@ impl Game<'_> {
     }
     /// `extractEntityInInventoryFollowsMouse` for a mob: depth-sorted,
     /// back-face-culled quads turned toward the cursor.
-    #[allow(clippy::too_many_arguments)]
     fn draw_mob_preview(
         &self,
         batch: &mut HudBatch,
@@ -873,10 +873,12 @@ mod tests {
             horizon_client::item_sync::from_network(&raw, &builtin, &Dynamic::default())
         };
         let stick = |holders: &[u8]| {
-            // Body, sound holder 0, no asset or overlay, present holder set.
-            let mut value = vec![6, 1, 0, 0, 1];
+            // Body, optional equip sound (holder 0), no asset or overlay,
+            // and a present allowed-entities set.
+            let mut value = vec![6, 1, 1, 0, 0, 1];
             value.extend_from_slice(holders);
-            value.extend_from_slice(&[1, 1, 1, 1, 0, 1]);
+            // Flags, then an optional shearing sound (also holder 0).
+            value.extend_from_slice(&[1, 1, 1, 1, 0, 1, 1]);
             let mut patch = vec![1, 0, EQUIPPABLE as u8, value.len() as u8];
             patch.extend(value);
             decode(0, patch)

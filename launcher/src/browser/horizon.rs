@@ -491,6 +491,8 @@ enum Blocked {
     TakenDown(String),
     /// Shader packs made for this shader API, which the installed game doesn't serve.
     OtherShaderApi(String),
+    /// Wasm mods whose versions for this game won't load on this Horizon.
+    IncompatibleWasm(index::WasmIncompatible),
 }
 
 /// Whether version `v` of `p` is a shader pack made for a shader API line the installed game
@@ -524,7 +526,19 @@ fn blocked(index: &Index, p: &index::Project) -> Option<Blocked> {
 }
 
 fn blocked_single(index: &Index, p: &index::Project) -> Option<Blocked> {
-    let for_game: Vec<&index::Version> = p.versions.iter().filter(|v| v.game == GAME).collect();
+    let for_game: Vec<&index::Version> = p
+        .versions
+        .iter()
+        .filter(|v| v.targets(&p.kind, GAME))
+        .collect();
+    if for_game.is_empty()
+        && p.kind == index::Kind::Mod
+        && p.versions
+            .iter()
+            .any(|v| index::previous_game(&v.game, GAME))
+    {
+        return Some(Blocked::EarlierSystem);
+    }
     if for_game.is_empty() || installable(index, p).is_some() {
         return None;
     }
@@ -533,6 +547,17 @@ fn blocked_single(index: &Index, p: &index::Project) -> Option<Blocked> {
         let apis: Vec<_> = for_game.iter().map(|v| v.api.as_str()).collect();
         if let Some(v) = index.installable_for(p, GAME, &apis) {
             return Some(Blocked::OtherShaderApi(v.api.clone()));
+        }
+    }
+    if p.kind == index::Kind::Mod {
+        // Relax only the Wasm compatibility check for browsing, keeping revocations and
+        // capability checks.
+        if let Some(why) = for_game.iter().find_map(|v| {
+            (v.capabilities.unknown().is_empty() && index.revoked(&p.id, &v.file.sha256).is_none())
+                .then(|| v.wasm_incompatible())
+                .flatten()
+        }) {
+            return Some(Blocked::IncompatibleWasm(why));
         }
     }
     let revoked = for_game
@@ -552,7 +577,8 @@ fn native_pin(v: &index::Version) -> Option<&str> {
 }
 
 fn built_for(index: &Index, p: &index::Project, blocked: Option<&Blocked>) -> Option<String> {
-    let v = installable(index, p).or_else(|| p.versions.iter().find(|v| v.game == GAME))?;
+    let v =
+        installable(index, p).or_else(|| p.versions.iter().find(|v| v.targets(&p.kind, GAME)))?;
     match p.kind {
         index::Kind::NativeMod => {
             let pin = native_pin(v)?;
@@ -599,6 +625,7 @@ fn project_of(index: &Index, p: &index::Project) -> Option<Project> {
             tr("Made for Horizon's earlier mod system: it can't be installed yet.").to_string()
         }
         Blocked::OtherShaderApi(api) => made_for_other_shader_api(&api),
+        Blocked::IncompatibleWasm(why) => incompatible_wasm(&why),
     });
     Some(Project {
         source: SourceId::Horizon,
@@ -687,7 +714,30 @@ fn version_of(index: &Index, p: &index::Project, v: &index::Version) -> Version 
             .revoked(&p.id, &v.file.sha256)
             .map(|r| format!("taken down: {}", r.reason))
             .or_else(|| unsupported_capabilities(&v.capabilities))
-            .or_else(|| needs_other_shader_api(p, v).then(|| other_shader_api(&v.api))),
+            .or_else(|| {
+                (index::previous_game(&v.game, GAME)
+                    && !v.targets(&p.kind, GAME)
+                    && p.kind == index::Kind::Mod)
+                    .then(|| {
+                        tr("Made for Horizon's earlier mod system: it can't be installed yet.")
+                            .to_string()
+                    })
+            })
+            .or_else(|| needs_other_shader_api(p, v).then(|| other_shader_api(&v.api)))
+            .or_else(|| v.wasm_incompatible().map(|why| incompatible_wasm(&why))),
+    }
+}
+
+fn incompatible_wasm(reason: &index::WasmIncompatible) -> String {
+    match reason {
+        index::WasmIncompatible::DeniedCalls(calls) => trf(
+            "Incompatible WebAssembly mod: imports removed host calls ({calls}) and needs a rebuild.",
+            &[("calls", &calls.join(", "))],
+        ),
+        index::WasmIncompatible::LegacyTransport => tr(
+            "Incompatible WebAssembly mod: built for an older Horizon mod ABI and needs a rebuild.",
+        )
+        .to_string(),
     }
 }
 
@@ -791,7 +841,7 @@ fn search_page(index: &Index, query: &Query) -> SearchPage {
                 || index
                     .group_of(p)
                     .iter()
-                    .any(|m| m.versions.iter().any(|v| v.game == GAME))
+                    .any(|m| m.versions.iter().any(|v| v.targets(&m.kind, GAME)))
         })
         .collect();
     let day = |p: &index::Project, newest: bool| {
@@ -855,7 +905,11 @@ fn finish_search(index: &Index, query: &Query, found: Vec<&index::Project>) -> S
             let unavailable = match blocked(index, p) {
                 None => false,
                 Some(_) if query.everything => true,
-                Some(Blocked::OtherShaderApi(_)) if !query.filters.works_on => true,
+                Some(Blocked::OtherShaderApi(_) | Blocked::IncompatibleWasm(_))
+                    if !query.filters.works_on =>
+                {
+                    true
+                }
                 _ => return None,
             };
             Some((p, unavailable))
@@ -1268,6 +1322,7 @@ impl<'a> InstallPlanner<'a> {
         v.game == GAME
             && self.index.revoked(&p.id, &v.file.sha256).is_none()
             && unsupported_capabilities(&v.capabilities).is_none()
+            && v.wasm_incompatible().is_none()
             && !needs_other_shader_api(p, v)
     }
 
@@ -1470,6 +1525,7 @@ pub fn candidates(id: &str) -> Result<Option<Vec<Candidate>>, String> {
                 v.game == GAME
                     && index.revoked(&p.id, &v.file.sha256).is_none()
                     && v.capabilities.unknown().is_empty()
+                    && v.wasm_incompatible().is_none()
                     && !needs_other_shader_api(p, v)
             })
             .map(|v| Candidate {
@@ -1653,23 +1709,30 @@ fn fetch_datapack_from(
 /// Horizon doesn't know (as [`Index::installable`], which the page and automatic updates go by)
 /// and, for a shader pack, is for a shader API line the installed game serves.
 fn newest<'a>(index: &Index, p: &'a index::Project) -> Result<&'a index::Version, String> {
-    let (mut taken_down, mut other_api, mut earlier) = (None, None, None);
-    for v in p.versions.iter().filter(|v| v.game == GAME) {
+    let (mut taken_down, mut other_api, mut earlier, mut incompatible) = (None, None, None, None);
+    for v in p.versions.iter().filter(|v| v.targets(&p.kind, GAME)) {
         if let Some(r) = index.revoked(&p.id, &v.file.sha256) {
             taken_down.get_or_insert(r);
         } else if let Some(why) = unsupported_capabilities(&v.capabilities) {
             earlier.get_or_insert(why);
         } else if needs_other_shader_api(p, v) {
             other_api.get_or_insert(v.api.as_str());
+        } else if let Some(why) = v.wasm_incompatible() {
+            incompatible.get_or_insert(why);
         } else {
             return Ok(v);
         }
     }
-    Err(match (taken_down, other_api, earlier) {
-        (_, Some(api), _) => format!("{} {}.", p.name, other_shader_api(api)),
-        (_, None, Some(why)) => format!("{}: {why}.", p.name),
-        (Some(r), None, None) => format!("{} was taken down: {}", p.name, r.reason),
-        (None, None, None) => format!("{} has no version for {GAME} to install.", p.name),
+    Err(match (taken_down, other_api, earlier, incompatible) {
+        (_, Some(api), _, _) => format!("{} {}.", p.name, other_shader_api(api)),
+        (_, None, _, Some(why)) => format!("{}: {}", p.name, incompatible_wasm(&why)),
+        (_, None, Some(why), None) => format!("{}: {why}.", p.name),
+        (Some(r), None, None, None) => format!("{} was taken down: {}", p.name, r.reason),
+        (None, None, None, None) => trf(
+            "{mod} has no version for {game} to install.",
+            &[("mod", &p.name), ("game", GAME)],
+        )
+        .to_string(),
     })
 }
 
@@ -1979,6 +2042,16 @@ fn install_version_with_jars_and_dep(
     if needs_other_shader_api(p, v) {
         return Err(format!("{} {}.", p.name, other_shader_api(&v.api)));
     }
+    if let Some(why) = v.wasm_incompatible() {
+        return Err(format!("{}: {}", p.name, incompatible_wasm(&why)));
+    }
+    if !v.targets(&p.kind, GAME) {
+        return Err(trf(
+            "{mod} has no version for {game} to install.",
+            &[("mod", &p.name), ("game", GAME)],
+        )
+        .to_string());
+    }
     let native = p.kind == index::Kind::NativeMod;
     let relative = match native {
         true => format!("{}/{}.hmod", crate::native_mods::INSTALLED, p.id),
@@ -2014,6 +2087,14 @@ fn install_version_with_jars_and_dep(
     if stale.is_none() && old.as_ref().is_some_and(|o| o.version == v.version) {
         let old = old.expect("checked");
         let installed_path = home.join(&old.file);
+        if p.kind == index::Kind::Mod {
+            let package = horizon_platform::mod_package::Package::read(&installed_path)?;
+            if let Some(why) =
+                index::Wasm::inspect(&package, &installed_path)?.and_then(|w| w.incompatible())
+            {
+                return Err(format!("{}: {}", p.name, incompatible_wasm(&why)));
+            }
+        }
         let enabled = guard(&installed_path)?;
         if project.kind == Kind::Mod {
             ensure_mod_jars(home, &p.name, &installed_path, &mut prepare_jars, progress)?;
@@ -2063,6 +2144,19 @@ fn install_version_with_jars_and_dep(
         }
     });
     let trust = checked?;
+    if p.kind == index::Kind::Mod {
+        let package = horizon_platform::mod_package::Package::read(&path)?;
+        if let Some(why) = index::Wasm::inspect(&package, &path)?.and_then(|w| w.incompatible()) {
+            return Err(format!("{}: {}", p.name, incompatible_wasm(&why)));
+        }
+        if v.game != GAME && !package.manifest.internals.is_empty() {
+            return Err(trf(
+                "{mod} uses game internals and needs an update for Minecraft {game}.",
+                &[("mod", &p.name), ("game", GAME)],
+            )
+            .to_string());
+        }
+    }
     let settings = if let (Kind::Mod, Some(on)) = (project.kind, guard(&path)?) {
         Some(java::settings(home, &[&p.id], on.then_some(&p.id))?)
     } else {

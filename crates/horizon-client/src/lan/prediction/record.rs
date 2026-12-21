@@ -42,7 +42,8 @@ pub enum Change {
     /// ClientboundSetEntityMotionPacket for the player itself: its new velocity, as the client
     /// decodes it.
     Velocity([f64; 3]),
-    /// ClientboundExplodePacket's player knockback, added to the velocity.
+    /// ClientboundAddEntityMotionPacket's impulse for the player itself (an
+    /// explosion's push), added to the velocity.
     Knockback([f64; 3]),
     /// ClientboundUpdateAttributesPacket for the player itself: the server's attributes as the
     /// packet left them ([`Worn`]), but for the movement speed's sprint modifier, which the
@@ -253,6 +254,11 @@ impl Record {
         self.note(|| Op::Pinged(server_tick));
         self.pinged = Some(server_tick);
         self.unanswered += 1;
+    }
+
+    /// The last server tick pinged to the client, if any.
+    pub fn last_pinged(&self) -> Option<u64> {
+        self.pinged
     }
 
     /// The pings sent after the last one the client answered, when they are more than [`UNANSWERED`].

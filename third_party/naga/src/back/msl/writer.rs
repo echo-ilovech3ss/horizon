@@ -1665,9 +1665,13 @@ impl<W: Write> Writer<W> {
         address: &TexelAddress,
         fun: crate::AtomicFunction,
         value: Handle<crate::Expression>,
+        result: Option<Handle<crate::Expression>>,
         context: &StatementContext,
     ) -> BackendResult {
         write!(self.out, "{level}")?;
+        if let Some(result) = result {
+            self.write_result_assignment(result, &context.expression)?;
+        }
         self.put_expression(image, &context.expression, false)?;
         let op = if context.expression.resolve_type(value).scalar_width() == Some(8) {
             fun.to_msl_64_bit()?
@@ -1679,7 +1683,11 @@ impl<W: Write> Writer<W> {
         self.put_cast_to_uint_scalar_or_vector(address.coordinate, &context.expression)?;
         write!(self.out, ", ")?;
         self.put_expression(value, &context.expression, true)?;
-        writeln!(self.out, ");")?;
+        if result.is_some() {
+            writeln!(self.out, ").x;")?;
+        } else {
+            writeln!(self.out, ");")?;
+        }
 
         // Workaround for Apple Metal TBDR driver bug: fragment shader atomic
         // texture writes randomly drop unless followed by a standard texture
@@ -4343,8 +4351,19 @@ impl<W: Write> Writer<W> {
                     ref continuing,
                     break_if,
                 } => {
-                    let force_loop_bound_statements =
-                        self.gen_force_bounded_loop_statements(level, context);
+                    // Horizon: a loop that ends by itself needs no bound, and keeps a trip
+                    // count the driver's compiler can see (`back::bounded_loop`).
+                    let bound = context.expression.force_loop_bounding
+                        && !(back::bounded_loop::enabled()
+                            && back::bounded_loop::is_finite(
+                                context.expression.module,
+                                context.expression.function,
+                                body,
+                                continuing,
+                            ));
+                    let force_loop_bound_statements = bound
+                        .then(|| self.gen_force_bounded_loop_statements(level, context))
+                        .flatten();
                     let gate_name = (!continuing.is_empty() || break_if.is_some())
                         .then(|| self.namer.call("loop_init"));
 
@@ -4549,6 +4568,7 @@ impl<W: Write> Writer<W> {
                     array_index,
                     fun,
                     value,
+                    result,
                 } => {
                     let address = TexelAddress {
                         coordinate,
@@ -4556,7 +4576,9 @@ impl<W: Write> Writer<W> {
                         sample: None,
                         level: None,
                     };
-                    self.put_image_atomic(level, image, &address, fun, value, context)?
+                    let result =
+                        result.filter(|&expr| context.expression.info[expr].ref_count != 0);
+                    self.put_image_atomic(level, image, &address, fun, value, result, context)?
                 }
                 crate::Statement::WorkGroupUniformLoad { pointer, result } => {
                     self.write_barrier(crate::Barrier::WORK_GROUP, level)?;

@@ -73,6 +73,8 @@ pub(crate) struct SpriteAnimator {
     size: u32,
     /// The layers the last `animate` rewrote, counted over all arrays.
     changed: Vec<u32>,
+    /// The `(layer, frame)` pairs the last `animate` rewrote (for material companions).
+    changed_frames: Vec<(u32, usize)>,
     /// Whether each sprite layer has an animation.
     is_animated: Vec<bool>,
     /// Layers whose uploaded animation chains hold a texel with alpha > 252
@@ -187,11 +189,14 @@ impl SpriteAnimator {
         let mut counts: Vec<usize> = Vec::new();
         let mut sprites = Vec::with_capacity(animations.len());
         let mut opaque_alpha_layers: Vec<u32> = Vec::new();
+        let total_limit = u64::from(crate::hud::MAX_ATLAS_SIZE).pow(2) * 4;
+        let mut used_bytes: u64 = 0;
         for animation in animations {
-            // Charged before anything is built: the frames at the chains' edge, and their mips.
+            // Charged before anything is built: the frames at the chains' edge, and their mips,
+            // against both the single-buffer limit and the cross-layer total budget.
             let edge = chain_edge(settings, animation.layer, size);
             let count = animation.frame_count();
-            if chain_budget(edge, count, limit).is_none() {
+            if animation_chain_budget(edge, count, limit, total_limit, used_bytes).is_none() {
                 log::warn!(
                     "Horizon: layer {}'s animation ({count} frames at {edge} px) does not fit in a storage buffer or the sprite budget; it stays still",
                     animation.layer
@@ -202,13 +207,14 @@ impl SpriteAnimator {
             let pixels: Vec<&[u8]> = at_edge.iter().map(Vec::as_slice).collect();
             let (chains, edge) = source_chains(&pixels, size, settings, animation.layer);
             let bytes: u64 = chains.iter().map(|chain| chain.len() as u64).sum();
-            if bytes > limit {
+            if bytes > limit.min(total_limit.saturating_sub(used_bytes)) {
                 log::warn!(
-                    "Horizon: layer {}'s animation ({bytes} bytes) does not fit in a storage buffer; it stays still",
+                    "Horizon: layer {}'s animation ({bytes} bytes) does not fit in a storage buffer or the sprite budget; it stays still",
                     animation.layer
                 );
                 continue;
             }
+            used_bytes = used_bytes.saturating_add(bytes);
             if frames
                 .last()
                 .is_none_or(|data| data.len() as u64 + bytes > limit)
@@ -275,6 +281,7 @@ impl SpriteAnimator {
                 },
                 size,
                 changed: Vec::new(),
+                changed_frames: Vec::new(),
                 is_animated,
                 opaque_alpha_layers,
                 has_modes,
@@ -358,6 +365,7 @@ impl SpriteAnimator {
             writer: Writer::Gpu { jobs, pipeline },
             size,
             changed: Vec::new(),
+            changed_frames: Vec::new(),
             is_animated,
             opaque_alpha_layers,
             has_modes,
@@ -415,13 +423,9 @@ impl SpriteAnimator {
         &self.changed
     }
 
-    /// The frame selected for this layer, including animation modes.
-    pub(super) fn current_frame(&self, layer: u32) -> Option<usize> {
-        self.sprites
-            .iter()
-            .find(|s| s.animation.layer == layer)?
-            .shown
-            .map(|b| b.frame)
+    /// The `(layer, frame)` pairs the last `animate` rewrote (for material companions).
+    pub(super) fn changed_frames(&self) -> &[(u32, usize)] {
+        &self.changed_frames
     }
 
     /// [`Self::animate_with`] with the Polytone animation modes' inputs the renderer was last given.
@@ -531,6 +535,7 @@ impl SpriteAnimator {
     ) -> usize {
         let mut count = 0;
         self.changed.clear();
+        self.changed_frames.clear();
         for sprite in &mut self.sprites {
             if let Some(active) = active {
                 let layer = sprite.animation.layer as usize;
@@ -546,6 +551,8 @@ impl SpriteAnimator {
             }
             sprite.shown = Some(blend);
             self.changed.push(sprite.animation.layer);
+            self.changed_frames
+                .push((sprite.animation.layer, blend.frame));
             let job = [
                 sprite.layer,
                 sprite.frames[blend.frame],
@@ -652,6 +659,22 @@ fn chain_budget(edge: u32, count: usize, limit: u64) -> Option<u64> {
         .sum();
     let bytes = frame.checked_mul(count as u64)?;
     (bytes <= limit).then_some(bytes)
+}
+
+/// Charge `count` frames' chains at `edge` against both the single-buffer `buffer_limit` and the
+/// remaining cross-layer budget (`total_limit - used`).
+fn animation_chain_budget(
+    edge: u32,
+    count: usize,
+    buffer_limit: u64,
+    total_limit: u64,
+    used: u64,
+) -> Option<u64> {
+    chain_budget(
+        edge,
+        count,
+        buffer_limit.min(total_limit.saturating_sub(used)),
+    )
 }
 
 /// The mip chain a frame's layer is made of, and its first level's edge.
@@ -824,6 +847,20 @@ mod tests {
         // 65 frames at a 2048 px edge pass a full atlas.
         assert_eq!(chain_budget(2048, 65, u64::MAX), None);
         assert!(chain_budget(2048, 64, u64::MAX).is_some());
+        // Separate layers each under the per-buffer limit still stop at the shared total.
+        let one = chain_budget(16, 16, u64::MAX).unwrap();
+        assert_eq!(
+            animation_chain_budget(16, 16, one * 2, one * 2, 0),
+            Some(one)
+        );
+        assert_eq!(
+            animation_chain_budget(16, 16, one * 2, one * 2, one),
+            Some(one)
+        );
+        assert_eq!(
+            animation_chain_budget(16, 16, one * 2, one * 2, one + 1),
+            None
+        );
     }
 
     #[test]
@@ -1151,17 +1188,20 @@ mod tests {
         let count = animator.collect(1, None, Some(&active));
         assert_eq!(count, 1);
         assert_eq!(animator.changed, vec![1]);
+        assert_eq!(animator.changed_frames(), [(1, 1)]);
 
         // When active is empty, 0 are collected
         let count = animator.collect(2, None, Some(&[0]));
         assert_eq!(count, 0);
         assert!(animator.changed.is_empty());
+        assert!(animator.changed_frames().is_empty());
 
         // When active is [3, 5], both 3 and 5 are collected
         let active = [1_u64 << 3 | 1_u64 << 5];
         let count = animator.collect(3, None, Some(&active));
         assert_eq!(count, 2);
         assert_eq!(animator.changed, vec![3, 5]);
+        assert_eq!(animator.changed_frames(), [(3, 0), (5, 0)]);
 
         // When active is None, all out-of-date sprites update
         let count = animator.collect(5, None, None);

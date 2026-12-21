@@ -96,11 +96,11 @@ pub fn parse_consumable(
     Ok(ItemConsumable {
         seconds: cons["consume_seconds"].as_f64().map_or(1.6, |s| s as f32),
         animation: crate::use_animation::consumable_animation(cons),
+        // 26.4 `optionalFieldOf("sound")` has no default: absent is silent.
         sound: cons["sound"]
             .as_str()
             .or_else(|| cons["sound"]["sound_id"].as_str())
-            .unwrap_or("minecraft:entity.generic.eat")
-            .to_owned(),
+            .map(str::to_owned),
         particles: json_flag(&cons["has_consume_particles"]).unwrap_or(true),
         effects: cons["on_consume_effects"]
             .as_array()
@@ -859,6 +859,30 @@ pub fn load_tag_definitions_with(
             log::warn!("Horizon: tag {id} from {source} skipped: {e}");
         }
     };
+    // Vanilla 26.4's `#jukebox_containers`: the pinned 26.3 data has no such
+    // tag, so seed the blocks a jukebox plays a playlist from before any file
+    // loads: data and packs extend, replace or remove it like any vanilla tag.
+    if kind == "block" && !overlay.hides("minecraft", "tags/block/jukebox_containers.json") {
+        let values = [
+            "minecraft:chest",
+            "minecraft:trapped_chest",
+            "minecraft:copper_chest",
+            "minecraft:exposed_copper_chest",
+            "minecraft:weathered_copper_chest",
+            "minecraft:oxidized_copper_chest",
+            "minecraft:waxed_copper_chest",
+            "minecraft:waxed_exposed_copper_chest",
+            "minecraft:waxed_weathered_copper_chest",
+            "minecraft:waxed_oxidized_copper_chest",
+        ];
+        apply(
+            "minecraft:jukebox_containers",
+            serde_json::json!({ "values": values })
+                .to_string()
+                .as_bytes(),
+            "minecraft",
+        );
+    }
     for namespace in namespaces {
         let dir = root.join("data").join(namespace).join(&folder);
         let files = match horizon_world::json_folder::read(&dir) {
@@ -2327,7 +2351,6 @@ impl Items {
         )
     }
     /// Command drops with a live entity predicate context.
-    #[allow(clippy::too_many_arguments)]
     pub fn entity_drops_with_target<R: RandomSource>(
         &self,
         entity: &str,
@@ -2349,7 +2372,6 @@ impl Items {
         )
     }
     /// Command drops with a live target and an answer at each enchanted-level read.
-    #[allow(clippy::too_many_arguments)]
     pub fn entity_drops_asked_with_target<R: RandomSource>(
         &self,
         entity: &str,
@@ -4332,7 +4354,7 @@ mod bucket_use_tests {
 #[cfg(test)]
 pub(crate) fn prepared_items() -> Option<Items> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/horizon-client/26.3");
+        .join("../../.local/horizon-client/26.4.1");
     if !root.join("items.json").exists() {
         return None;
     }
@@ -4738,6 +4760,57 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn jukebox_container_defaults_respect_filters_and_higher_packs() {
+        let root = std::env::temp_dir().join(format!("horizon-jukebox-tag-{}", std::process::id()));
+        let tag = "minecraft:jukebox_containers";
+        let defaults = load_tag_lists(&root, "block", &PackOverlay::NONE).unwrap();
+        assert!(defaults[tag].iter().any(|id| id == "minecraft:chest"));
+        let hidden = [horizon_world::pack_filter::PackFilter::from_meta(
+            "file/test",
+            &json!({"filter":{"block":[{"namespace":"minecraft","path":"^tags/block/jukebox_containers[.]json$"}]}}),
+        ).unwrap()];
+        let filtered = PackOverlay {
+            hidden: &hidden,
+            ..PackOverlay::NONE
+        };
+        assert!(
+            !load_tag_lists(&root, "block", &filtered)
+                .unwrap()
+                .contains_key(tag)
+        );
+        let files = [(
+            "tags/minecraft:block/jukebox_containers".to_owned(),
+            vec![
+                json!({"values":["minecraft:barrel"]})
+                    .to_string()
+                    .into_bytes(),
+            ],
+        )];
+        let higher = PackOverlay {
+            files: &files,
+            ..filtered
+        };
+        assert_eq!(
+            load_tag_lists(&root, "block", &higher).unwrap()[tag],
+            ["minecraft:barrel"]
+        );
+        let files = [(
+            "tags/minecraft:block/jukebox_containers".to_owned(),
+            vec![json!({"replace":true,"values":[]}).to_string().into_bytes()],
+        )];
+        let removed = PackOverlay {
+            files: &files,
+            ..PackOverlay::NONE
+        };
+        assert!(
+            load_tag_lists(&root, "block", &removed)
+                .unwrap()
+                .get(tag)
+                .is_none_or(|values| values.is_empty())
+        );
+    }
+
     /// A pack's `filter` hides the root's own tag file: only the pack's
     /// entries are left, as if the pack had `"replace": true`.
     #[test]
@@ -4798,6 +4871,31 @@ mod tests {
         assert!(loaded["test:things"].is_empty());
         assert_eq!(loaded["test:other"], ["minecraft:sand"]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn potion_tags_resolve_both_freezing_potions() {
+        let root = std::env::temp_dir().join(format!("horizon-potion-tags-{}", std::process::id()));
+        let dir = root.join("data/minecraft/tags/potion");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("tradeable.json"),
+            json!({"values": ["minecraft:swiftness", "minecraft:freezing", "minecraft:long_freezing"]}).to_string(),
+        )
+        .unwrap();
+        let tags = load_tag_lists(&root, "potion", &PackOverlay::NONE).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            tags.get("minecraft:tradeable").map(Vec::as_slice),
+            Some(
+                [
+                    "minecraft:swiftness".to_owned(),
+                    "minecraft:freezing".to_owned(),
+                    "minecraft:long_freezing".to_owned()
+                ]
+                .as_slice()
+            )
+        );
     }
 
     #[test]

@@ -541,7 +541,11 @@ fn now_text() -> String {
 impl Game<'_> {
     /// `ItemPredicate.test` (the `item_filter` of a filtered item modifier).
     pub(super) fn loot_item_filter(&self, predicate: &Value, s: &ItemStack) -> bool {
-        adv::item(predicate, &item_view(s), &View(self))
+        adv::item(
+            predicate,
+            &item_view(s, &self.items().component_defaults),
+            &View(self),
+        )
     }
     /// `BaseContainerBlockEntity.canOpen`: whether the `lock` of the block
     /// entity at `key` keeps a player with this main hand out (`LockCode`).
@@ -555,7 +559,7 @@ impl Game<'_> {
             return false;
         };
         let lock = horizon_client::item_render::tag_json(lock);
-        let hand = hand.map(item_view);
+        let hand = hand.map(|s| item_view(s, &self.items().component_defaults));
         !adv::can_unlock(&lock, spectator, hand.as_ref(), &View(self))
     }
 }
@@ -573,7 +577,10 @@ fn matches_sqr(v: &Value, sqr: f64) -> bool {
     };
     !min.is_some_and(|m| m * m > sqr) && !max.is_some_and(|m| m * m < sqr)
 }
-pub(super) fn item_view(s: &ItemStack) -> ItemView {
+pub(super) fn item_view(
+    s: &ItemStack,
+    defaults: &std::collections::HashMap<String, horizon_core::nbt::Compound>,
+) -> ItemView {
     ItemView {
         id: s.item.to_string(),
         count: s.count,
@@ -594,12 +601,18 @@ pub(super) fn item_view(s: &ItemStack) -> ItemView {
             s.custom_data().cloned().unwrap_or_default(),
         )),
         components: horizon_client::item_data::components_tag(s.damage, s.data()),
+        prototype: defaults
+            .get(&*s.item)
+            .map(|c| horizon_core::nbt::Tag::Compound(c.clone())),
     }
 }
 /// An item in a numbered slot, with the stack's custom data so
 /// `ItemPredicate`'s `custom_data` tests as it does on mob equipment.
-pub(super) fn slot_item_view(s: &ItemStack) -> ItemView {
-    let mut view = item_view(s);
+pub(super) fn slot_item_view(
+    s: &ItemStack,
+    defaults: &std::collections::HashMap<String, horizon_core::nbt::Compound>,
+) -> ItemView {
+    let mut view = item_view(s, defaults);
     view.custom_data = Some(horizon_core::nbt::Tag::Compound(
         s.custom_data().cloned().unwrap_or_default(),
     ));
@@ -624,15 +637,17 @@ pub(super) fn player_slot_map(
     carried: &Option<ItemStack>,
     craft_grid: &[Option<ItemStack>],
     craft_size: usize,
+    defaults: &std::collections::HashMap<String, horizon_core::nbt::Compound>,
 ) -> BTreeMap<i32, ItemView> {
     let mut slots = BTreeMap::new();
     let empty = empty_item_view;
+    let slot = |s: &ItemStack| slot_item_view(s, defaults);
     for (i, stack) in inventory.iter().take(36).enumerate() {
-        slots.insert(i as i32, stack.as_ref().map_or_else(empty, slot_item_view));
+        slots.insert(i as i32, stack.as_ref().map_or_else(empty, slot));
     }
     let held = inventory.get(selected).and_then(Option::as_ref);
     let mut put = |id: i32, stack: Option<&ItemStack>| {
-        slots.insert(id, stack.map_or_else(empty, slot_item_view));
+        slots.insert(id, stack.map_or_else(empty, slot));
     };
     put(98, held);
     put(99, offhand.as_ref());
@@ -663,6 +678,18 @@ impl Game<'_> {
     pub(super) fn no_player_here(&self) -> bool {
         self.options.dedicated.is_some() && self.lan_acting.is_none()
     }
+    /// The ids `/advancement` arguments parse against are the tree's:
+    /// 26.4's `ResourceArgument` resolves while parsing, before
+    /// `cmd_advancement` could load the tree for execution.
+    pub(in crate::game) fn sync_advancement_registries(&mut self) {
+        // An empty tree is one not loaded yet (prefetching, or reset at world
+        // open before the prefetch lands): the previous sync's ids stand,
+        // rather than a rebuild leaving `/advancement` with none.
+        if self.adv.tree.list.is_empty() {
+            return;
+        }
+        self.ui.registries.advancements = self.adv.tree.list.iter().map(|a| a.id.clone()).collect();
+    }
     /// The advancement tree, loaded once.
     pub(super) fn advancement_tree(&mut self) -> Arc<Tree> {
         if self.adv.tree.list.is_empty() {
@@ -674,6 +701,7 @@ impl Game<'_> {
                 }
             };
             self.adv.tree = tree;
+            self.sync_advancement_registries();
             // With the tree, while the world loads: built on the first
             // inventory change it cost that tick ~10 ms.
             self.inventory_index();
@@ -750,9 +778,8 @@ impl Game<'_> {
             .unwrap_or_default();
         // The known recipes are the player's own (`recipeBook`), not the
         // rewards of done advancements: /recipe take sticks.
-        let tree = self.adv.tree.clone();
         self.adv.progress = progress;
-        self.ui.registries.advancements = tree.list.iter().map(|a| a.id.clone()).collect();
+        self.sync_advancement_registries();
         // `PlayerAdvancements.checkForAutomaticTriggers` grants the rewards of advancements with
         // no criteria, but `Advancement.CRITERIA_CODEC` refuses such a file, so no loaded tree
         // has one (`advancements::parse`).
@@ -767,7 +794,7 @@ impl Game<'_> {
         let json = self
             .adv
             .progress
-            .to_json(&self.adv.tree, horizon_world::DATA_VERSION);
+            .to_json(&self.adv.tree, horizon_world::WORLD_DATA_VERSION);
         if let Err(e) = super::stats::write_player_json(&path, &json) {
             log::warn!("{e}");
         }
@@ -788,11 +815,24 @@ impl Game<'_> {
             // held (shift 32) and its game mode.
             Target::Guest(conn) if self.command_guest(conn).is_some() => {
                 let g = self.command_guest(conn).expect("checked");
+                // The server's own body of the player, for the `EntityFlagsPredicate` reads it answers:
+                // `isOnFire` (its fire ticks: players are not fire immune), `isSwimming` (the shared flag
+                // `updateSwimming` sets) and `isInWater` (`wasTouchingWater`).
+                let body = g.motion.as_deref();
                 EntityView {
                     kind: self.target_type(t),
                     position: g.position,
+                    on_fire: body.is_some_and(|p| p.fire_ticks > 0),
                     sneaking: g.sneaking,
                     input_sneak: g.input & 32 != 0,
+                    sprinting: g.sprinting,
+                    swimming: body.is_some_and(|p| p.swimming),
+                    // `Abilities.flying`: the guest's own, as the client's toggle and the mods left it (the
+                    // body's copy catches up only at its next turn).
+                    flying: g.abilities.flying,
+                    // `Entity.onGround`, as the player's last move set it.
+                    on_ground: g.on_ground,
+                    in_water: body.is_some_and(|p| p.fluids.was_touching_water),
                     fall_flying: g.fall_flying,
                     tick_count: Some(g.ticks as i32),
                     team: self
@@ -1017,10 +1057,10 @@ impl Game<'_> {
             return EntityView::default();
         };
         let mut eq: [Option<ItemView>; 7] = Default::default();
-        eq[0] = self.held().map(item_view);
-        eq[1] = self.offhand.as_ref().map(item_view);
+        eq[0] = self.held().map(|s| item_view(s, &self.items().component_defaults));
+        eq[1] = self.offhand.as_ref().map(|s| item_view(s, &self.items().component_defaults));
         for (i, a) in self.armor.iter().enumerate() {
-            eq[2 + i] = a.as_ref().map(item_view);
+            eq[2 + i] = a.as_ref().map(|s| item_view(s, &self.items().component_defaults));
         }
         let vehicle = self.riding.and_then(|id| {
             self.mobs
@@ -1043,6 +1083,7 @@ impl Game<'_> {
                 &self.carried,
                 &self.craft_grid,
                 self.craft_size,
+                &self.items().component_defaults,
             )
         });
         let known = self.known_player_movement();
@@ -1176,19 +1217,35 @@ impl Game<'_> {
     /// `Entity.get`: the mob's live custom-name component and type variants,
     /// alongside the other state the entity predicate asks for.
     pub(super) fn mob_entity(&self, m: &horizon_client::mobs::Mob) -> EntityView {
-        // mainhand, offhand, head, chest, legs, feet.
-        let slot = |i: Option<&str>| i.map(|id| item_view(&ItemStack::new(id, 1)));
+        // mainhand, offhand, head, chest, legs, feet. Built from the stored stacks, not
+        // bare ids, so a removed or patched-over component on the held stack reads as
+        // stored instead of as the item prototype (#25607 review).
+        let defaults = &self.items().component_defaults;
+        use horizon_client::mobs::finalize;
+        let slot = |index: usize, id: Option<&str>| {
+            finalize::item_stack(m, index)
+                .map(|s| item_view(&s, defaults))
+                .or_else(|| id.map(|id| item_view(&ItemStack::new(id, 1), defaults)))
+        };
         let mut equipment: [Option<ItemView>; 7] = Default::default();
-        equipment[0] = slot(m.extra.main_hand_id());
-        equipment[1] = slot(m.extra.off_hand_id());
-        equipment[2] = slot(m.extra.head_id());
-        equipment[3] = slot(m.extra.slot_id(horizon_items::equipment::CHEST));
-        equipment[4] = slot(m.extra.slot_id(horizon_items::equipment::LEGS));
-        equipment[5] = slot(m.extra.slot_id(horizon_items::equipment::FEET));
-        equipment[6] = m.extra.body_stack().map(item_view);
+        equipment[0] = slot(finalize::MAINHAND, m.extra.main_hand_id());
+        equipment[1] = slot(finalize::OFFHAND, m.extra.off_hand_id());
+        equipment[2] = slot(finalize::HEAD, m.extra.head_id());
+        equipment[3] = slot(
+            finalize::CHEST,
+            m.extra.slot_id(horizon_items::equipment::CHEST),
+        );
+        equipment[4] = slot(
+            finalize::LEGS,
+            m.extra.slot_id(horizon_items::equipment::LEGS),
+        );
+        equipment[5] = slot(
+            finalize::FEET,
+            m.extra.slot_id(horizon_items::equipment::FEET),
+        );
+        equipment[6] = m.extra.body_stack().map(|s| item_view(s, &self.items().component_defaults));
         // Only the new snapshot is adopted; the existing view fields stay as
         // constructed above. Body and other view consumers stay unprojected.
-        use horizon_client::mobs::finalize;
         for (view, slot) in equipment[..6].iter_mut().zip([
             finalize::MAINHAND,
             finalize::OFFHAND,
@@ -1220,7 +1277,11 @@ impl Game<'_> {
         }
         slots.insert(
             106,
-            slot(m.extra.slot_id(horizon_items::equipment::SADDLE)).unwrap_or_else(empty_item_view),
+            slot(
+                horizon_items::equipment::SADDLE,
+                m.extra.slot_id(horizon_items::equipment::SADDLE),
+            )
+            .unwrap_or_else(empty_item_view),
         );
 
         let passengers: Vec<EntityView> = self
@@ -1944,7 +2005,7 @@ impl Game<'_> {
             .chain(self.armor.iter())
             .chain(std::iter::once(&self.offhand))
             .flatten()
-            .map(item_view)
+            .map(|s| item_view(s, &self.items().component_defaults))
             .collect();
         // InventoryChangeTrigger slots: occupied, full and empty counts.
         let all: Vec<&Option<ItemStack>> = self
@@ -2200,7 +2261,7 @@ impl Game<'_> {
     ) {
         let me = self.player_entity_for("minecraft:killed_by_arrow");
         let victims = victims.to_vec();
-        let weapon = weapon.map(item_view);
+        let weapon = weapon.map(|s| item_view(s, &self.items().component_defaults));
         self.trigger("minecraft:killed_by_arrow", move |c, w| {
             adv::killed_by_arrow(c, &me, &victims, weapon.as_ref(), w)
         });
@@ -2381,7 +2442,7 @@ impl Game<'_> {
             return;
         }
         let me = self.player_entity_for("minecraft:item_durability_changed");
-        let item = item_view(stack);
+        let item = item_view(stack, &self.items().component_defaults);
         let max = match stack
             .data()
             .and_then(|data| data.other("minecraft:max_damage"))
@@ -2416,7 +2477,7 @@ impl Game<'_> {
             return;
         }
         let me = self.player_entity_for("minecraft:using_item");
-        let it = item_view(stack);
+        let it = item_view(stack, &self.items().component_defaults);
         self.trigger("minecraft:using_item", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -2574,7 +2635,7 @@ impl Game<'_> {
     /// A player condition plus one item (`item` key).
     pub(super) fn trigger_item(&mut self, name: &str, stack: &ItemStack) {
         let me = self.player_entity_for(name);
-        let it = item_view(stack);
+        let it = item_view(stack, &self.items().component_defaults);
         self.trigger(name, move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -2592,7 +2653,7 @@ impl Game<'_> {
         target: &EntityView,
     ) {
         let me = self.player_entity_for(name);
-        let it = item_view(stack);
+        let it = item_view(stack, &self.items().component_defaults);
         self.trigger(name, |c, w| adv::item_entity(c, &me, target, &it, w));
     }
     /// `ServerPlayer.onItemPickup`: the player in place (the host, or the
@@ -2640,7 +2701,7 @@ impl Game<'_> {
     /// `EnchantedItemTrigger`: the enchanted item and the levels it cost.
     pub(super) fn trigger_enchanted_item(&mut self, stack: &ItemStack, levels: i32) {
         let me = self.player_entity_for("minecraft:enchanted_item");
-        let it = item_view(stack);
+        let it = item_view(stack, &self.items().component_defaults);
         self.trigger("minecraft:enchanted_item", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -2673,7 +2734,7 @@ impl Game<'_> {
     pub(super) fn trigger_trade(&mut self, villager: &EntityView, stack: &ItemStack) {
         let me = self.player_entity_for("minecraft:villager_trade");
         let villager = villager.clone();
-        let it = item_view(stack);
+        let it = item_view(stack, &self.items().component_defaults);
         self.trigger("minecraft:villager_trade", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -2702,7 +2763,7 @@ impl Game<'_> {
         items: &[ItemStack],
     ) {
         let me = self.player_entity_for("minecraft:fishing_rod_hooked");
-        let rod = item_view(rod);
+        let rod = item_view(rod, &self.items().component_defaults);
         let hooked = hooked.clone();
         // `custom_data` projected: an empty compound is the actual absence, so
         // a `minecraft:custom_data` requirement fails on a stack without it.
@@ -2713,7 +2774,7 @@ impl Game<'_> {
                 custom_data: Some(horizon_core::nbt::Tag::Compound(
                     stack.custom_data().cloned().unwrap_or_default(),
                 )),
-                ..item_view(stack)
+                ..item_view(stack, &self.items().component_defaults)
             })
             .collect();
         self.trigger("minecraft:fishing_rod_hooked", move |c, w| {
@@ -2815,7 +2876,7 @@ impl Game<'_> {
         #[cfg(test)]
         crate::game::block_use_completion_tests::record(name, Some(stack));
         let me = self.player_entity_for(name);
-        let it = item_view(stack);
+        let it = item_view(stack, &self.items().component_defaults);
         self.trigger(name, move |c, w| {
             let ctx = adv::Entities {
                 this: Some(&me),
@@ -2841,7 +2902,7 @@ impl Game<'_> {
         #[cfg(test)]
         crate::game::block_use_completion_tests::record(name, stack);
         let me = self.player_entity_for(name);
-        let it = stack.map(item_view);
+        let it = stack.map(|s| item_view(s, &self.items().component_defaults));
         let centre = pos.map(|c| f64::from(c) + 0.5);
         self.trigger(name, move |c, w| {
             let player = adv::Entities {
@@ -2944,7 +3005,7 @@ impl Game<'_> {
             return;
         };
         let me = self.player_entity_for("minecraft:bee_nest_destroyed");
-        let tool = tool.map(item_view).unwrap_or_default();
+        let tool = tool.map(|s| item_view(s, &self.items().component_defaults)).unwrap_or_default();
         self.trigger("minecraft:bee_nest_destroyed", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -2997,6 +3058,7 @@ impl Game<'_> {
         ingredients: &[Option<ItemStack>],
     ) {
         let me = self.player_entity_for("minecraft:recipe_crafted");
+        let defaults = &self.items().component_defaults;
         let used: Vec<ItemView> = ingredients
             .iter()
             .map(|s| {
@@ -3005,7 +3067,7 @@ impl Game<'_> {
                         id: "minecraft:air".to_owned(),
                         ..Default::default()
                     },
-                    item_view,
+                    |s| item_view(s, defaults),
                 )
             })
             .collect();
@@ -3474,8 +3536,8 @@ impl Game<'_> {
         for (i, a) in tree.list.iter().enumerate() {
             tree.by_id.insert(a.id.clone(), i);
         }
-        self.ui.registries.advancements = tree.list.iter().map(|a| a.id.clone()).collect();
         self.adv.tree = Arc::new(tree);
+        self.sync_advancement_registries();
         self.adv.positions = Some(positions);
         let tree = self.adv.tree.clone();
         for (id, criteria) in p.progress {
@@ -4824,7 +4886,16 @@ mod slots_tests {
         let mut craft = vec![None; 9];
         craft[0] = Some(ItemStack::new("minecraft:oak_planks", 4));
 
-        let slots = player_slot_map(&inventory, 0, &armor, &offhand, &carried, &craft, 2);
+        let slots = player_slot_map(
+            &inventory,
+            0,
+            &armor,
+            &offhand,
+            &carried,
+            &craft,
+            2,
+            &std::collections::HashMap::new(),
+        );
 
         assert_eq!(slots[&0].id, "minecraft:bread");
         assert_eq!(slots[&9].id, "minecraft:diamond");
@@ -4892,7 +4963,70 @@ mod item_predicate_tests {
         s
     }
     fn matches(predicate: &serde_json::Value, s: &ItemStack) -> bool {
-        adv::item(predicate, &item_view(s), &Nowhere)
+        adv::item(
+            predicate,
+            &item_view(s, &std::collections::HashMap::new()),
+            &Nowhere,
+        )
+    }
+
+    /// Exact components read the item prototype under the patch (#25607): a plain
+    /// iron sword matches its default `max_damage` and `repair_cost: 0`, and a
+    /// patched-over value wins over the prototype. The defaults carry the loaded
+    /// numeric widths (Short/Byte) the predicate's Int values must still match,
+    /// and an explicit nested field on the live patch (`tracked: true`) survives.
+    #[test]
+    fn exact_components_read_prototype_defaults() {
+        use horizon_core::nbt::{Compound, Tag};
+        let defaults: std::collections::HashMap<String, Compound> = [(
+            "minecraft:iron_sword".to_string(),
+            [
+                ("minecraft:max_damage".into(), Tag::Short(250)),
+                ("minecraft:repair_cost".into(), Tag::Byte(0)),
+            ]
+            .into_iter()
+            .collect(),
+        )]
+        .into_iter()
+        .collect();
+        let plain = item_view(&ItemStack::new("minecraft:iron_sword", 1), &defaults);
+        for (components, want) in [
+            (json!({"minecraft:max_damage": 250}), true),
+            (json!({"minecraft:repair_cost": 0}), true),
+            (json!({"minecraft:max_damage": 251}), false),
+        ] {
+            let pred = json!({"items": "minecraft:iron_sword", "components": components});
+            assert_eq!(adv::item(&pred, &plain, &Nowhere), want, "{components}");
+        }
+        let patched = stack("minecraft:iron_sword", &[("minecraft:max_damage", json!(300))]);
+        let patched = item_view(&patched, &defaults);
+        assert!(!adv::item(
+            &json!({"components": {"minecraft:max_damage": 250}}),
+            &patched,
+            &Nowhere
+        ));
+        assert!(adv::item(
+            &json!({"components": {"minecraft:max_damage": 300}}),
+            &patched,
+            &Nowhere
+        ));
+        // An explicit field on the live patch is not flattened by the saved
+        // encoder: the same lodestone tracker on both sides still matches.
+        let tracker = json!({
+            "pos": [1, 64, 2],
+            "dimension": "minecraft:overworld",
+            "tracked": true,
+        });
+        let compass = stack(
+            "minecraft:compass",
+            &[("minecraft:lodestone_tracker", tracker.clone())],
+        );
+        let compass = item_view(&compass, &defaults);
+        assert!(adv::item(
+            &json!({"components": {"minecraft:lodestone_tracker": tracker}}),
+            &compass,
+            &Nowhere
+        ));
     }
 
     /// `ItemPredicate.test` checks every part it reads: exact `components`

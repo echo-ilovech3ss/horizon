@@ -11,7 +11,6 @@ import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BarrelBlockEntity;
@@ -29,7 +28,7 @@ public final class VanillaRedstonePersistenceOracle {
     static final class World extends net.minecraft.server.level.ServerLevel {
         long time;
         BarrelBlockEntity barrel;
-        World() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
+        World() { super(null, null, null, null, null, null, List.of(), false); }
         @Override public boolean isClientSide() { return false; }
         @Override public long getGameTime() { return time; }
         @Override public BlockState getBlockState(BlockPos p) {

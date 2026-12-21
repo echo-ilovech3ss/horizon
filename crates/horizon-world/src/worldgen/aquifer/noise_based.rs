@@ -1,4 +1,4 @@
-//! Stateful 26.3 underground fluid and pressure selection.
+//! Stateful 26.4 underground fluid and pressure selection.
 use super::{AquiferField, AquiferSamplers, FluidPicker, FluidStatus};
 use crate::registry::{BlockRegistry, BlockStateId};
 use horizon_core::{
@@ -126,8 +126,8 @@ impl std::error::Error for AquiferError {}
 /// The 12 grid cells around one anchor, in vanilla's `x, y, z` loop order.
 #[derive(Clone, Copy)]
 struct Cells {
-    /// The cell's index in the grid's caches.
-    index: [u32; 12],
+    /// The cell's index in the grid's caches (padded to 16 so `& 15` slot indexing is branch-free).
+    index: [u32; 16],
     x: [i32; 12],
     y: [i32; 12],
     z: [i32; 12],
@@ -155,7 +155,10 @@ pub struct NoiseBasedAquifer<P, F, B> {
     locations: Vec<i64>,
     /// Each drawn location as `BlockPos.getX/Y/Z` read it back.
     points: Vec<[i32; 3]>,
-    surfaces: FxHashMap<i64, i32>,
+    surface_low: [i32; 2],
+    surface_size: [i32; 2],
+    surfaces: Vec<i32>,
+    surface_extra: FxHashMap<i64, i32>,
     /// The anchor `cells` holds, once all 12 of its cells are in the grid.
     anchor: Option<[i32; 3]>,
     /// The column `cells.horizontal` was computed for.
@@ -167,6 +170,7 @@ pub struct NoiseBasedAquifer<P, F, B> {
     fluid_bands: Vec<Option<FluidBand>>,
     skip_above_y: i32,
     schedule: bool,
+    dispatch: horizon_simd::closest::ClosestDispatch,
 }
 impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquifer<P, F, B> {
     /// The positional factory is the caller's aquifer factory, not the world's
@@ -230,7 +234,10 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             statuses,
             locations,
             points,
-            surfaces: FxHashMap::default(),
+            surface_low: [0; 2],
+            surface_size: [0; 2],
+            surfaces: Vec::new(),
+            surface_extra: FxHashMap::default(),
             // The common sea-to-lava sweep spans about ten 12-block bands.
             // A single-column query has no adjacent columns to reuse them.
             bands: if volume.sizes()[0] == 1 && volume.sizes()[2] == 1 {
@@ -241,7 +248,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             anchor: None,
             column: [0; 2],
             cells: Cells {
-                index: [0; 12],
+                index: [0; 16],
                 x: [0; 12],
                 y: [0; 12],
                 z: [0; 12],
@@ -250,6 +257,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             fluid_bands: Vec::new(),
             skip_above_y: 0,
             schedule: false,
+            dispatch: horizon_simd::closest::ClosestDispatch::detect(),
         };
         let max_surface = result
             .max_surface_level(
@@ -273,7 +281,23 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             .zip(self.statuses.iter().copied())
     }
     pub fn cached_surfaces(&self) -> impl Iterator<Item = (i64, i32)> + '_ {
-        self.surfaces.iter().map(|(key, value)| (*key, *value))
+        let sz = self.surface_size[1] as usize;
+        let low_x = self.surface_low[0];
+        let low_z = self.surface_low[1];
+        self.surfaces
+            .iter()
+            .enumerate()
+            .map(move |(idx, &value)| {
+                let x = (idx / sz) as i32;
+                let z = (idx % sz) as i32;
+                let key = ChunkPos::new(
+                    low_x.wrapping_add(x).wrapping_shl(2),
+                    low_z.wrapping_add(z).wrapping_shl(2),
+                )
+                .pack();
+                (key, value)
+            })
+            .chain(self.surface_extra.iter().map(|(&k, &v)| (k, v)))
     }
     pub fn should_schedule_fluid_update(&self) -> bool {
         self.schedule
@@ -311,16 +335,25 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         x: i32,
         z: i32,
     ) -> Result<i32, AquiferError> {
-        let x = (x >> 2).wrapping_shl(2);
-        let z = (z >> 2).wrapping_shl(2);
-        let key = ChunkPos::new(x, z).pack();
-        if let Some(level) = self.surfaces.get(&key) {
+        let qx = x >> 2;
+        let qz = z >> 2;
+        let rx = qx.wrapping_sub(self.surface_low[0]);
+        let rz = qz.wrapping_sub(self.surface_low[1]);
+        if rx >= 0 && rx < self.surface_size[0] && rz >= 0 && rz < self.surface_size[1] {
+            return Ok(
+                self.surfaces[(rx as usize) * (self.surface_size[1] as usize) + (rz as usize)]
+            );
+        }
+        let sx = qx.wrapping_shl(2);
+        let sz = qz.wrapping_shl(2);
+        let key = ChunkPos::new(sx, sz).pack();
+        if let Some(level) = self.surface_extra.get(&key) {
             return Ok(*level);
         }
         let level = self
-            .sample(AquiferField::SurfaceLevel, context, [x, 0, z])?
+            .sample(AquiferField::SurfaceLevel, context, [sx, 0, sz])?
             .floor() as i32;
-        self.surfaces.insert(key, level);
+        self.surface_extra.insert(key, level);
         Ok(level)
     }
     fn max_surface_level(
@@ -348,23 +381,21 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         self.samplers
             .get(AquiferField::SurfaceLevel)
             .sample_volume(context, &mut buffer, volume)?;
+        self.surfaces.clear();
         self.surfaces
-            .try_reserve(volume.size())
+            .try_reserve_exact(volume.size())
             .map_err(|_| AquiferError::Allocation)?;
+        self.surface_low = low;
+        self.surface_size = sizes;
         let mut maximum = i32::MIN;
-        let mut index = 0;
-        for z in 0..sizes[1] {
-            for x in 0..sizes[0] {
+        // Vanilla reads the buffer at `indexUnchecked(x, 0, z)` in x-outer
+        // order; 26.4's flat layout is x-major, so a z-outer sequential read
+        // transposes the x/z surface values.
+        for x in 0..sizes[0] {
+            for z in 0..sizes[1] {
+                let index = volume.index([x as usize, 0, z as usize]).expect("in range");
                 let value = (buffer[index] as f64).floor() as i32;
-                index += 1;
-                self.surfaces.insert(
-                    ChunkPos::new(
-                        low[0].wrapping_add(x).wrapping_shl(2),
-                        low[1].wrapping_add(z).wrapping_shl(2),
-                    )
-                    .pack(),
-                    value,
-                );
+                self.surfaces.push(value);
                 maximum = maximum.max(value);
             }
         }
@@ -481,13 +512,16 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         Ok(())
     }
     /// Recomputes every cell's horizontal distance to `column`.
+    #[inline]
     fn measure_column(&mut self) {
         let [x, z] = self.column;
-        for i in 0..12 {
-            let ax = self.cells.x[i].wrapping_sub(x);
-            let az = self.cells.z[i].wrapping_sub(z);
-            self.cells.horizontal[i] = ax.wrapping_mul(ax).wrapping_add(az.wrapping_mul(az));
-        }
+        self.dispatch.horizontal_sq_12_i32(
+            &self.cells.x,
+            &self.cells.z,
+            x,
+            z,
+            &mut self.cells.horizontal,
+        );
     }
     #[inline(always)]
     fn status(
@@ -778,33 +812,15 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
     /// their grid indices, closest first.
     #[inline(always)]
     fn closest(&self, y: i32) -> ([i32; 4], [usize; 4]) {
-        let mut distances = [i32::MAX; 4];
-        let mut indices = [0usize; 4];
-        for i in 0..12 {
-            let ay = self.cells.y[i].wrapping_sub(y);
-            let distance = self.cells.horizontal[i].wrapping_add(ay.wrapping_mul(ay));
-            let index = self.cells.index[i] as usize;
-            // Equal distances insert before existing entries, as in vanilla.
-            if distance <= distances[0] {
-                distances = [distance, distances[0], distances[1], distances[2]];
-                indices = [index, indices[0], indices[1], indices[2]];
-            } else if distance <= distances[1] {
-                distances[3] = distances[2];
-                distances[2] = distances[1];
-                distances[1] = distance;
-                indices[3] = indices[2];
-                indices[2] = indices[1];
-                indices[1] = index;
-            } else if distance <= distances[2] {
-                distances[3] = distances[2];
-                distances[2] = distance;
-                indices[3] = indices[2];
-                indices[2] = index;
-            } else if distance <= distances[3] {
-                distances[3] = distance;
-                indices[3] = index;
-            }
-        }
+        let (distances, slots) =
+            self.dispatch
+                .closest4_12_i32(&self.cells.y, &self.cells.horizontal, y);
+        let indices = [
+            self.cells.index[(slots[0] & 15) as usize] as usize,
+            self.cells.index[(slots[1] & 15) as usize] as usize,
+            self.cells.index[(slots[2] & 15) as usize] as usize,
+            self.cells.index[(slots[3] & 15) as usize] as usize,
+        ];
         (distances, indices)
     }
     /// The block's substance from its 4 closest cells.
@@ -882,7 +898,7 @@ mod tests {
     use std::sync::Arc;
 
     /// States as `(name, level)`; each name's first state is its default.
-    fn registry(states: &[(&str, &str)]) -> BlockRegistry {
+    pub(super) fn registry(states: &[(&str, &str)]) -> BlockRegistry {
         let mut defaults = Vec::new();
         for (id, (name, _)) in states.iter().enumerate() {
             if !defaults.iter().any(|(n, _)| n == name) {
@@ -909,7 +925,7 @@ mod tests {
         ]))
         .unwrap()
     }
-    const STATES: [(&str, &str); 10] = [
+    pub(super) const STATES: [(&str, &str); 10] = [
         ("minecraft:stone", ""),
         ("minecraft:water", "0"),
         ("minecraft:water", "3"),
@@ -993,7 +1009,7 @@ mod tests {
         h ^= h >> 13;
         h >> 8
     }
-    fn samplers() -> AquiferSamplers {
+    pub(super) fn samplers() -> AquiferSamplers {
         let pattern =
             |salt, base, span| Arc::new(Pattern { salt, base, span }) as Arc<dyn DensitySampler>;
         // AquiferField::ALL order: barrier, floodedness, spread, lava,
@@ -1007,6 +1023,44 @@ mod tests {
             pattern(5, -1., 1.3),
             pattern(6, -90., 190.),
         ])
+    }
+
+    /// The constructor's surface volume buffer is x-major in 26.4:
+    /// `max_surface_level` must read each value at its own (x, z) index,
+    /// not sequentially in z-outer order (which transposes x/z).
+    #[test]
+    fn constructor_caches_surface_levels_at_their_own_coordinates() {
+        let registry = registry(&STATES);
+        let air = registry.default_state("minecraft:air").unwrap();
+        let water = registry.default_state("minecraft:water").unwrap();
+        let lava = registry.default_state("minecraft:lava").unwrap();
+        let mut context = SamplerContext::cached();
+        let volume = DensityVolume::new([48, 384, 16], [0, -64, 0], [1, 1, 1]).unwrap();
+        let aquifer = NoiseBasedAquifer::new(
+            samplers(),
+            GlobalFluidPicker::new(63, water, lava, air),
+            LegacyPositionalRandom::new(7),
+            RegistryAquiferBlockStates::new(&registry).unwrap(),
+            volume,
+            &mut context,
+        )
+        .unwrap();
+        let surface = Pattern {
+            salt: 6,
+            base: -90.,
+            span: 190.,
+        };
+        let mut seen = 0;
+        for (key, level) in aquifer.cached_surfaces() {
+            let point = ChunkPos::unpack(key);
+            let expected = (surface
+                .sample_value(&mut context, [point.x, 0, point.z])
+                .unwrap() as f64)
+                .floor() as i32;
+            assert_eq!(level, expected, "surface at {:?}", point);
+            seen += 1;
+        }
+        assert!(seen > 100, "{seen}");
     }
 
     #[test]
@@ -1371,3 +1425,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "noise_based_tests.rs"]
+mod tie_tests;

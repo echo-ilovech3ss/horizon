@@ -476,7 +476,8 @@ of the block the collision of vanilla's supported scaffolding: a full top face t
 entity is above it and not sneaking down, and nothing inside, so entities pass through and can descend.
 The flagged states are also climbable, like scaffolding, without adding the block to
 `#minecraft:climbable`. For movement, the flag takes the place of `collision_shapes`; the outline,
-rendering and lighting are unchanged.
+rendering and lighting are unchanged. A block whose template is `minecraft:scaffolding` gets the flag
+without declaring it, since scaffolding's collision depends on who touches it and has no other rule.
 
 `"suspicious_stew_effects"` (native: `suspicious_stew_effects: Vec<SuspiciousStewEffect>` on
 `mod_api::Block`) declares the suspicious stew effects supplied by the block (`SuspiciousEffectHolder`):
@@ -1129,8 +1130,10 @@ The fence: files go in the mod's own namespaces (`assets/<id>/`,
 (`data/minecraft/tags/`), to the convention tags NeoForge and Fabric mods
 share (`data/c/tags/`), to the blocks villagers of each job also work at
 (`data/horizon/tags/block/villager_secondary_poi/<job>.json`), to the golem-head tag
-(`data/horizon/tags/block/golem_heads.json`), and sources added to vanilla's atlases
-(`assets/minecraft/atlases/`), which follow vanilla's own as a reload appends them.
+(`data/horizon/tags/block/golem_heads.json`), sources added to vanilla's atlases
+(`assets/minecraft/atlases/`), which follow vanilla's own as a reload appends them, and a vanilla item's model
+definition (`assets/minecraft/items/<item>.json`, flat, one file per vanilla item), which changes how that item is
+drawn; the models and textures it names may be the mod's own or vanilla's.
 Templates and `sounds` name vanilla blocks; unknown keys are refused.
 
 Some Java mods ship their files under other names than their mod id (Towns and Towers, mod id `t_and_t`, under
@@ -1169,7 +1172,7 @@ Tags merge as a data pack's do. Every mod's file for one tag (vanilla's `data/mi
 `"replace": true` first drops what came before it, vanilla's entries and the earlier mods', and the mods after it
 add theirs, as a higher data pack does. Since the result depends on load order, the game says so in the log:
 "mod towns replaces data/minecraft/tags/worldgen/biome/has_structure/village_plains.json: vanilla's entries and those
-of adds are left out, ...". Only tags and `assets/minecraft/atlases/` files may use the `minecraft` namespace; other content stays in owned namespaces.
+of adds are left out, ...". Only tags, `assets/minecraft/atlases/` files and `assets/minecraft/items/<item>.json` item definitions may use the `minecraft` namespace; other content stays in owned namespaces.
 
 **Connecting a block to fences, walls or panes**
 

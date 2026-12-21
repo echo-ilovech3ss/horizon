@@ -208,7 +208,7 @@ fn a_published_shape_is_what_collision_the_outline_and_the_push_out_read() {
                 let body =
                     horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(x, 64.5, 1.5))
                         .unwrap();
-                crate::game::closest_space_nudge(&body, &game.world, game.res.facts(), game.res.collision())
+                crate::game::closest_space_nudge(&body, &game.world, &suffocating(game))
             };
             assert_eq!(nudge(game, 1.5), [None, None], "on the half panel, no push");
             assert_ne!(
@@ -241,17 +241,27 @@ fn a_published_shape_is_what_collision_the_outline_and_the_push_out_read() {
             // Shapes left on a block entity whose block no longer takes them (a later version of
             // the mod dropped the flag; the save kept them) decide nothing: the push-out reads the
             // declared full cube, as collision and the outline do.
-            assert_ne!(nudge(game, 5.5), [None, None], "the unflagged block, pushed out");
+            assert_ne!(
+                nudge(game, 5.5),
+                [None, None],
+                "the unflagged block, pushed out"
+            );
             game.world
                 .block_entities
                 .insert(unflagged, BlockEntity::Mod(loaded.clone()));
-            assert!(loaded.shapes().is_some(), "the stale half-height shape is there");
+            assert!(
+                loaded.shapes().is_some(),
+                "the stale half-height shape is there"
+            );
             assert_ne!(
                 nudge(game, 5.5),
                 [None, None],
                 "a stale shape on an unflagged block: still pushed out"
             );
-            assert!(!free(game, unflagged, 0.6), "and its declared full cube collides");
+            assert!(
+                !free(game, unflagged, 0.6),
+                "and its declared full cube collides"
+            );
             game.world.block_entities.insert(
                 unflagged,
                 BlockEntity::Mod(Box::new(ModBlockEntity::new(
@@ -267,6 +277,14 @@ fn a_published_shape_is_what_collision_the_outline_and_the_push_out_read() {
             })
             .unwrap_err();
             assert_eq!(top(game, half), 64.5, "the abort kept 8/16");
+
+            // Writing its data leaves its shapes alone, and the same data again is no change.
+            let mut data = horizon_core::nbt::Compound::new();
+            data.insert("count".into(), horizon_core::nbt::Tag::Int(1));
+            assert_eq!(entity.replace_data(game, data.clone()), Ok(true));
+            assert_eq!(top(game, half), 64.5, "the replaced data kept 8/16");
+            assert_eq!(entity.replace_data(game, data), Ok(false));
+            assert_eq!(publish(game, entity, Some(slab(8.0))), Ok(false));
 
             // A box past the cell is found one block out, as vanilla's scan finds a fence's.
             let tall = BlockEntityShapes::new(vec![], vec![[0.0, 0.0, 0.0, 1.0, 1.5, 1.0]]);
@@ -284,6 +302,34 @@ fn a_published_shape_is_what_collision_the_outline_and_the_push_out_read() {
                 "cleared: the declared full cube again"
             );
             assert_eq!(publish(game, entity, None), Ok(false));
+            // A data write before the update goes out doesn't lose the clear.
+            let mut data = horizon_core::nbt::Compound::new();
+            data.insert("count".into(), horizon_core::nbt::Tag::Int(2));
+            assert_eq!(entity.replace_data(game, data), Ok(true));
+            let Some(BlockEntity::Mod(cleared)) = game.world.block_entities.get(&half) else {
+                unreachable!()
+            };
+            assert_eq!(
+                cleared.shapes_tag(),
+                Some(Default::default()),
+                "the clear is still sent"
+            );
+            // Data saved from a block with shapes: one that has published its own, or cleared them,
+            // doesn't take them. One that never has does, and then the same data is no change.
+            let mut payload = horizon_core::nbt::Compound::new();
+            payload.insert("count".into(), horizon_core::nbt::Tag::Int(2));
+            payload.insert(
+                horizon_client::containers::SHAPES_KEY.into(),
+                tag.get(horizon_client::containers::SHAPES_KEY)
+                    .unwrap()
+                    .clone(),
+            );
+            assert_eq!(entity.replace_data(game, payload.clone()), Ok(false));
+            assert_eq!(top(game, half), 65.0, "still cleared");
+            let fresh = handle(game, unpublished);
+            assert_eq!(fresh.replace_data(game, payload.clone()), Ok(true));
+            assert_eq!(top(game, unpublished), 64.5, "the shapes it was given");
+            assert_eq!(fresh.replace_data(game, payload), Ok(false));
 
             // A mod's own field under the key, on a block that publishes nothing, stays its own.
             let key = horizon_client::containers::SHAPES_KEY;
@@ -383,7 +429,7 @@ fn a_published_shape_is_what_collision_the_outline_and_the_push_out_read() {
                     Vec3::new(1.5, 64.2, 5.5),
                 )
                 .unwrap();
-                crate::game::closest_space_nudge(&body, &game.world, game.res.facts(), game.res.collision())
+                crate::game::closest_space_nudge(&body, &game.world, &suffocating(game))
             };
             assert_eq!(inside(game), [None, None], "declared half: no wall");
             let on_low = handle(game, (1, 64, 5));
@@ -395,6 +441,18 @@ fn a_published_shape_is_what_collision_the_outline_and_the_push_out_read() {
             assert_eq!(publish(game, entity, Some(slab(8.0))), Err(E::Stale));
         });
     });
+}
+
+/// The game's suffocation rules with the fixture's stone-like blocks in
+/// `#minecraft:causes_suffocation`, as a data pack adding them would put them: a block
+/// suffocates by its own predicate (`BlockBehaviour.isSuffocating`), and its template's tags
+/// are not its own.
+fn suffocating(
+    game: &crate::game::Game<'_>,
+) -> horizon_world::suffocation::SuffocationRegistry<'static> {
+    let mut tag = game.motion.causes_suffocation.clone();
+    tag.extend([PANEL, PLAIN, LOW].map(str::to_owned));
+    horizon_client::mobs::suffocation::bind(game.res.collision_shared(), &tag).unwrap()
 }
 
 fn free(game: &crate::game::Game<'_>, (x, y, z): (i32, i32, i32), low: f64) -> bool {

@@ -1708,7 +1708,6 @@ impl RealmsClient {
     /// The reader counts what it hands the socket (`UploadCountingInputStream`) and fails the
     /// read once `cancel` is set; a `Retry-After` answer sends the body again (`MAX_RETRIES`),
     /// counting from zero as `UploadStatus.restart` does.
-    #[allow(clippy::too_many_arguments)]
     pub fn upload_world(
         &self,
         realm_id: i64,
@@ -2026,12 +2025,12 @@ mod tests {
         assert_eq!(
             header(&request, "Cookie"),
             Some(
-                "sid=token:eyJsecret.token.value:0123456789abcdef0123456789abcdef;user=Steve;version=26.3"
+                "sid=token:eyJsecret.token.value:0123456789abcdef0123456789abcdef;user=Steve;version=26.4"
             )
         );
         assert_eq!(header(&request, "Authorization"), None, "{request}");
-        assert_eq!(header(&request, "Client-Ref"), Some("26.3"));
-        assert_eq!(header(&request, "X-NetworkProtocolVersion"), Some("777"));
+        assert_eq!(header(&request, "Client-Ref"), Some("26.4"));
+        assert_eq!(header(&request, "X-NetworkProtocolVersion"), Some("778"));
         assert_eq!(header(&request, "Is-Prerelease"), Some("false"));
         assert_eq!(header(&request, "User-Agent"), Some("Java/25"));
         // The token appears once in the whole request: in the cookie.

@@ -125,13 +125,17 @@ impl PrimedTnt {
             false,
         )
     }
-    /// Entity.checkFallDamage after a move that stepped `moved_y`: out of
-    /// water, each step down is narrowed to a float before it adds to the
-    /// fall; landing forgets it. Returns the fall it landed with, when the
-    /// caller runs the block's fallOn and posts HIT_GROUND.
+    /// `Entity.updateFallDistanceAndCheckFallDamage` after a move that
+    /// stepped `moved_y`: a step down adds to the fall in double, the whole
+    /// fall then scales by the fluids multiplier (water zeroes it); landing
+    /// forgets it. Returns the fall it landed with, when the caller runs the
+    /// block's fallOn and posts HIT_GROUND.
     pub fn check_fall_damage(&mut self, moved_y: f64) -> Option<f64> {
-        if !self.in_water && moved_y < 0.0 {
-            self.fall_distance -= f64::from(moved_y as f32);
+        if moved_y < 0.0 {
+            self.fall_distance -= moved_y;
+        }
+        if self.in_water {
+            self.fall_distance *= 0.0;
         }
         let landed = (self.on_ground && self.fall_distance > 0.0).then_some(self.fall_distance);
         if self.on_ground {
@@ -144,7 +148,6 @@ impl PrimedTnt {
     /// snow and cobwebs it went through make it stuck, a bubble column lifts or
     /// drags it, and slime it stands on slows it, first. Returns the columns it
     /// is at the top of, which send their surface particles.
-    #[allow(clippy::too_many_arguments)]
     pub fn apply_effects_from_blocks(
         &mut self,
         world: &horizon_client::world::World,
@@ -242,7 +245,6 @@ impl PrimedTnt {
     /// [`Self::tick`], its move also stopped by `entities`: the boxes of the
     /// entities that `canBeCollidedWith` it (`EntityGetter.getEntityCollisions`).
     /// Also gives the fall it landed with, if it landed after one.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_among(
         &mut self,
         world: &horizon_client::world::World,

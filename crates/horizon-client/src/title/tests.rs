@@ -33,7 +33,7 @@ impl Fixture {
                     Tag::compound([
                         ("LevelName", Tag::String(name.into())),
                         ("version", Tag::Int(19133)),
-                        ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                        ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
                         ("GameType", Tag::Int(1)),
                         ("allowCommands", Tag::Byte(1)),
                         ("WorldGenSettings", settings),
@@ -1890,7 +1890,7 @@ fn world_list_names_every_game_mode_and_hardcore_in_red() {
                 Tag::compound([
                     ("LevelName", Tag::String(folder.into())),
                     ("version", Tag::Int(19133)),
-                    ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                    ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
                     ("GameType", Tag::Int(game_type)),
                     (
                         "difficulty_settings",
@@ -2336,6 +2336,72 @@ fn a_customized_world_asks_for_a_backup_before_it_opens() {
     );
 }
 
+fn make_experimental(settings: &mut Tag) {
+    let nether = Tag::compound([
+        ("type", Tag::String("minecraft:the_nether".into())),
+        (
+            "generator",
+            Tag::compound([
+                ("type", Tag::String("minecraft:noise".into())),
+                ("settings", Tag::String("minecraft:nether".into())),
+                (
+                    "biome_source",
+                    Tag::compound([("type", Tag::String("minecraft:fixed".into()))]),
+                ),
+            ]),
+        ),
+    ]);
+    if let Some(Tag::Compound(dims)) = settings.get_mut("dimensions") {
+        dims.insert("minecraft:the_nether".into(), nether);
+    }
+}
+
+#[test]
+fn an_experimental_world_opens_at_once_with_the_warning_switched_off() {
+    let mut f = Fixture::new();
+    f.world("Exp", "Exp");
+    set_world_gen(&f, "Exp", make_experimental);
+    f.title.skip_experimental_warning = true;
+    let world = only_world(&f);
+    assert_eq!(
+        f.title.play(world),
+        Action::Play {
+            folder: "Exp".into()
+        }
+    );
+    assert!(!matches!(f.title.mode, Mode::BackupBeforeUpgrade { .. }));
+}
+
+#[test]
+fn switching_the_experimental_warning_off_keeps_the_customized_question() {
+    let mut f = Fixture::new();
+    f.world("Custom", "Custom");
+    set_world_gen(&f, "Custom", |settings| {
+        if let Tag::Compound(map) = settings {
+            map.insert(
+                "legacy_custom_options".into(),
+                Tag::String("{\"seaLevel\":63}".into()),
+            );
+        }
+    });
+    f.title.skip_experimental_warning = true;
+    let world = only_world(&f);
+    assert_eq!(f.title.play(world), Action::None);
+    assert!(matches!(
+        f.title.mode,
+        Mode::BackupBeforeUpgrade {
+            stem: Some(StemIssue::Customized),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn the_experimental_warning_is_on_by_default() {
+    // Not toggled here: the switch is process-wide and other tests build titles in parallel.
+    assert!(!Fixture::new().title.skip_experimental_warning);
+}
+
 #[test]
 fn an_experimental_world_is_backed_up_then_opened_without_asking_again() {
     let mut f = Fixture::new();
@@ -2736,7 +2802,7 @@ fn optimizing_without_a_backup_upgrades_chunks_and_returns_to_the_list() {
         }
     ));
     assert!(f.title.optimize.is_none());
-    assert_eq!(chunk_version(&file), horizon_world::DATA_VERSION);
+    assert_eq!(chunk_version(&file), horizon_world::WORLD_DATA_VERSION);
 }
 
 #[test]
@@ -2796,7 +2862,7 @@ fn optimizing_after_a_backup_starts_when_the_backup_is_done() {
     assert_eq!(saved, before);
     wait_while_optimizing(&mut f);
     assert!(!crate::save::SessionLock::is_locked(&dir));
-    assert_eq!(chunk_version(&file), horizon_world::DATA_VERSION);
+    assert_eq!(chunk_version(&file), horizon_world::WORLD_DATA_VERSION);
 }
 
 #[test]
@@ -2856,7 +2922,7 @@ fn a_finished_optimization_stamps_the_level_data() {
     wait_while_optimizing(&mut f);
     let root = crate::save::read_dat(&path).unwrap();
     let version = root.get("Data").and_then(|d| d.get("DataVersion"));
-    assert!(matches!(version, Some(Tag::Int(v)) if *v == horizon_world::DATA_VERSION));
+    assert!(matches!(version, Some(Tag::Int(v)) if *v == horizon_world::WORLD_DATA_VERSION));
 }
 
 /// `AbstractButton.extractDefaultLabel`: a label too wide for its button is

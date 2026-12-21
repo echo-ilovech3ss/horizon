@@ -4,7 +4,8 @@ use horizon_client::gfx::native_entity::EntityKind;
 use horizon_client::graphics::EntityCullingMode;
 use horizon_client_gameplay::entity_occlusion::OcclusionHost;
 pub(super) use horizon_client_gameplay::entity_occlusion::{
-    EntityCullDecision, EntityOcclusion, cull_box, default_range, entity_view_scale,
+    EntityCullDecision, EntityOcclusion, block_entity_cull_bounds, cull_box, default_range,
+    entity_view_scale,
 };
 use horizon_core::geometry::Aabb;
 
@@ -210,7 +211,7 @@ impl Game<'_> {
 
     /// Reject entities whose padded render bounds lie entirely in sections the
     /// terrain visibility graph cannot reach. Unknown graph cells fail open.
-    fn terrain_sections_occlude(&self, bounds: Aabb) -> bool {
+    pub(super) fn terrain_sections_occlude(&self, bounds: Aabb) -> bool {
         self.occlusion
             .terrain_sections_occlude(section_scene!(self), bounds)
     }
@@ -311,7 +312,6 @@ impl Game<'_> {
     /// `entity_sight`'s camera for an entity whose box stands on its position,
     /// `width` wide and `height` tall, interpolated by `alpha` and grown by
     /// `grow` (a renderer's getBoundingBoxForCulling).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn standing_entity_in_view(
         &self,
         camera: glam::DVec3,
@@ -331,7 +331,6 @@ impl Game<'_> {
 
     /// `standing_entity_in_view`, and whether the ray scene's entity layer reaches the entity
     /// (`entity_sight`).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn standing_entity_sight(
         &self,
         camera: glam::DVec3,
@@ -379,7 +378,7 @@ mod precheck_envelope_tests {
 
     #[test]
     fn vanilla_models_and_animations_stay_inside_the_precheck_envelope() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             eprintln!("no prepared resources: skipped model coverage");
             return;

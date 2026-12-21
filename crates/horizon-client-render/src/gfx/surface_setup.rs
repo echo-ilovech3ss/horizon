@@ -30,7 +30,6 @@ pub(super) const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual {
 /// are the surface's capabilities on `adapter`. Errs, instead of wgpu's panic, when the surface can't be configured on
 /// this device: a hybrid laptop's discrete GPU under Wayland accepts the surface in
 /// `request_adapter` and fails only here (#13493).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn set_up_surface(
     surface: &wgpu::Surface<'_>,
     adapter: &wgpu::Adapter,
@@ -232,7 +231,8 @@ pub(super) async fn open_adapter(
     // stand-in neither clamps nor drops NaN. Subgroups: shader packs' compute programs
     // (`MC_GL_KHR_shader_subgroup_*`); storage buffers in vertex shaders, clearing and
     // atomics on images: their buffers and images. Filtering 32-bit float textures: shader
-    // packs' RGBA32F buffers, which GL filters and mipmaps. Count draws: GPU culling's (`gpu_culling`).
+    // packs' RGBA32F buffers, which GL filters and mipmaps. Atomics on floats: native packs'
+    // `atomic<f32>` buffers. Count draws: GPU culling's (`gpu_culling`).
     let features = timing::GpuTimer::features(adapter)
         | pack_timing::PassTiming::features(adapter)
         | cull::Cull::features(adapter)
@@ -251,6 +251,7 @@ pub(super) async fn open_adapter(
                 | wgpu::Features::CLEAR_TEXTURE
                 | wgpu::Features::TEXTURE_ATOMIC
                 | wgpu::Features::FLOAT32_FILTERABLE
+                | wgpu::Features::SHADER_FLOAT32_ATOMIC
                 | wgpu::Features::PIPELINE_CACHE));
     let driver = format!("{} {}", info.driver, info.driver_info);
     startup_step(format_args!(

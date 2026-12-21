@@ -450,7 +450,7 @@ impl SaveDir {
             BackendChunk::Tag(root) => root,
         };
         // Proto saves may still be missing decoration from their neighbors.
-        if text(root.tag.get("Status"))
+        if super::chunk_status(&root.tag)
             .is_some_and(|status| status != "minecraft:full" && status != "full")
         {
             return Ok(None);
@@ -502,7 +502,6 @@ mod tests {
     /// The test resources, a save in a fresh folder named `name`, and a
     /// chunk at 0 0 of stone at y 60, with a tower up to y 199 at 3 5 when
     /// `tower`.
-    #[allow(clippy::type_complexity)]
     fn fixture(
         name: &str,
     ) -> Option<(

@@ -1108,6 +1108,20 @@ struct Plan<'a> {
     stew_effects: BTreeMap<String, Vec<(String, i32)>>,
 }
 
+/// Freeze the component types native mods register, from network id `first`, for the wire
+/// codec and for the item patch decoder alike. Recipes decode component patches as their
+/// content loads, so both must know the names before any content is read.
+pub fn install_components(
+    first: i32,
+    names: Vec<String>,
+) -> std::result::Result<(), horizon_protocol::item::custom::InstallError> {
+    horizon_protocol::item::custom::install(first, names)?;
+    horizon_items::item_data::component_values::register_native_component_types(
+        horizon_protocol::item::custom::entries().map(|(_, name)| name),
+    );
+    Ok(())
+}
+
 /// Component types present in the vanilla item table.
 pub fn known_components(base: &Path) -> Result<BTreeSet<String>> {
     let path = base.join("items.json");
@@ -2030,7 +2044,7 @@ impl<'a> Plan<'a> {
                         row.set("outline", J::Arr(boxes));
                         row.set("outline_edges", J::Arr(shape_edges(shape)));
                     }
-                    if b.decl.scaffolding_collision {
+                    if b.decl.collides_as_scaffolding() {
                         row.set("full_collision", J::Bool(false));
                     } else if let Some(shapes) = b.collision_shapes.as_ref().or(b.shapes.as_ref()) {
                         let shape = &shapes[state_index];
@@ -2688,7 +2702,7 @@ impl<'a> Plan<'a> {
         if collision {
             let mut scaffolding = Vec::new();
             for block in &self.blocks {
-                if block.decl.scaffolding_collision {
+                if block.decl.collides_as_scaffolding() {
                     for offset in 0..block.order.len() {
                         scaffolding.push((block.rename.first as usize + offset) as i32);
                     }

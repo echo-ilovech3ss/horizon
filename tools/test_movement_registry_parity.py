@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Compare registered movement properties, support positions and block factors with pinned vanilla."""
-import collections
 import json
 import os
 from pathlib import Path
@@ -61,7 +60,7 @@ def main():
              'dev.horizonlab.parity.VanillaMovementRegistryOracle', mode, build], side+'-'+mode)
     java('server', 'export')
     facts = json.loads((build/'registry-info.json').read_text())
-    if facts['states'] != 35723:raise AssertionError('Incomplete pinned registry')
+    if facts['states'] != 37840:raise AssertionError('Incomplete pinned registry')
     count = 0
     with (build/'inputs.txt').open('w') as output:
         for fixture in corpus(facts):

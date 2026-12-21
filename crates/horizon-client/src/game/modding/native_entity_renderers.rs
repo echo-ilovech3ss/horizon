@@ -339,6 +339,7 @@ impl Game<'_> {
         &self,
         resolved: &Resolved<dyn EntityRenderer>,
         entity: &EntityRenderState,
+        transform: mod_api::EntityTransform,
         at: DVec3,
         block: [i32; 3],
         light: u32,
@@ -348,6 +349,7 @@ impl Game<'_> {
         self.guarded_entity_draw(
             &resolved.failed,
             entity.partial,
+            Some(transform),
             block,
             pose,
             None,
@@ -364,11 +366,11 @@ impl Game<'_> {
     /// a refused or trapped wasm call (an `Err` from the proxy) all drop what it drew this frame,
     /// log once and set `failed`, after which it is asked no more until the next resource load
     /// resolves it again.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn guarded_entity_draw(
         &self,
         failed: &AtomicBool,
         partial: f32,
+        transform: Option<mod_api::EntityTransform>,
         block: [i32; 3],
         pose: Mat4,
         model_frame: Option<Mat4>,
@@ -390,6 +392,7 @@ impl Game<'_> {
             std::mem::take(out),
         )
         .animated(self.animation_time())
+        .with_entity_transform(transform)
         .with_model_frame(model_frame);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             submit(&mut GameBlockEntityDrawContext {
@@ -500,9 +503,16 @@ impl Game<'_> {
                     &mut entity,
                 );
             }
+            let transform = mod_api::EntityTransform::new(
+                [row.position.x, row.position.y, row.position.z],
+                [row.previous.x, row.previous.y, row.previous.z],
+                row.rotation,
+                Some(row.previous_rotation),
+            );
             if self.mod_entity_renderer_geometry(
                 &resolved,
                 &entity,
+                transform,
                 at_d - camera,
                 block,
                 packed,

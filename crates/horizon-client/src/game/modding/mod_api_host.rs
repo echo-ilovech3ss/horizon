@@ -395,6 +395,11 @@ impl mod_api::LevelHost for super::native_hooks::SoundView<'_> {
         let name = &facts.get(self.0.world.block(x, y, z)).name;
         super::native_block_entity_refs::save_without_metadata(self.0.world, key, entity, name)
     }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        let facts = self.0.facts?;
+        let name = &facts.get(self.0.world.block(pos[0], pos[1], pos[2])).name;
+        super::native_block_entity_refs::block_entity_data_at(self.0.world, name, pos)
+    }
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
         super::native_block_states::parse(self.0.block_registries?, self.0.registry, name)?
             .try_into_api()
@@ -546,6 +551,16 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
             support,
         )
     }
+    fn is_solid_render(&self, pos: [i32; 3]) -> Option<bool> {
+        if !(self.world.shape.contains_y(pos[1]) && self.world.loaded(pos[0], pos[2])) {
+            return None;
+        }
+        Some(
+            self.facts
+                .get(self.world.block(pos[0], pos[1], pos[2]))
+                .solid_render,
+        )
+    }
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         use mod_api::__private::game::Fields;
         let fields = entity.fields();
@@ -568,6 +583,13 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
         let entity = self.world.block_entities.get(&key)?;
         let name = &self.facts.get(self.world.block(x, y, z)).name;
         super::native_block_entity_refs::save_without_metadata(self.world, key, entity, name)
+    }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        let name = &self
+            .facts
+            .get(self.world.block(pos[0], pos[1], pos[2]))
+            .name;
+        super::native_block_entity_refs::block_entity_data_at(self.world, name, pos)
     }
 
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
@@ -971,6 +993,9 @@ where
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         mod_api::LevelHost::block_entity_data(&*self.level, entity)
     }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        mod_api::LevelHost::block_entity_data_at(&*self.level, pos)
+    }
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
         mod_api::LevelHost::block_state_id(&*self.level, name)
     }
@@ -979,6 +1004,9 @@ where
     }
     fn block_state(&self, pos: [i32; 3]) -> Option<mod_api::BlockState> {
         mod_api::LevelHost::block_state(&*self.level, pos)
+    }
+    fn is_solid_render(&self, pos: [i32; 3]) -> Option<bool> {
+        mod_api::LevelHost::is_solid_render(&*self.level, pos)
     }
     fn state_block(&self, state: mod_api::BlockState) -> Option<&str> {
         mod_api::LevelHost::state_block(&*self.level, state)
@@ -1213,6 +1241,19 @@ where
 
     fn level_event(&mut self, id: i32, pos: [i32; 3], data: i32) -> bool {
         self.level.native_level_event(id, pos, data)
+    }
+
+    fn explode(
+        &mut self,
+        source: Option<mod_api::EntityRef>,
+        center: [f64; 3],
+        radius: f32,
+        fire: bool,
+        interaction: mod_api::ExplosionInteraction,
+        settings: mod_api::ExplosionSettings,
+    ) -> bool {
+        self.level
+            .native_queued_explosion(source, center, radius, fire, interaction, settings)
     }
 
     fn update_neighbors(

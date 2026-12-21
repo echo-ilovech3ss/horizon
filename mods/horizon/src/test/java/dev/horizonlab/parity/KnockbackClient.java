@@ -45,7 +45,6 @@ import net.minecraft.network.protocol.configuration.ConfigurationProtocols;
 import net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket;
 import net.minecraft.network.protocol.configuration.ServerboundSelectKnownPacks;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
-import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.GameProtocols;
@@ -64,7 +63,7 @@ import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.network.protocol.handshake.ClientIntent;
 import net.minecraft.network.protocol.handshake.ClientIntentionPacket;
 import net.minecraft.network.protocol.handshake.HandshakeProtocols;
-import net.minecraft.network.protocol.login.ClientboundLoginCompressionPacket;
+import net.minecraft.network.protocol.login.ClientboundSetupCompressionPacket;
 import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
 import net.minecraft.network.protocol.login.ClientboundLoginFinishedPacket;
 import net.minecraft.network.protocol.login.LoginProtocols;
@@ -86,10 +85,12 @@ import net.minecraft.world.phys.Vec3;
  * it is back), {@code attack NAME TARGET} (ServerboundAttackPacket then the swing; TARGET is a
  * player's name or an entity type's path, the last one added), {@code use
  * NAME} (ServerboundUseItemPacket, main hand) and {@code end}. Each player
- * records the ClientboundSetEntityMotionPacket it receives, the push each
- * ClientboundExplodePacket carries for it, its own sprint flag as the server
+ * records the ClientboundSetEntityMotionPacket it receives and, in 26.4, the
+ * ClientboundAddEntityMotionPacket impulse an explosion pushes it with, its
+ * own sprint flag as the server
  * sets it, teleports, and the system chat (command feedback). {@code sneak NAME on|off}
- * sends ServerboundPlayerInputPacket with the shift key held or not.
+ * sends ServerboundPlayerInputPacket with the shift key held or not; {@code fly NAME on|off} sends
+ * ServerboundPlayerAbilitiesPacket.
  */
 public final class KnockbackClient {
     private static volatile String step = "start";
@@ -131,6 +132,12 @@ public final class KnockbackClient {
                     case "sprint" -> players.get(w[1]).sprint(w[2].equals("on"));
                     case "sneak" -> players.get(w[1]).send(new ServerboundPlayerInputPacket(
                         new Input(false, false, false, false, false, w[2].equals("on"), false)));
+                    case "fly" -> {
+                        // ServerboundPlayerAbilitiesPacket: the server takes it only from a player who may fly.
+                        net.minecraft.world.entity.player.Abilities abilities = new net.minecraft.world.entity.player.Abilities();
+                        abilities.flying = w[2].equals("on");
+                        players.get(w[1]).send(new net.minecraft.network.protocol.game.ServerboundPlayerAbilitiesPacket(abilities));
+                    }
                     case "attack" -> players.get(w[1]).attack(w[2]);
                     case "use" -> players.get(w[1]).send(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, 0, 0, 0));
                     case "useblock" -> {
@@ -142,6 +149,14 @@ public final class KnockbackClient {
                                 new net.minecraft.core.BlockPos(bx, by, bz), false), 0));
                     }
                     case "punch" -> players.get(w[1]).send(net.minecraft.network.protocol.game.ServerboundPunchPacket.INSTANCE);
+                    case "dig" -> {
+                        // dig <player> x y z: start breaking that block from its top face (a creative player breaks it at once).
+                        String[] a = w[2].split(" ");
+                        players.get(w[1]).send(new net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
+                            net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                            new net.minecraft.core.BlockPos(Integer.parseInt(a[0]), Integer.parseInt(a[1]), Integer.parseInt(a[2])),
+                            net.minecraft.core.Direction.UP, 0));
+                    }
                     case "sync" -> {
                         try {
                             players.get(w[1]).sync();
@@ -316,12 +331,14 @@ public final class KnockbackClient {
             outbound = LoginProtocols.SERVERBOUND;
             inbound = LoginProtocols.CLIENTBOUND;
             send(new ServerboundHelloPacket(name, UUIDUtil.createOfflinePlayerUUID(name)));
+            int pendingCompression = -1;
             while (true) {
                 Packet<?> p = read().packet;
-                if (p instanceof ClientboundLoginCompressionPacket c) {
-                    threshold = c.getCompressionThreshold();
-                } else if (p instanceof ClientboundLoginFinishedPacket) {
+                if (p instanceof ClientboundSetupCompressionPacket c) {
+                    pendingCompression = c.compressionThreshold();
+                } else if (p instanceof ClientboundLoginFinishedPacket finished) {
                     send(ServerboundLoginAcknowledgedPacket.INSTANCE);
+                    if ((finished.options() & 2) != 0) threshold = pendingCompression;
                     break;
                 } else if (p instanceof ClientboundLoginDisconnectPacket d) {
                     throw new IllegalStateException("login refused: " + d.reason().getString());
@@ -383,6 +400,16 @@ public final class KnockbackClient {
                         }
                         seen.put(a.getId(), who);
                         last.put(who, a.getId());
+                    } else if (p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityMotionPacket a) {
+                        // 26.4: an explosion's push on this player arrives as an added impulse.
+                        if (a.id() == id) {
+                            Vec3 v = a.impulse();
+                            record(String.format(java.util.Locale.ROOT, "explode push %.5f %.5f %.5f", v.x, v.y, v.z));
+                            synchronized (replyLock) {
+                                pushes++;
+                                replyLock.notifyAll();
+                            }
+                        }
                     } else if (p instanceof ClientboundSetEntityMotionPacket m) {
                         Vec3 v = m.movement();
                         record(String.format(java.util.Locale.ROOT, "motion %s %.5f %.5f %.5f",
@@ -393,9 +420,6 @@ public final class KnockbackClient {
                                 replyLock.notifyAll();
                             }
                         }
-                    } else if (p instanceof ClientboundExplodePacket e) {
-                        record(e.playerKnockback().map(v -> String.format(java.util.Locale.ROOT, "explode push %.5f %.5f %.5f",
-                            v.x, v.y, v.z)).orElse("explode push none"));
                     } else if (p instanceof net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket d && d.id() == id) {
                         for (var value : d.packedItems()) {
                             if (value.id() == 0) {

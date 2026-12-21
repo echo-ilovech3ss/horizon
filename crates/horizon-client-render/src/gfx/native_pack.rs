@@ -220,6 +220,31 @@ fn reads_block_light(stages: &[CheckedStage]) -> bool {
     })
 }
 
+/// `[reflection] scale`, or the value its `scale_option` picks (`0.5` when absent).
+fn chosen_reflection_scale(
+    r: Option<&horizon_shader_api::manifest::Reflection>,
+    options: &[horizon_shader_api::manifest::PackOption],
+    constants: &[(String, f64)],
+) -> f32 {
+    let Some(r) = r else {
+        return 0.5;
+    };
+    let chosen = r.scale_option.as_ref().and_then(|id| {
+        let option = options.iter().find(|o| o.id == *id)?;
+        let value = constants
+            .iter()
+            .find(|(k, _)| k == id)
+            .map_or_else(|| option.kind.default_constant(), |(_, v)| *v);
+        match option.kind {
+            horizon_shader_api::manifest::OptionKind::Bool { .. } => {
+                Some(if value != 0.0 { 1.0 } else { 0.5 })
+            }
+            _ => option.kind.number(value).map(|v| v as f32),
+        }
+    });
+    chosen.unwrap_or(r.scale.unwrap_or(0.5))
+}
+
 /// `[displacement]`'s cells: the value of its `cells_option`, if any.
 fn chosen_cells(
     d: &horizon_shader_api::manifest::Displacement,
@@ -612,6 +637,11 @@ impl NativePack {
             .find(|s| s.kind == StageKind::Material)
             .is_some_and(|s| s.reads("reflection"))
             && option_on(constants, option);
+        frame.reflection_full = chosen_reflection_scale(
+            report.reflection.as_ref(),
+            &report.manifest.options,
+            constants,
+        ) == 1.0;
         let (opaque, entities) = frame_inputs(&report, constants);
         frame.reads_opaque = opaque;
         let fog = report.material_fog;
@@ -620,7 +650,11 @@ impl NativePack {
         let keeps = |key: fn(&horizon_shader_api::Stage) -> Option<bool>| {
             report.sky.as_ref().and_then(key).unwrap_or(true)
         };
-        let vanilla_clouds = keeps(|s| s.clouds);
+        let vanilla_clouds = report
+            .sky
+            .as_ref()
+            .and_then(|s| s.clouds.as_ref())
+            .is_none_or(|c| c.shows(&report.manifest.options, constants));
         let vanilla_sun = keeps(|s| s.sun);
         let vanilla_moon = keeps(|s| s.moon);
         let vanilla_stars = keeps(|s| s.stars);
@@ -908,6 +942,14 @@ impl NativePack {
             [1, 1]
         };
         self.frame.fit_albedo(device, size);
+        let hand_size = if self.entity.as_ref().is_some_and(|e| e.scene_hand) {
+            [depth.width(), depth.height()]
+        } else {
+            [1, 1]
+        };
+        if self.frame.fit_hand_targets(device, hand_size) {
+            self.post.refresh_hand_mask(&self.frame);
+        }
     }
 
     /// The rain and snow through the pack's weather stage, in the world pass after translucent
@@ -978,6 +1020,7 @@ impl NativePack {
             shadow: self.shadow.is_some(),
             entity_shadow: self.shadow.as_ref().is_some_and(|s| s.entities),
             reflection: self.frame.reflects,
+            reflection_full: self.frame.reflects && self.frame.reflection_full,
             // GPU culling doesn't list the sections `[displacement]`'s grid takes quads from.
             displacement: self.displacement.is_some(),
             material: self.material.is_some(),
@@ -1060,10 +1103,10 @@ fn turned<'a>(turn: Mat4, bodies: &'a [Vertex], scratch: &'a mut Vec<Vertex>) ->
 #[cfg(test)]
 pub(in crate::gfx) mod tests {
     use super::{
-        Capabilities, NativePack, TerrainShape, chosen_shadow, frame_inputs, reads_block_light,
-        sky_turn, turned,
+        Capabilities, NativePack, TerrainShape, chosen_reflection_scale, chosen_shadow,
+        frame_inputs, reads_block_light, sky_turn, turned,
     };
-    use horizon_shader_api::manifest::{OptionKind, PackOption, Shadow};
+    use horizon_shader_api::manifest::{OptionKind, PackOption, Reflection, Shadow};
 
     /// The world before translucent terrain is copied only for a pack whose material, or the
     /// functions it calls, or its `displacement`, reads `opaque_depth` or `opaque_color` (#16124).
@@ -1683,6 +1726,57 @@ reads = ["hits"]
         };
         assert_eq!(drawn("moon = false\n"), (true, 0..6));
         assert_eq!(drawn(""), (false, 0..12));
+    }
+
+    /// `[sky] clouds = "<option>"` and `{ option = "<option>", values = [...] }` drive
+    /// `Capabilities::hides_clouds` from the active option constants.
+    #[test]
+    fn a_pack_sky_can_toggle_minecrafts_clouds_with_an_option() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
+        let (globals, empty) = terrain_layouts(&device);
+        let hides = |stages: &str, constants: &[(String, f64)]| {
+            let shape = terrain_shape(&globals, &empty);
+            let built = NativePack::new(
+                &device,
+                &queue,
+                &shape,
+                pack(stages),
+                constants,
+                Default::default(),
+            );
+            built
+                .expect("the pack builds")
+                .0
+                .capabilities()
+                .hides_clouds
+        };
+        let bool_pack = "clouds = \"vanilla_clouds\"\n\
+                         [[options]]\nid = \"vanilla_clouds\"\nname = \"Vanilla\"\n\
+                         type = \"bool\"\ndefault = false\n";
+        assert!(hides(bool_pack, &[]));
+        assert!(hides(bool_pack, &[("vanilla_clouds".into(), 0.0)]));
+        assert!(!hides(bool_pack, &[("vanilla_clouds".into(), 1.0)]));
+
+        let choice_pack = "clouds = { option = \"clouds\", values = [1] }\n\
+                           [[options]]\nid = \"clouds\"\nname = \"Clouds\"\n\
+                           type = \"choice\"\nvalues = [\"Off\", \"Vanilla\", \"Volumetric\"]\n\
+                           default = \"Volumetric\"\n";
+        assert!(hides(choice_pack, &[]));
+        assert!(hides(choice_pack, &[("clouds".into(), 0.0)]));
+        assert!(!hides(choice_pack, &[("clouds".into(), 1.0)]));
+        assert!(hides(choice_pack, &[("clouds".into(), 2.0)]));
     }
 
     /// An entity stage that reads the shared atlas's LabPBR maps builds, the material stage
@@ -2777,6 +2871,87 @@ reads = ["hits"]
             chosen_shadow(&Shadow::default(), &options, &values(0.0, 1.0, 200.0))
                 .map(|s| (s.resolution, s.distance)),
             Some((2048, 128.0))
+        );
+    }
+
+    #[test]
+    fn the_water_mirror_scale_follows_its_manifest_and_option() {
+        let options = [
+            option("hi_mirror", OptionKind::Bool { default: false }),
+            option("hi_default", OptionKind::Bool { default: true }),
+            option(
+                "mirror_res",
+                OptionKind::Choice {
+                    values: vec!["0.5".into(), "1".into()],
+                    default: 1,
+                },
+            ),
+        ];
+        // Absent `[reflection]` and empty `[reflection]` default to 0.5.
+        assert_eq!(chosen_reflection_scale(None, &options, &[]), 0.5);
+        let empty = Reflection {
+            option: None,
+            scale: None,
+            scale_option: None,
+        };
+        assert_eq!(chosen_reflection_scale(Some(&empty), &options, &[]), 0.5);
+
+        // Explicit static scale.
+        let full = Reflection {
+            option: None,
+            scale: Some(1.0),
+            scale_option: None,
+        };
+        assert_eq!(chosen_reflection_scale(Some(&full), &options, &[]), 1.0);
+        let half = Reflection {
+            option: None,
+            scale: Some(0.5),
+            scale_option: None,
+        };
+        assert_eq!(chosen_reflection_scale(Some(&half), &options, &[]), 0.5);
+
+        // Bool scale_option uses option default when omitted and overrides static `scale`.
+        let by_bool = Reflection {
+            option: None,
+            scale: Some(1.0),
+            scale_option: Some("hi_mirror".into()),
+        };
+        assert_eq!(chosen_reflection_scale(Some(&by_bool), &options, &[]), 0.5);
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_bool), &options, &[("hi_mirror".into(), 1.0)]),
+            1.0
+        );
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_bool), &options, &[("hi_mirror".into(), 0.0)]),
+            0.5
+        );
+        let by_bool_on = Reflection {
+            option: None,
+            scale: None,
+            scale_option: Some("hi_default".into()),
+        };
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_bool_on), &options, &[]),
+            1.0
+        );
+
+        // Choice scale_option uses default index when omitted and maps index to scale.
+        let by_choice = Reflection {
+            option: None,
+            scale: Some(0.5),
+            scale_option: Some("mirror_res".into()),
+        };
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_choice), &options, &[]),
+            1.0
+        );
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_choice), &options, &[("mirror_res".into(), 0.0)]),
+            0.5
+        );
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_choice), &options, &[("mirror_res".into(), 1.0)]),
+            1.0
         );
     }
 }

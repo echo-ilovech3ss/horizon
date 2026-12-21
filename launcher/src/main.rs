@@ -687,6 +687,8 @@ struct Launcher {
     game_packs: packs_page::Packs,
     /// The games' answers about their shader API seen so far (`game_shader_api::answers`).
     shader_answers: u64,
+    /// `native_status::answers` when last drawn: native mod files a worker found changed.
+    native_answers: u64,
     world_packs: datapacks_page::WorldPacks,
     export: Option<export_page::ExportPanel>,
     launch: Option<launch_page::LaunchPanel>,
@@ -717,9 +719,11 @@ struct Launcher {
 
 actions!(horizon_launcher, [Quit, CloseWindow]);
 
-/// What closing the last window does: stop the servers this launcher started, send the telemetry,
-/// exit. A game that is running keeps running. Cmd+Q goes through here too.
+/// What closing the last window does: stop a start whose game isn't running yet and the servers
+/// this launcher started, send the telemetry, exit. A game that is running keeps running. Cmd+Q
+/// goes through here too.
 fn shut_down(cx: &mut App) {
+    play_step::stop_on_quit();
     backend::prepare_job::stop_on_quit();
     servers_page::stop_on_quit();
     telemetry::send_before_exit();

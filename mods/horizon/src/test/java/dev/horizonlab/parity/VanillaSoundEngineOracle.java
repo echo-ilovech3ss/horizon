@@ -15,7 +15,6 @@ import net.minecraft.util.RandomSource;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.vehicle.minecart.Minecart;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
 /**
@@ -97,7 +96,8 @@ public final class VanillaSoundEngineOracle {
                             case "usub" -> sub.newInstance(actor, event);
                             case "bound" -> new EntityBoundSoundInstance(event,SoundSource.values()[Integer.parseInt(a[4])],f(a[5]),f(a[6]),carts.get(a[15]),seed);
                             case "cart" -> new MinecartSoundInstance(carts.get(a[3]));
-                            case "rcart", "rcartu" -> new RidingMinecartSoundInstance(actor, carts.get(a[3]), a[2].equals("rcartu"),
+                            case "rcart", "rcartu" -> new RidingMinecartSoundInstance(actor,
+                                (int) VanillaSoundRig.get(actor, LocalPlayer.class, "ridingSoundId"), carts.get(a[3]), a[2].equals("rcartu"),
                                 a[2].equals("rcartu") ? SoundEvents.MINECART_INSIDE_UNDERWATER : SoundEvents.MINECART_INSIDE, 0.0F, 0.75F, 1.0F);
                             default -> throw new IllegalArgumentException(line);
                         };

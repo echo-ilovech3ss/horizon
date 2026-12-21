@@ -1156,6 +1156,12 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn container_open(&self, _pos: BlockPos) -> bool {
         false
     }
+    /// `Level.getBlockEntity(pos) instanceof Container`
+    /// (`JukeboxBlockEntity.isInPlaylistMode`): whether a container block
+    /// entity lives at `pos`. The default has none.
+    fn block_entity_is_container(&self, _pos: BlockPos) -> bool {
+        false
+    }
     /// `ContainerOpenersCounter.recheckOpenCount` for the chest or ender chest
     /// block entity at `pos`: recounts its openers and returns the previous
     /// and new counts (the caller plays open/close effects when they change),
@@ -1408,13 +1414,17 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// Whether a block entity a mod made lives at `pos` (`native_block_entity`),
     /// whatever its block's template: it is removed with its block, as for a
     /// template that has one, and a piston moves it only when the block's
-    /// part answers `Some(true)` ([`Self::adjust_piston_carries_block_entity`]).
+    /// part answers `Some(true)` ([`Self::adjust_piston_carries_block_entity`]),
+    /// except a push-only block pushed in line, which moves with it unasked
+    /// when it can be carried ([`Self::piston_block_entity_carriable`]).
     fn has_mod_block_entity(&self, _pos: BlockPos) -> bool {
         false
     }
     /// The `piston_carries_block_entity` hook (Horizon's own) for the block
-    /// `state` at `pos`, asked at the last step of `PistonBaseBlock.isPushable`, for a block that got
-    /// past its push reaction: `Some(false)` keeps it in place, `Some(true)`
+    /// `state` at `pos`, asked at the last step of `PistonBaseBlock.isPushable`, only on the
+    /// tableswitch's default branch (IMMOVEABLE, POPPED and PUSH return before it; PUSH
+    /// in line still meets [`Self::piston_block_entity_carriable`]): `Some(false)`
+    /// keeps it in place, `Some(true)`
     /// lets a piston move it with its block entity, and `None` keeps
     /// vanilla's rule (a block with a block entity does not move). The default
     /// answers `None`.
@@ -1424,6 +1434,16 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _state: BlockStateId,
     ) -> Option<bool> {
         None
+    }
+    /// Whether the block entity at `pos` can be taken out and carried by a
+    /// moving piston without losing position-owned data: a live owned
+    /// payload that is not out for its own tick. This is the guard behind a
+    /// `Some(true)` answer above, and it is also applied to a push-only
+    /// block pushed in line, which moves without the carries hook being
+    /// asked. The default is `true`: levels that hold no block entities, or
+    /// hold them live, have nothing the carry would lose.
+    fn piston_block_entity_carriable(&self, _pos: BlockPos, _state: BlockStateId) -> bool {
+        true
     }
     /// Take the block entity at `from` out of the level with its
     /// attachments, running none of its removal side effects, for the moving
@@ -1807,7 +1827,29 @@ impl Behaviours {
         source: Option<LevelEventPlayer>,
     ) -> bool {
         self.sim(level, ticks)
-            .player_destroy(pos, creative, correct_tool, source)
+            .player_destroy(pos, None, creative, correct_tool, source)
+    }
+    /// [`Self::player_destroy_block`] after the caller ran a block's own `playerWillDestroy`
+    /// steps: `will_destroy` is the state they hand on to `Block.playerWillDestroy` (the original
+    /// tripwire that shears disarmed in the world, a decorated pot cracked), which its particles
+    /// and `block_destroy` game event carry instead of the block now in the world.
+    pub fn player_destroy_block_as<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        will_destroy: BlockStateId,
+        creative: bool,
+        correct_tool: bool,
+        source: Option<LevelEventPlayer>,
+    ) -> bool {
+        self.sim(level, ticks).player_destroy(
+            pos,
+            Some(will_destroy),
+            creative,
+            correct_tool,
+            source,
+        )
     }
     /// `IceBlock.playerDestroy` after the drops: mined ice melts into water
     /// unless the tool prevents ice melting (silk touch). `destroyed` is the
@@ -1899,7 +1941,6 @@ impl Behaviours {
     /// `BlockState.updateShape(level, ticks, pos, direction, neighbourPos,
     /// neighbourState, random)`: the state `state` at `pos` would take after its
     /// neighbour in `direction` became `neighbour` (ticks it requests are queued).
-    #[allow(clippy::too_many_arguments)]
     pub fn update_shape<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
@@ -2190,6 +2231,14 @@ impl Behaviours {
         pos: BlockPos,
     ) -> i32 {
         self.sim(level, ticks).best_neighbor_signal(pos)
+    }
+    pub fn best_own_or_neighbor_signal<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) -> i32 {
+        self.sim(level, ticks).best_own_or_neighbor_signal(pos)
     }
     /// `BlockState.onProjectileHit` of a target block (`TargetBlock`) hit by
     /// a projectile at `location` on the face with normal `face`; `arrow`

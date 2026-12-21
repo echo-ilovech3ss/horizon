@@ -839,7 +839,6 @@ fn shader_source(
 
 /// `shader_source` with the surface target's layout `targets` (`[material] surface_material`
 /// and `surface_albedo`).
-#[allow(clippy::too_many_arguments)]
 fn shader_source_with(
     source: &str,
     tags: &[(u32, u32)],
@@ -911,7 +910,6 @@ fn mesh_shader_source(
 }
 
 /// The mesh shader source with the material's surface target layout.
-#[allow(clippy::too_many_arguments)]
 fn mesh_shader_source_with(
     source: &str,
     tags: &[(u32, u32)],
@@ -954,7 +952,6 @@ fn module(
 }
 
 /// The material's naga module with the surface target layout `targets`.
-#[allow(clippy::too_many_arguments)]
 fn module_with(
     (source, file): (&str, &str),
     tags: &[(u32, u32)],

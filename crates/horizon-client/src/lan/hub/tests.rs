@@ -1368,6 +1368,34 @@ fn entity_events_reach_tracking_players_and_self() {
     assert_eq!(sent_entity_events(&rx), vec![(37, 2), (own, 35)]);
 }
 
+#[test]
+fn queued_entity_events_respect_each_viewers_visibility_at_broadcast() {
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:entity_type".into(),
+        horizon_protocol::registry::Ids::from_names(vec!["minecraft:cow".into()]),
+    );
+    let (mut hub, bob) = hub_with_sync(sync);
+    let alice = add_alice(&mut hub);
+    for i in 0..2 {
+        hub.guests.update(i, |g| g.sent_chunks.insert((0, 0)));
+    }
+    hub.note_joined(&[EntityState {
+        id: 37,
+        uuid: 123,
+        kind: "minecraft:cow".into(),
+        position: [0.5, 64.0, 0.5],
+        ..EntityState::default()
+    }]);
+    let before = hub.entity_event_viewers(37, || None);
+    assert_eq!(hub.set_entity_hidden_from(1, 123, true), Some(true));
+    let after = hub.entity_event_viewers(37, || None);
+    hub.queued_entity_event(37, 18, before.as_ref());
+    hub.queued_entity_event(37, 2, after.as_ref());
+    assert_eq!(sent_entity_events(&bob), [(37, 18)]);
+    assert_eq!(sent_entity_events(&alice), [(37, 18), (37, 2)]);
+}
+
 /// `ServerPlayer.stopSleepInBed`: the wake-up animation reaches the guests
 /// tracking the sleeper and the sleeper itself, not every guest within a
 /// flat radius: a tracker over 128 blocks away still gets it, and a guest
@@ -2317,8 +2345,9 @@ fn a_named_effect_particle_is_sent_only_to_horizon_clients() {
         b'w', b'i', b'r', b'l',
     ];
     // ClientboundSetEntityDataPacket: the packet's id, then the entity's.
+    const SET_ENTITY_DATA: u8 = horizon_protocol::ids::play::clientbound::SET_ENTITY_DATA as u8;
     let data = |entity: u8, entries: &[&[u8]]| {
-        let mut body = vec![101, entity];
+        let mut body = vec![SET_ENTITY_DATA, entity];
         body.extend(entries.concat());
         body.push(0xFF);
         body
@@ -2370,7 +2399,7 @@ fn a_named_effect_particle_is_sent_only_to_horizon_clients() {
                 crate::lan::Out::Disconnect(_) => panic!("disconnected"),
             }
         }
-        bodies.retain(|body| body.first() == Some(&101));
+        bodies.retain(|body| body.first() == Some(&SET_ENTITY_DATA));
         bodies
     };
     let zombie = |id: i32, meta: Vec<(u8, i32, Value)>| EntityState {
@@ -3263,7 +3292,7 @@ fn a_release_shoots_before_the_move_behind_it() {
 /// carries came a tick after the Lunge's impulse (lunge_motion).
 #[test]
 fn a_stab_keeps_the_move_behind_it_in_its_tick() {
-    let (hub, handled, before) = drain_action_then_move(8);
+    let (hub, handled, before) = drain_action_then_move(9);
     assert!(
         matches!(handled[..], [S::PlayerAction(_)]),
         "the game was handed {handled:?}"

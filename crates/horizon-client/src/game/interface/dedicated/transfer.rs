@@ -99,16 +99,38 @@ impl Game<'_> {
         if self.stopped_by_a_crash() {
             return true;
         }
-        let asked = std::mem::take(&mut state.lists.lock().unwrap().stop);
+        let mut asked = std::mem::take(&mut state.lists.lock().unwrap().stop);
+        let waiting = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.transfers.as_ref())
+            .is_some_and(|t| t.stop_wait.is_some());
+        if !asked
+            && !waiting
+            && horizon_threads::stop_requests() == 0
+            && let Some(host) = &self.lan
+        {
+            match host.hub.restart_due(Instant::now()) {
+                Ok(true) => {
+                    let reply = super::request_restart(super::supervised(), &mut asked);
+                    self.console_reply(reply);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    super::log("ERROR", &format!("Restart cancelled: {error}"));
+                    host.hub.system_message(horizon_protocol::text::literal(
+                        &horizon_client::lang::get("horizon.commands.restart.cancelled"),
+                    ));
+                }
+            }
+        }
         let stop = asked || horizon_threads::stop_requests() > 0;
         let Some(host) = self.lan.as_mut() else {
             return stop;
         };
-        let waiting = host
-            .hub
-            .transfers
-            .as_ref()
-            .is_some_and(|t| t.stop_wait.is_some());
+        if stop {
+            host.hub.cancel_restart();
+        }
         if !stop && !waiting {
             return false;
         }
@@ -367,11 +389,8 @@ impl Game<'_> {
                         &g,
                     )
                 });
-        let name = g.name.clone();
         let host = self.lan.as_mut().expect("server host is present");
-        host.hub.guests.insert(i, g);
-        written?;
-        let announced = host.hub.confirm_arrival(uuid, id)?;
+        let (name, announced) = finish_arrival(&mut host.hub, i, g, id, written)?;
         if let Some(conn) = self
             .lan
             .as_ref()
@@ -389,7 +408,7 @@ impl Game<'_> {
     /// What the game does once a held player is placed: the log's lines, and the mods' "logged
     /// in" (`native_player_logged_in`), which a held login did not send, so a placed arrival
     /// is heard of as any login and its leaving later is not the mods' first word of it.
-    fn arrival_placed(&mut self, uuid: u128, name: &str, announced: bool) {
+    pub(super) fn arrival_placed(&mut self, uuid: u128, name: &str, announced: bool) {
         super::log("INFO", &arrivals::placed_line(name));
         if announced {
             super::log("INFO", &format!("System chat: {name} joined the game"));
@@ -448,7 +467,7 @@ impl Game<'_> {
         } else {
             host.hub.guests[i]
                 .advancements
-                .to_json(&self.adv.tree, horizon_world::DATA_VERSION)
+                .to_json(&self.adv.tree, horizon_world::WORLD_DATA_VERSION)
         };
         let stats = host
             .play
@@ -464,3 +483,22 @@ impl Game<'_> {
         }
     }
 }
+
+/// Restore the held guest even on a failed write so the proxy can retry.
+fn finish_arrival(
+    hub: &mut horizon_client::lan::hub::Hub,
+    index: usize,
+    guest: horizon_client::lan::guest::Guest,
+    id: u128,
+    written: Result<(), String>,
+) -> Result<(String, bool), String> {
+    let uuid = guest.uuid;
+    let name = guest.name.clone();
+    hub.guests.insert(index, guest);
+    written?;
+    let announced = hub.confirm_arrival(uuid, id)?;
+    Ok((name, announced))
+}
+
+#[cfg(test)]
+mod crash_save_tests;

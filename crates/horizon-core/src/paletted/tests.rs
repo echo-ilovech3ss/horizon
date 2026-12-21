@@ -763,7 +763,7 @@ fn index_check_matches_an_entry_by_entry_scan() {
     for strategy in [BLOCKS, BIOMES] {
         let entries = strategy.entries();
         let max_len = match strategy.kind {
-            Kind::Blocks => 256,
+            Kind::Blocks | Kind::BlockBiomes => 256,
             Kind::Biomes => 8,
         };
         for len in 2..=max_len {
@@ -1338,13 +1338,30 @@ fn pack_words_and_specialized_unpack_match_baseline_across_widths() {
                 mapped_custom, expected_custom,
                 "unpack_ids_mapped_u32 custom_map distinct={distinct}"
             );
+
+            let custom_map_u16: Vec<u16> = (0..list.len() as u16)
+                .map(|i| 300u16.wrapping_add(i.wrapping_mul(173)))
+                .collect();
+            let expected_custom_u16: Vec<u16> = ids_base
+                .iter()
+                .map(|&id| custom_map_u16[usize::from(id)])
+                .collect();
+            let mut mapped_custom_u16 = vec![0u16; 4096];
+            c.unpack_ids_mapped_u16(&mut mapped_custom_u16, &custom_map_u16);
+            assert_eq!(
+                mapped_custom_u16, expected_custom_u16,
+                "unpack_ids_mapped_u16 custom_map distinct={distinct}"
+            );
         }
     }
-    // Single-value palette leaves `out` untouched for `unpack_ids_mapped_u32`.
+    // Single-value palette leaves `out` untouched for `unpack_ids_mapped_u32` and `unpack_ids_mapped_u16`.
     let single = PalettedContainer::new(BLOCKS, 42);
     let mut untouched = vec![99u32; 4096];
     single.unpack_ids_mapped_u32(&mut untouched, &[42]);
     assert!(untouched.iter().all(|&v| v == 99));
+    let mut untouched_u16 = vec![99u16; 4096];
+    single.unpack_ids_mapped_u16(&mut untouched_u16, &[42]);
+    assert!(untouched_u16.iter().all(|&v| v == 99));
     for bits in 1..=16u8 {
         let m = mask(bits) as u32;
         let ids: Vec<u32> = (0..4096).map(|i| (i as u32 * 13) & m).collect();
@@ -1475,6 +1492,21 @@ fn benchmark_pack_and_unpack_widths() {
             median(&times[0]) / median(&times[1])
         );
     }
+}
+
+#[test]
+fn from_values_uniform_slice_produces_single_value_container() {
+    let uniform = [42u32; 4096];
+    let container = PalettedContainer::from_values(Strategy::block_biomes(6), &uniform);
+    assert!(matches!(container.palette, Palette::Single(42)));
+    assert_eq!(container.get(0), 42);
+    assert_eq!(container.get(4095), 42);
+
+    let mut mixed = [42u32; 4096];
+    mixed[4095] = 7;
+    let mixed_container = PalettedContainer::from_values(Strategy::block_biomes(6), &mixed);
+    assert_eq!(mixed_container.get(0), 42);
+    assert_eq!(mixed_container.get(4095), 7);
 }
 
 /// Containers of every kind a section holds: list palettes of 4 to 8 bits with runs and noise,

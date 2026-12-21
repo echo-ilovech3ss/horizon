@@ -234,7 +234,6 @@ impl Game<'_> {
     /// nothing more this frame and its post hooks aren't asked, but for a player whose living pre
     /// alone canceled, whose `render_player_post` is asked here. Else the parts of the vanilla
     /// model the hooks hid. `hooks` is the frame's [`Game::mob_render_listened`].
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn mod_render_pre(
         &self,
         mob: &Mob,
@@ -332,14 +331,21 @@ impl Game<'_> {
         let feet = mob.previous.lerp(mob.position, f64::from(partial));
         let feet = DVec3::new(feet.x, feet.y, feet.z);
         let block = [feet.x, feet.y, feet.z].map(|c| c.floor() as i32);
-        self.mod_entity_renderer_geometry(&resolved, &entity, feet - camera, block, light, out)
+        self.mod_entity_renderer_geometry(
+            &resolved,
+            &entity,
+            render::entity_transform(mob),
+            feet - camera,
+            block,
+            light,
+            out,
+        )
     }
     /// The layers mods added to `mob`'s type or player model (`register_entity_layers`), drawn
     /// after its vanilla model and layers: `layers`, looked up once for the mob by
     /// `entity_layer_plan`, whose answer also decided whether the draw kept its parts. `who` is
     /// set for a player, and `parts` are the humanoid parts as the vanilla draw posed them this
     /// frame, kept by it. Returns the vertex ranges of any redrawn [`mod_api::StockLayer::Wings`].
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_layer_geometry(
         &self,
         mob: &Mob,
@@ -364,7 +370,6 @@ impl Game<'_> {
     /// then, for a player (`who`), `render_player_post`. Asked whether or not its layers drew (a
     /// spectating player draws none). `parts` are the humanoid parts as the vanilla draw posed
     /// them this frame, kept by it.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn mod_render_post(
         &self,
         mob: &Mob,
@@ -396,7 +401,6 @@ impl Game<'_> {
     }
     /// Gives `hook` the frame of `mob` and a draw posed at its feet, whose geometry is added to
     /// `out`. `local` marks this window's own player, whose frame carries its own entity id.
-    #[allow(clippy::too_many_arguments)]
     fn mod_entity_draw(
         &self,
         mob: &Mob,

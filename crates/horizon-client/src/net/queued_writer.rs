@@ -43,6 +43,7 @@ pub(crate) struct Inner {
     /// The older release this writer's client is on (`ConnWriter::older_client`).
     client: Option<ServerVersion>,
     secure_chat: Box<dyn Fn() -> Option<bool> + Send + Sync>,
+    biome_seed: Box<dyn Fn() -> Option<i64> + Send + Sync>,
     phase: Mutex<(u64, Phase)>,
 }
 impl std::ops::Deref for QueuedWriter {
@@ -162,6 +163,7 @@ impl QueuedWriter {
         let version = writer.server_version();
         let client = writer.older_client();
         let secure_chat = Box::new(writer.legacy_secure_chat_observer());
+        let biome_seed = Box::new(writer.biome_seed_observer());
         let (sender, receiver) = byte_channel::channel(CAPACITY).expect("nonzero writer capacity");
         #[cfg(any(test, feature = "test-payload-probe"))]
         let probe = Arc::new(std::array::from_fn::<_, 4, _>(|_| {
@@ -173,11 +175,16 @@ impl QueuedWriter {
         let worker = std::thread::Builder::new()
             .name("horizon-net-write".into())
             .spawn(move || {
-                while let Ok(job) = receiver.recv() {
-                    let disconnect = matches!(&job, WriteJob::Disconnect(_));
+                let mut batch = Vec::with_capacity(4096);
+                let mut scratch = Vec::with_capacity(4096);
+                while let Ok(first) = receiver.recv() {
+                    batch.clear();
+                    let mut disconnect = matches!(&first, WriteJob::Disconnect(_));
+                    #[cfg(any(test, feature = "test-payload-probe"))]
+                    let mut jobs_in_batch = 1usize;
                     #[cfg(any(test, feature = "test-payload-probe"))]
                     {
-                        let bytes = match &job {
+                        let bytes = match &first {
                             WriteJob::Packet(b)
                             | WriteJob::Contents(b)
                             | WriteJob::Disconnect(b) => b.len(),
@@ -186,14 +193,64 @@ impl QueuedWriter {
                         writing[2].store(bytes, Ordering::Relaxed);
                         writing[3].store(1, Ordering::Relaxed);
                     }
-                    let result = match job {
-                        WriteJob::Packet(body) | WriteJob::Disconnect(body) => writer.send(&body),
-                        WriteJob::Contents(contents) => writer.send_contents(&contents),
+                    let mut result = match first {
+                        WriteJob::Packet(body) | WriteJob::Disconnect(body) => {
+                            writer.frame_body_into(&body, &mut scratch, &mut batch)
+                        }
+                        WriteJob::Contents(contents) => {
+                            writer.frame_into(&contents, &mut batch);
+                            Ok(())
+                        }
                     };
+                    if result.is_err() {
+                        batch.clear();
+                    }
+                    while result.is_ok() && !disconnect && batch.len() < 64 * 1024 {
+                        let Ok(next) = receiver.try_recv() else {
+                            break;
+                        };
+                        if matches!(&next, WriteJob::Disconnect(_)) {
+                            disconnect = true;
+                        }
+                        #[cfg(any(test, feature = "test-payload-probe"))]
+                        {
+                            jobs_in_batch += 1;
+                            writing[0].fetch_add(1, Ordering::Relaxed);
+                        }
+                        let batch_end = batch.len();
+                        let next_result = match next {
+                            WriteJob::Packet(body) | WriteJob::Disconnect(body) => {
+                                writer.frame_body_into(&body, &mut scratch, &mut batch)
+                            }
+                            WriteJob::Contents(contents) => {
+                                writer.frame_into(&contents, &mut batch);
+                                Ok(())
+                            }
+                        };
+                        if next_result.is_err() {
+                            batch.truncate(batch_end);
+                            result = next_result;
+                            break;
+                        }
+                    }
+                    if !batch.is_empty() {
+                        let write_result = writer.write_framed(&batch);
+                        if write_result.is_err() {
+                            result = write_result;
+                        }
+                    }
+                    batch.clear();
+                    scratch.clear();
+                    if batch.capacity() > 256 * 1024 {
+                        batch.shrink_to(64 * 1024);
+                    }
+                    if scratch.capacity() > 256 * 1024 {
+                        scratch.shrink_to(64 * 1024);
+                    }
                     #[cfg(any(test, feature = "test-payload-probe"))]
                     {
                         if result.is_ok() {
-                            writing[1].fetch_add(1, Ordering::Relaxed);
+                            writing[1].fetch_add(jobs_in_batch, Ordering::Relaxed);
                         }
                         writing[2].store(0, Ordering::Relaxed);
                         writing[3].store(0, Ordering::Relaxed);
@@ -220,6 +277,7 @@ impl QueuedWriter {
             version,
             client,
             secure_chat,
+            biome_seed,
             phase: Mutex::new((0, Phase::Configuration)),
         })))
     }
@@ -255,6 +313,9 @@ impl QueuedWriter {
     }
     pub(crate) fn older_client(&self) -> Option<ServerVersion> {
         self.client
+    }
+    pub(crate) fn biome_seed(&self) -> Option<i64> {
+        (self.biome_seed)()
     }
     pub(crate) fn legacy_secure_chat_enforcement(&self) -> Option<bool> {
         (self.secure_chat)()

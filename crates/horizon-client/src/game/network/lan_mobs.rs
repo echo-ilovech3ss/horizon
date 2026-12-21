@@ -274,7 +274,6 @@ pub(super) fn acts_on_player(e: &MobEvent) -> bool {
 /// helps whoever owns it (`OwnerHurtByTargetGoal`, `OwnerHurtTargetGoal`), and
 /// the window's own player is a guest of its server thread.
 fn guest_view(mut v: PlayerView, uuid: u128, moved: [f64; 3], hidden: bool) -> PlayerView {
-    v.hero = false;
     v.velocity = Vec3::new(moved[0], moved[1], moved[2]);
     v.uuid = horizon_client::lan::playerdata::uuid_ints(uuid);
     v.allies = Default::default();
@@ -408,7 +407,7 @@ impl Game<'_> {
             m.flying = g.abilities.flying;
             m.flying_speed = g.abilities.flying_speed;
             m.fall_flying = g.fall_flying;
-            m.client_loaded = g.client_loaded();
+            m.client_loaded = g.client_loaded() && !g.restart_protected();
             m.collision_exclusions.clone_from(&g.collision_exclusions);
         }
         let (position_yaw, selected) = ((g.yaw, g.pitch), g.selected);
@@ -548,21 +547,24 @@ impl Game<'_> {
         }
     }
 
-    /// [`Self::each_guest_hit_except`] for what reaches only the players whose box
-    /// meets `area`: the same guests in the same (row) order for every guest `f` can change, with the guests whose
-    /// box cannot meet `area` (`Guest::bounds`, read from the hub's box index, `GuestList::each_meeting`) left out
-    /// before their turn is entered. `f` must do nothing to a player whose box does not meet `area`. The guest whose
-    /// turn is running keeps its place whatever its row says (its body is the one in play). A mace's smash entered every
-    /// guest of the level.
+    /// Run a hit as each potential victim when no attacker-side veto is needed.
     pub(super) fn each_guest_hit_meeting_except(
         &mut self,
         area: Aabb,
         except: Option<u32>,
         mut f: impl FnMut(&mut Self),
     ) {
+        for conn in self.guests_meeting_except(area, except) {
+            self.guest_hit_by(conn, &mut f);
+        }
+    }
+
+    /// Guests in hub order whose boxes may meet the area. Always include
+    /// the acting guest, whose current body can differ from its indexed box.
+    pub(super) fn guests_meeting_except(&self, area: Aabb, except: Option<u32>) -> Vec<u32> {
         let acting = self.lan_acting;
         let Some(host) = self.lan.as_ref() else {
-            return;
+            return Vec::new();
         };
         let guests = &host.hub.guests;
         let mut rows: Vec<usize> = Vec::new();
@@ -590,9 +592,7 @@ impl Game<'_> {
                 .all(|g| !g.bounds().intersects(area)),
             "a guest left out of the area's loop meets it"
         );
-        for conn in conns {
-            self.guest_hit_by(conn, &mut f);
-        }
+        conns
     }
 
     /// Mob events aimed at a guest, run as that guest (`guest_hit_by`).
@@ -777,8 +777,9 @@ impl Game<'_> {
 impl Game<'_> {
     /// Hurt a guest: `f` runs as them, and the knockback it gave reaches
     /// their client. A hurt marks the velocity (Entity.markHurt), which goes
-    /// out once the guest's server copy has travelled (`guest_server_tick`);
-    /// a push with no hurt goes out at once.
+    /// out in the guest's tick with the velocity the hit gave it, before
+    /// that travel decays it (`guest_server_tick`); a push with no hurt
+    /// goes out at once.
     pub(super) fn guest_hit_by<R>(
         &mut self,
         conn: u32,

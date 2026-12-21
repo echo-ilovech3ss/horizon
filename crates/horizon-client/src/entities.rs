@@ -170,7 +170,7 @@ mod drop_motion_tests {
     use super::drop_motion;
     use horizon_core::random::{LegacyRandom, RandomSource};
 
-    /// Vanilla's own `Mth` and `LegacyRandomSource(7)` running
+    /// Vanilla 26.4's own `Mth` and `LegacyRandomSource(7)` running
     /// `createItemStackToDrop`'s arithmetic: three throws along the view,
     /// then two scattered drops, bit for bit, then the random's next int.
     #[test]
@@ -191,14 +191,14 @@ mod drop_motion_tests {
                 37.5,
                 -21.25,
                 [
-                    -4627867408251048793,
+                    -4627866413966119769,
                     4597245257657090048,
                     // Vanilla's `Math.sin` is HotSpot's intrinsic, which rounds this
                     // one a bit lower on AArch64 than on x86-64 (`jmath`).
                     if cfg!(target_arch = "aarch64") {
-                        4597448471913462162
+                        4597448182003169682
                     } else {
-                        4597448471913462163
+                        4597448182003169683
                     },
                 ],
             ),
@@ -206,9 +206,9 @@ mod drop_motion_tests {
                 -123.4,
                 60.0,
                 [
-                    4593476083220988603,
-                    -4626282285467959296,
-                    -4631965182103987462,
+                    4593474584277402299,
+                    -4626281767924400128,
+                    -4631966169946465542,
                 ],
             ),
         ];
@@ -226,9 +226,9 @@ mod drop_motion_tests {
                 -4661085178024689664,
             ],
             [
-                4600899508711194624,
+                4600899750303105024,
                 4596373779801702400,
-                -4629159495333838848,
+                -4629160881534533632,
             ],
         ];
         for want in scattered {
@@ -381,7 +381,7 @@ pub fn water_splash_effect(
         random,
         splash,
     };
-    let _ = horizon_world::water_splash::water_splash(&mut water, 1_000_000);
+    let _ = horizon_world::water_splash::water_splash(&mut water, 1_000_000, None);
 }
 struct ItemWater<'a, F> {
     position: Vec3,
@@ -1408,7 +1408,6 @@ impl ExperienceOrb {
     /// [`Self::tick`], its move also stopped by `entities`: the boxes of the
     /// entities that `canBeCollidedWith` it (`EntityGetter.getEntityCollisions`).
     /// Also gives the move it made, whose fall bookkeeping the caller finishes.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_among(
         &mut self,
         world: &World,
@@ -1443,7 +1442,6 @@ impl ExperienceOrb {
 
     /// `ExperienceOrb.tick` as in `tick_among`, consulting the hook at
     /// each actual hurt. A silent orb has no sound callback or pitch draw.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_among_with_hook(
         &mut self,
         mut world: &mut World,
@@ -1477,7 +1475,6 @@ impl ExperienceOrb {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn tick_among_inner<W: std::ops::Deref<Target = World>>(
         &mut self,
         world: &mut W,
@@ -2849,11 +2846,11 @@ impl ArmorStand {
             size_answer: None,
         }
     }
-    /// `ArmorStand.setYBodyRot`: writes `yBodyRotO`, `yRotO`, `yHeadRot`, and
-    /// `yHeadRotO` to `yaw`, leaving `yBodyRot` itself untouched.
+    /// `ArmorStand.setYBodyRot` (26.4 `snapToYRot`): writes `yBodyRot`, `yBodyRotO`,
+    /// `yHeadRot`, and `yHeadRotO` to `yaw`, leaving `yRot` itself untouched.
     pub fn set_body_yaw(&mut self, yaw: f32) {
+        self.body_yaw = yaw;
         self.previous_body_yaw = yaw;
-        self.previous_yaw = yaw;
         self.head_yaw = yaw;
         self.previous_head_yaw = yaw;
     }
@@ -3278,7 +3275,6 @@ impl ArmorStand {
     /// [`ArmorStand::tick_move`], with `after_move` run where `Entity.move` calls
     /// `checkFallDamage`: after the move, before a collided axis loses its speed (and before
     /// the travel's drag and gravity), so a current it adds is treated as the mob's is.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_move_looking(
         &mut self,
         scene: &mut crate::collisions::SceneCollisions,

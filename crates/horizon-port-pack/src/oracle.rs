@@ -272,6 +272,17 @@ impl Block {
             .find(|c| c.starts_with(VANILLA_PACKAGE))
             .map_or("", String::as_str)
     }
+    /// The vanilla class a template must have. No vanilla block is a plain `HorizontalDirectionalBlock`
+    /// (it is abstract); glazed terracotta adds the least to it, and faces the player when placed.
+    fn template_class(&self) -> String {
+        let class = self.vanilla_class();
+        match class.strip_prefix(VANILLA_PACKAGE) {
+            Some(c) if c.ends_with("HorizontalDirectionalBlock") => {
+                class.replace("HorizontalDirectionalBlock", "GlazedTerracottaBlock")
+            }
+            _ => class.to_owned(),
+        }
+    }
     /// Its own class is a mod class: behaviour code the template may not have.
     pub fn custom_class(&self) -> bool {
         self.class
@@ -408,8 +419,54 @@ pub struct Choice {
     /// `state_properties`, and their default values: `default_state`.
     pub state_properties: Map<String, Value>,
     pub default_state: Map<String, Value>,
+    /// The block's own `shapes` and `collision_shapes`, where the template's are others.
+    pub shapes: Map<String, Value>,
     /// What the template does not reproduce, for the report.
     pub differences: Vec<String>,
+}
+
+/// A content block's shape table (`shapes`, `collision_shapes`) giving every state of `block` the
+/// boxes `of` reads: only the properties the boxes depend on, the commonest boxes as the default.
+fn shape_table(block: &Block, of: fn(&State) -> &Value) -> Value {
+    let states: Vec<(Vec<(&str, &str)>, &Value)> = block
+        .states
+        .iter()
+        .map(|(key, s)| {
+            (
+                key.split(',').filter_map(|p| p.split_once('=')).collect(),
+                of(s),
+            )
+        })
+        .collect();
+    // Each tuple of the properties' values with its boxes; `None` when one tuple has two shapes.
+    let tuples = |names: &[&str]| {
+        let mut out: BTreeMap<String, &Value> = BTreeMap::new();
+        for (state, boxes) in &states {
+            let value = |name: &&str| state.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+            let key = names.iter().filter_map(value).collect::<Vec<_>>().join(",");
+            if *out.entry(key).or_insert(boxes) != *boxes {
+                return None;
+            }
+        }
+        Some(out)
+    };
+    let mut names: Vec<&str> = block.properties.keys().map(String::as_str).collect();
+    for name in names.clone() {
+        let fewer: Vec<&str> = names.iter().copied().filter(|n| *n != name).collect();
+        if tuples(&fewer).is_some() {
+            names = fewer;
+        }
+    }
+    let mut values = tuples(&names).unwrap_or_default();
+    let count = |boxes: &Value| values.values().filter(|v| **v == boxes).count();
+    let Some(default) = values.values().copied().max_by_key(|v| count(v)) else {
+        return Value::Null;
+    };
+    values.retain(|_, v| *v != default);
+    if values.is_empty() {
+        return json!({"default": default});
+    }
+    json!({"properties": names, "values": values, "default": default})
 }
 
 /// Equal JSON, numbers compared as f64 (the oracle writes `6.0` where the game's table has `6`).
@@ -438,7 +495,7 @@ impl Facts {
     /// `None` when no vanilla block has its class and states.
     pub fn template(&self, id: &str, allowed: &dyn Fn(&str) -> bool) -> Option<Choice> {
         let block = self.blocks.get(id)?;
-        let class = block.vanilla_class();
+        let class = block.template_class();
         let own = block.by_key();
         let ours = block.default_state()?;
         let mut best: Option<(i64, &str, &Block)> = None;
@@ -507,10 +564,16 @@ impl Facts {
         } else {
             block.own_properties(t)?
         };
+        let mut choice = self.choice(block, template, t, allowed);
+        if class != block.vanilla_class() {
+            // Glazed terracotta can't be pulled by a piston; a plain horizontal block can.
+            let reaction = json!("PUSH_PULL");
+            choice.properties.insert("push_reaction".into(), reaction);
+        }
         Some(Choice {
             state_properties,
             default_state,
-            ..self.choice(block, template, t, allowed)
+            ..choice
         })
     }
 
@@ -574,25 +637,28 @@ impl Facts {
             ));
         }
         let theirs = t.by_key();
-        let mut shapes = 0;
+        let (mut outlines, mut collisions) = (false, false);
         let mut varying = BTreeSet::new();
         let first = ours.map(|s| (s.hardness, s.emission, s.requires_tool, s.map_color_id));
         for (k, s) in block.by_key() {
             let Some(v) = theirs.get(&project(&k, &t.properties)) else {
                 continue;
             };
-            if v.outline != s.outline || v.collision != s.collision {
-                shapes += 1;
-            }
+            outlines |= v.outline != s.outline;
+            collisions |= v.collision != s.collision;
             if Some((s.hardness, s.emission, s.requires_tool, s.map_color_id)) != first {
                 varying.insert("per-state hardness, light or map colour");
             }
         }
-        if shapes > 0 {
-            differences.push(format!(
-                "shapes differ from {template} in {shapes} of {} states",
-                block.states.len()
-            ));
+        let mut shapes = Map::new();
+        if outlines {
+            shapes.insert("shapes".into(), shape_table(block, |s| &s.outline));
+            // A declared outline is the collision too, unless that is declared.
+            collisions = block.states.values().any(|s| s.collision != s.outline);
+        }
+        if collisions {
+            let table = shape_table(block, |s| &s.collision);
+            shapes.insert("collision_shapes".into(), table);
         }
         differences.extend(varying.into_iter().map(str::to_owned));
         if block.custom_class() {
@@ -607,6 +673,7 @@ impl Facts {
             properties,
             state_properties: Map::new(),
             default_state: Map::new(),
+            shapes,
             differences,
         }
     }
@@ -814,13 +881,12 @@ mod tests {
             tile.differences,
             ["class m.Tile (behaviour beyond net.minecraft.world.level.block.Block)"]
         );
-        // A plain Block is never templated on a DirtPathBlock: shapes differ, and say so.
+        // A plain Block is never templated on a DirtPathBlock: it keeps its own shape on a cube.
         let path = facts.template("m:path", &any).unwrap();
         assert_eq!(path.template, "minecraft:stone");
-        assert!(
-            path.differences[0].starts_with("shapes differ"),
-            "{:?}",
-            path.differences
+        assert_eq!(
+            Value::Object(path.shapes),
+            json!({"shapes": {"default": low}})
         );
         // No vanilla Block has `mode`: the plain Block it best matches, with `mode` declared.
         let gadget = facts.template("m:gadget", &any).unwrap();
@@ -1165,6 +1231,59 @@ mod tests {
         json!({"slot": "legs", "material": "m:ruby", "equip_sound": "minecraft:item.armor.equip_diamond"})
     }
 
+    /// Shapes are declared per state by the properties they depend on, and the collision only where
+    /// it isn't the outline (a declared outline is both).
+    #[test]
+    fn shapes_the_template_lacks_are_declared_per_state() {
+        let class = "net.minecraft.world.level.block.Block";
+        let cube = json!([[0, 0, 0, 1, 1, 1]]);
+        let (low, high) = (json!([[0, 0, 0, 1, 0.5, 1]]), json!([[0, 0.5, 0, 1, 1, 1]]));
+        let s = |shape: &Value| state(2.0, "wood", shape.clone());
+        let soft = |outline: &Value| {
+            let mut state = s(outline);
+            state["collision"] = json!([]);
+            state
+        };
+        let props = json!({"half": ["top", "bottom"], "lit": ["true", "false"]});
+        let facts: Facts = serde_json::from_value(json!({
+            "blocks": {
+                "minecraft:oak_planks": block(&[class], json!({}), json!({"": s(&cube)})),
+                "m:roof": block(&["m.Roof", class], props, json!({
+                    "half=bottom,lit=false": s(&low), "half=bottom,lit=true": s(&low),
+                    "half=top,lit=false": s(&high), "half=top,lit=true": s(&low)})),
+                "m:slab": block(&["m.Slab", class], json!({"half": ["top", "bottom"], "lit": ["true", "false"]}), json!({
+                    "half=bottom,lit=false": s(&low), "half=bottom,lit=true": s(&low),
+                    "half=top,lit=false": s(&high), "half=top,lit=true": s(&high)})),
+                "m:curtain": block(&["m.Curtain", class], json!({}), json!({"": soft(&low)})),
+                "m:ghost": block(&["m.Ghost", class], json!({}), json!({"": soft(&cube)})),
+                "m:cube": block(&["m.Cube", class], json!({}), json!({"": s(&cube)})),
+            },
+            "items": {}
+        }))
+        .unwrap();
+        let shapes = |id: &str| Value::Object(facts.template(id, &|_| true).unwrap().shapes);
+        assert_eq!(
+            shapes("m:roof"),
+            json!({"shapes": {"properties": ["half", "lit"], "values": {"top,false": high}, "default": low}})
+        );
+        let slab = shapes("m:slab");
+        assert_eq!(slab["shapes"]["properties"], json!(["half"]));
+        assert!(slab.get("collision_shapes").is_none());
+        let (values, default) = (&slab["shapes"]["values"], &slab["shapes"]["default"]);
+        for (half, boxes) in [("top", &high), ("bottom", &low)] {
+            assert_eq!(values.get(half).unwrap_or(default), boxes);
+        }
+        assert_eq!(
+            shapes("m:curtain"),
+            json!({"shapes": {"default": low}, "collision_shapes": {"default": []}})
+        );
+        assert_eq!(
+            shapes("m:ghost"),
+            json!({"collision_shapes": {"default": []}})
+        );
+        assert_eq!(shapes("m:cube"), json!({}));
+    }
+
     /// A block whose own properties no vanilla block of its class has takes the
     /// vanilla block of that class sharing the most of its properties, and
     /// declares the rest (#21831): an ore with a `lit` flag, a pillar with a
@@ -1174,6 +1293,7 @@ mod tests {
         let cube = json!([[0, 0, 0, 1, 1, 1]]);
         let ore = ["net.minecraft.world.level.block.DropExperienceBlock"];
         let pillar = ["net.minecraft.world.level.block.RotatedPillarBlock"];
+        let horizontal = "net.minecraft.world.level.block.HorizontalDirectionalBlock";
         let s = |h| state(h, "stone", cube.clone());
         let mut column = block(
             &["m.Column", pillar[0]],
@@ -1190,6 +1310,13 @@ mod tests {
                 "m:glow_ore": block(&["m.GlowOre", ore[0]], json!({"lit": ["false", "true"]}),
                     json!({"lit=false": s(3.0), "lit=true": s(3.0)})),
                 "m:column": column,
+                "minecraft:white_glazed_terracotta": block(
+                    &["net.minecraft.world.level.block.GlazedTerracottaBlock", horizontal],
+                    json!({"facing": ["north", "south"]}),
+                    json!({"facing=north": s(1.4), "facing=south": s(1.4)})),
+                "m:bridge": block(&["m.Bridge", horizontal],
+                    json!({"facing": ["north", "south"], "joined": ["false", "true"]}),
+                    json!({"facing=north,joined=false": s(1.0), "facing=south,joined=true": s(1.0)})),
                 "m:bad": block(&["m.Bad", ore[0]], json!({"Mode": ["A"]}), json!({"Mode=A": s(3.0)})),
             },
             "items": {}
@@ -1198,6 +1325,7 @@ mod tests {
         let any = |_: &str| true;
         let glow = facts.template("m:glow_ore", &any).unwrap();
         assert_eq!(glow.template, "minecraft:diamond_ore");
+        assert!(!glow.properties.contains_key("push_reaction"));
         assert_eq!(
             Value::Object(glow.state_properties),
             json!({"lit": {"type": "boolean"}})
@@ -1213,6 +1341,14 @@ mod tests {
             Value::Object(column.default_state),
             json!({"axis": "z", "stage": "1"})
         );
+        // No vanilla block is a plain horizontal block: the class is abstract.
+        let bridge = facts.template("m:bridge", &any).unwrap();
+        assert_eq!(bridge.template, "minecraft:white_glazed_terracotta");
+        assert_eq!(
+            Value::Object(bridge.state_properties),
+            json!({"joined": {"type": "boolean"}})
+        );
+        assert_eq!(bridge.properties["push_reaction"], "PUSH_PULL");
         // A name the content format cannot spell is still left out.
         assert_eq!(facts.template("m:bad", &any), None);
     }

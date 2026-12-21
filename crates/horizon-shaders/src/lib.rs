@@ -23,11 +23,13 @@ mod config;
 mod custom;
 mod discover;
 mod glsl;
+mod kill_slice;
 mod lang;
 mod macros;
 mod options;
 mod pack;
 mod post;
+mod post_coverage;
 mod preprocess;
 mod properties;
 mod screens;
@@ -51,6 +53,7 @@ pub use discover::{Found, discover};
 pub use glsl::{
     GLSL_NESTING_LIMIT, GLSL_PARSE_STACK, on_glsl_stack, parse_glsl, spawn_on_glsl_stack,
 };
+pub use kill_slice::{DepthPrepassShaders, KillSliceStats, build_depth_prepass};
 pub use lang::Lang;
 pub use macros::{MC_VERSION, Macros, RENDER_STAGES, render_stage};
 pub use options::{
@@ -63,6 +66,7 @@ pub use post::{
     ImageSize, IndirectDispatch, Post, PostProgram, STARS_BLEND, ShadowCulling, TRANSLUCENT_BLEND,
     dimension_folder, dimension_folder_named, load_post,
 };
+pub use post_coverage::post_overwrite_locations;
 pub use preprocess::{Diagnostic, Origin, Preprocessed, preprocess};
 pub use properties::{Entry, Note, Properties};
 pub use screens::{Item as ScreenItem, Screens};

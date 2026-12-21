@@ -17,6 +17,7 @@
 //! `take_changed`).
 use crate::chunk::{Chunk, Section};
 use crate::fast_hash::FxHashMap;
+use horizon_core::LevelName;
 use std::sync::{Arc, Mutex, Weak};
 
 /// Columns offered and not taken yet before the dead ones are swept.
@@ -31,33 +32,56 @@ struct Offer {
 static OFFERED: Mutex<Option<FxHashMap<(i32, i32), Offer>>> = Mutex::new(None);
 
 /// Columns changed in bulk and not sent to the window, the latest of each, until the window takes them.
-static CHANGED: Mutex<Option<FxHashMap<(i32, i32), Arc<Chunk>>>> = Mutex::new(None);
-/// The most columns waiting for the window: past them the later changes are left out (a window that stopped
-/// taking them, as a server with no window of its own never does, holds no more than this).
+static CHANGED: Mutex<Option<Changes>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Changes {
+    level: LevelName,
+    columns: FxHashMap<(i32, i32), Arc<Chunk>>,
+}
+
+/// Bound the snapshots held while the owner waits for a source. Repeated edits still replace the same column.
 const CHANGED_MAX: usize = 1 << 13;
 
-/// The server changed `chunk` in bulk and didn't send it to the player on its memory connection: the window's far
-/// terrain is to summarize it again.
-pub fn changed(chunk: &Arc<Chunk>) {
+/// The server changed a column in bulk without sending it to the integrated owner.
+pub fn changed(level: LevelName, chunk: &Arc<Chunk>) {
     let Ok(mut changed) = CHANGED.lock() else {
         return;
     };
-    let changed = changed.get_or_insert_with(Default::default);
+    let changed = changed.get_or_insert_with(Changes::default);
+    // Only the integrated owner publishes here. It can enter the next
+    // level before its window has handled the respawn.
+    if changed.level != level {
+        changed.columns.clear();
+        changed.level = level;
+    }
     let key = (chunk.x, chunk.z);
-    if changed.len() < CHANGED_MAX || changed.contains_key(&key) {
-        changed.insert(key, chunk.clone());
+    if changed.columns.len() < CHANGED_MAX || changed.columns.contains_key(&key) {
+        changed.columns.insert(key, chunk.clone());
+    }
+}
+
+/// A column sent to the owner supersedes an unsent snapshot, even if the
+/// window forgets it again before its far terrain source arrives.
+pub(super) fn sent(level: LevelName, keys: impl Iterator<Item = (i32, i32)>) {
+    if let Ok(mut changed) = CHANGED.lock()
+        && let Some(changed) = changed.as_mut()
+        && changed.level == level
+    {
+        for key in keys {
+            changed.columns.remove(&key);
+        }
     }
 }
 
 /// The columns changed in bulk since the window last asked (`changed`), each once, as it was last changed.
-pub fn take_changed() -> Vec<Arc<Chunk>> {
-    match CHANGED.lock() {
-        Ok(mut changed) => changed
-            .take()
-            .map(|c| c.into_values().collect())
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    }
+pub fn take_changed(level: &str) -> Vec<Arc<Chunk>> {
+    CHANGED
+        .lock()
+        .ok()
+        .and_then(|mut changed| changed.take_if(|c| c.level == level))
+        .map(|c| c.columns.into_values().collect())
+        .unwrap_or_default()
 }
 
 /// The server sends `chunk` to a player on its memory connection.
@@ -116,7 +140,8 @@ pub fn take(chunk: &mut Chunk) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::{Light, MIN_Y};
+    use crate::chunk::{BLOCK_BIOME_STRATEGY, Light, MIN_Y};
+    use horizon_core::paletted::PalettedContainer;
 
     fn column(x: i32) -> Chunk {
         let mut chunk = Chunk::empty(x, 7);
@@ -165,15 +190,39 @@ mod tests {
     }
 
     #[test]
+    fn baked_block_biomes_share_across_the_integrated_handoff() {
+        let mut server = column(904);
+        let section = Arc::make_mut(&mut server.sections[2]);
+        section.biomes = PalettedContainer::new(BLOCK_BIOME_STRATEGY, 3);
+        section.biomes.set(0, 7);
+        section.biomes.set(1, 9);
+        offer(&server);
+        let mut window = server.clone();
+        for (index, section) in window.sections.iter_mut().enumerate() {
+            Arc::make_mut(section).biomes = PalettedContainer::new(BLOCK_BIOME_STRATEGY, 0);
+            if index != 2 {
+                Arc::make_mut(section).blocks =
+                    PalettedContainer::new(crate::chunk::block_strategy(), 0);
+            }
+        }
+        Arc::make_mut(&mut window.sections[2]).biomes = server.sections[2].biomes.clone();
+        assert_eq!(take(&mut window), 1);
+        assert!(Arc::ptr_eq(&window.sections[2], &server.sections[2]));
+        assert_eq!(window.sections[2].biomes.get(0), 7);
+        assert_eq!(window.sections[2].biomes.get(1), 9);
+    }
+
+    #[test]
     fn columns_changed_unsent_are_taken_once_as_last_changed() {
         let first = Arc::new(column(903));
         let mut again = column(903);
         again.set(1, MIN_Y + 3, 2, 9);
         let other = Arc::new(column(904));
-        changed(&first);
-        changed(&other);
-        changed(&Arc::new(again));
-        let mut taken = take_changed();
+        let level = LevelName::OVERWORLD;
+        changed(level, &first);
+        changed(level, &other);
+        changed(level, &Arc::new(again));
+        let mut taken = take_changed(&level);
         taken.sort_by_key(|c| (c.x, c.z));
         assert_eq!(taken.len(), 2);
         assert_eq!(
@@ -182,6 +231,23 @@ mod tests {
             "the column as it was last changed"
         );
         assert!(Arc::ptr_eq(&taken[1], &other));
-        assert!(take_changed().is_empty(), "taken once");
+        assert!(take_changed(&level).is_empty(), "taken once");
+
+        // A pending lookup outlives a send, then a change of level.
+        changed(level, &first);
+        sent(level, std::iter::once((first.x, first.z)));
+        assert!(
+            take_changed(&level).is_empty(),
+            "sent column supersedes the edit"
+        );
+        changed(level, &first);
+        changed(LevelName::END, &other);
+        assert!(
+            take_changed(&level).is_empty(),
+            "cancel only the old lookup"
+        );
+        let destination = take_changed(&LevelName::END);
+        assert_eq!(destination.len(), 1);
+        assert!(Arc::ptr_eq(&destination[0], &other));
     }
 }

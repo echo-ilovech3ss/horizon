@@ -153,7 +153,7 @@ impl ChunkTicks {
     /// loaded. Shrinking keeps the queue's order.
     fn trim(&mut self) {
         // The position set also holds the saved and deferred ticks not unpacked/woken yet.
-        if self.pending.as_ref().is_some_and(|p| !p.is_empty()) || !self.deferred.is_empty() {
+        if self.has_pending() || !self.deferred.is_empty() {
             return;
         }
         let len = self.queue.values.len();
@@ -175,6 +175,12 @@ impl ChunkTicks {
         self.queue.push(tick, ScheduledTick::drain_cmp);
         true
     }
+    /// Put a collected tick back without deduplicating it: saved lists may
+    /// carry duplicate kind/position entries, and [`Self::unpack`] keeps them.
+    fn restore(&mut self, tick: ScheduledTick) {
+        self.positions.insert(tick.key());
+        self.queue.push(tick, ScheduledTick::drain_cmp);
+    }
     /// Park a suppressed due tick without keeping it in the active heap.
     pub fn defer(&mut self, tick: ScheduledTick) -> bool {
         if !self.positions.insert(tick.key()) {
@@ -195,6 +201,9 @@ impl ChunkTicks {
     }
     pub fn has_scheduled(&self, pos: BlockPos, kind: TickTypeId) -> bool {
         self.positions.contains(&(kind, pos))
+    }
+    pub fn has_pending(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| !p.is_empty())
     }
     pub fn count(&self) -> usize {
         self.queue.values.len() + self.pending.as_ref().map_or(0, Vec::len) + self.deferred.len()
@@ -586,6 +595,103 @@ mod tests {
         assert_eq!(level.next_tick(), Err(TickError::NotCollecting));
     }
     #[test]
+    fn a_stopped_pass_leaves_its_unreached_ticks_for_the_next_one() {
+        let mut level = level();
+        for order in 0..3 {
+            level.schedule(tick(0, order, 5, 0, i64::from(order)));
+        }
+        level.begin_tick(5, 10, |_| true).unwrap();
+        assert_eq!(level.next_tick().unwrap().unwrap().pos.x, 0);
+        level.stop_tick().unwrap();
+        assert_eq!(level.next_tick(), Err(TickError::NotCollecting));
+        level.begin_tick(6, 10, |_| true).unwrap();
+        assert_eq!(level.next_tick().unwrap().unwrap().pos.x, 1);
+        assert_eq!(level.next_tick().unwrap().unwrap().pos.x, 2);
+        assert_eq!(level.next_tick().unwrap(), None);
+        level.stop_tick().unwrap();
+        assert_eq!(level.stop_tick(), Err(TickError::NotCollecting));
+    }
+    #[test]
+    fn a_stopped_pass_keeps_an_unreached_tick_that_was_scheduled_again() {
+        let mut level = level();
+        let unreached = tick(0, 1, 5, 0, 1);
+        level.schedule(tick(0, 0, 5, 0, 0));
+        level.schedule(unreached);
+        level.begin_tick(5, 10, |_| true).unwrap();
+        assert_eq!(level.next_tick().unwrap().unwrap().pos.x, 0);
+        let later = level.schedule(tick(0, 1, 100, 0, 2));
+        assert_eq!(later, ScheduleResult::Added);
+        level.stop_tick().unwrap();
+        assert_eq!(level.count(), 1);
+        level.begin_tick(6, 10, |_| true).unwrap();
+        assert_eq!(level.next_tick().unwrap(), Some(unreached));
+        assert_eq!(level.next_tick().unwrap(), None);
+        level.finish_tick().unwrap();
+    }
+    #[test]
+    fn a_stopped_pass_keeps_duplicate_ticks_and_removed_chunk_ticks() {
+        let mut level = LevelTicks::default();
+        let dup_a = SavedTick {
+            kind: TickTypeId(0),
+            pos: BlockPos::new(1, 64, 0),
+            delay: 0,
+            priority: TickPriority::Normal,
+        };
+        let dup_b = SavedTick {
+            kind: TickTypeId(0),
+            pos: BlockPos::new(1, 64, 0),
+            delay: 0,
+            priority: TickPriority::High,
+        };
+        let first = SavedTick {
+            kind: TickTypeId(0),
+            pos: BlockPos::new(0, 64, 0),
+            delay: 0,
+            priority: TickPriority::High,
+        };
+        let removed_tick = SavedTick {
+            kind: TickTypeId(0),
+            pos: BlockPos::new(16, 64, 0),
+            delay: 0,
+            priority: TickPriority::Normal,
+        };
+        level
+            .add_chunk(
+                ChunkPos::new(0, 0),
+                ChunkTicks::from_saved(vec![first, dup_a, dup_b]),
+            )
+            .unwrap();
+        level
+            .add_chunk(
+                ChunkPos::new(1, 0),
+                ChunkTicks::from_saved(vec![removed_tick]),
+            )
+            .unwrap();
+        level.unpack_chunk(ChunkPos::new(0, 0), 5);
+        level.unpack_chunk(ChunkPos::new(1, 0), 5);
+        level.begin_tick(5, 10, |_| true).unwrap();
+        assert_eq!(level.next_tick().unwrap().unwrap().pos.x, 0);
+        assert_eq!(
+            level.schedule(tick(0, 1, 100, 0, 99)),
+            ScheduleResult::Added
+        );
+        let removed = level.remove_chunk(ChunkPos::new(1, 0)).unwrap();
+        assert_eq!(removed.count(), 1);
+        level.stop_tick().unwrap();
+        assert_eq!(level.count(), 2);
+        level.begin_tick(6, 10, |_| true).unwrap();
+        let kept = [
+            level.next_tick().unwrap().unwrap(),
+            level.next_tick().unwrap().unwrap(),
+        ];
+        assert_eq!(level.next_tick().unwrap(), None);
+        assert_eq!(kept[0].trigger_tick, 5);
+        assert_eq!(kept[1].trigger_tick, 5);
+        assert_eq!(kept[0].priority, TickPriority::High);
+        assert_eq!(kept[1].priority, TickPriority::Normal);
+        level.finish_tick().unwrap();
+    }
+    #[test]
     fn copying_active_ticks_preserves_relative_order_and_wraps() {
         let mut level = level();
         level.schedule(tick(0, 0, 0, 0, i64::MAX - 1));
@@ -678,12 +784,13 @@ mod tests {
     #[test]
     fn deadline_bound_tracks_mutations_and_resets_when_emptied() {
         let mut level = level();
-        assert!(!level.deadlines.has_due(i64::MAX));
+        assert!(level.can_skip_tick(i64::MAX));
 
         // Fast-skip still enforces collecting state machine.
         level
             .begin_tick(0, 10, |_| panic!("can_tick called on empty"))
             .unwrap();
+        assert!(!level.can_skip_tick(0));
         assert_eq!(
             level.begin_tick(0, 10, |_| true),
             Err(TickError::AlreadyCollecting)
@@ -696,12 +803,12 @@ mod tests {
             level.schedule(tick(0, 16, 100, 0, 0)),
             ScheduleResult::Added
         );
-        assert!(!level.deadlines.has_due(99));
-        assert!(level.deadlines.has_due(100));
+        assert!(level.can_skip_tick(99));
+        assert!(!level.can_skip_tick(100));
 
         assert_eq!(level.schedule(tick(0, 0, 50, 0, 1)), ScheduleResult::Added);
-        assert!(!level.deadlines.has_due(49));
-        assert!(level.deadlines.has_due(50));
+        assert!(level.can_skip_tick(49));
+        assert!(!level.can_skip_tick(50));
 
         // Unpacking a chunk with an even earlier saved tick lowers the due threshold.
         let saved = SavedTick {
@@ -715,17 +822,17 @@ mod tests {
             .add_chunk(ChunkPos::new(-1, 0), ChunkTicks::from_saved(vec![saved]))
             .unwrap();
         // Still packed, so future ticks before 50 remain skippable.
-        assert!(!level.deadlines.has_due(49));
+        assert!(level.can_skip_tick(49));
         level.unpack_chunk(ChunkPos::new(-1, 0), 10);
-        assert!(!level.deadlines.has_due(29));
-        assert!(level.deadlines.has_due(30));
+        assert!(level.can_skip_tick(29));
+        assert!(!level.can_skip_tick(30));
 
         // Clearing all ticks empties the deadline index so even i64::MAX is skipped.
         level.clear_area(TickArea::new(
             BlockPos::new(-32, 64, 0),
             BlockPos::new(32, 64, 0),
         ));
-        assert!(!level.deadlines.has_due(i64::MAX));
+        assert!(level.can_skip_tick(i64::MAX));
     }
     #[test]
     fn remove_recovers_fast_skip_within_at_most_one_scan() {
@@ -935,6 +1042,61 @@ mod tests {
         level.tick(30, 10, |_| true, |_, _| ran += 1).unwrap();
         assert_eq!(ran, 2);
     }
+
+    #[test]
+    fn has_pending_tracks_unpacked_saved_ticks() {
+        let pos = ChunkPos::new(0, 0);
+        let block = BlockPos::new(3, 64, 5);
+        let saved = SavedTick {
+            kind: TickTypeId(7),
+            pos: block,
+            delay: 2,
+            priority: TickPriority::Normal,
+        };
+
+        assert!(!ChunkTicks::default().has_pending());
+        assert!(!ChunkTicks::from_saved(Vec::new()).has_pending());
+
+        let mut chunk = ChunkTicks::from_saved(vec![saved]);
+        assert!(chunk.has_pending());
+        chunk.unpack(10);
+        assert!(!chunk.has_pending());
+
+        let mut level = LevelTicks::default();
+        assert!(!level.has_pending(pos));
+        level
+            .add_chunk(pos, ChunkTicks::from_saved(vec![saved]))
+            .unwrap();
+        assert!(level.has_pending(pos));
+        assert_eq!(
+            level.schedule(ScheduledTick {
+                kind: saved.kind,
+                pos: block,
+                trigger_tick: 15,
+                priority: TickPriority::Normal,
+                sub_tick_order: 1,
+            }),
+            ScheduleResult::Duplicate
+        );
+
+        level.unpack_chunk(pos, 10);
+        assert!(!level.has_pending(pos));
+        let mut ran = Vec::new();
+        level
+            .tick(12, 10, |_| true, |_, t| ran.push((t.pos, t.trigger_tick)))
+            .unwrap();
+        assert_eq!(ran, vec![(block, 12)]);
+        assert_eq!(
+            level.schedule(ScheduledTick {
+                kind: saved.kind,
+                pos: block,
+                trigger_tick: 15,
+                priority: TickPriority::Normal,
+                sub_tick_order: 2,
+            }),
+            ScheduleResult::Added
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1048,12 +1210,39 @@ impl LevelTicks {
         Ok(())
     }
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<ChunkTicks> {
-        self.dirty_chunks.remove(&pos.pack());
-        self.deadlines.remove(pos.pack());
-        self.chunks.remove(&pos.pack())
+        let key = pos.pack();
+        self.dirty_chunks.remove(&key);
+        self.deadlines.remove(key);
+        let mut chunk = self.chunks.remove(&key)?;
+        if self.collecting {
+            let mut replaced = FxHashSet::default();
+            for tick in &self.to_run {
+                if tick.pos.chunk().pack() == key && chunk.has_scheduled(tick.pos, tick.kind) {
+                    replaced.insert(tick.key());
+                }
+            }
+            if !replaced.is_empty() {
+                chunk.remove_if(|tick| replaced.contains(&tick.key()));
+            }
+            self.to_run.retain(|&tick| {
+                if tick.pos.chunk().pack() == key {
+                    chunk.restore(tick);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.to_run_set.clear();
+        }
+        Some(chunk)
     }
     pub fn chunk(&self, pos: ChunkPos) -> Option<&ChunkTicks> {
         self.chunks.get(&pos.pack())
+    }
+    pub fn has_pending(&self, pos: ChunkPos) -> bool {
+        self.chunks
+            .get(&pos.pack())
+            .is_some_and(ChunkTicks::has_pending)
     }
     pub fn unpack_chunk(&mut self, pos: ChunkPos, game_time: i64) {
         if let Some(chunk) = self.chunks.get_mut(&pos.pack()) {
@@ -1136,6 +1325,12 @@ impl LevelTicks {
             next: chunk.polled_head,
         });
         chunk.polled_head = head;
+    }
+    /// Whether a new collection can be skipped. The earliest deadline is a
+    /// lower bound, so a queue that might have work still needs the usual
+    /// chunk eligibility checks. Leave active collections to `begin_tick`.
+    pub fn can_skip_tick(&self, game_time: i64) -> bool {
+        !self.collecting && !self.deadlines.has_due(game_time)
     }
     /// Collect due ticks for dispatch by [`Self::next_tick`]. Scheduling
     /// during dispatch affects a later collection, not this batch.
@@ -1273,6 +1468,38 @@ impl LevelTicks {
         self.to_run_set.clear();
         self.collecting = false;
         Ok(())
+    }
+    /// [`Self::finish_tick`] for a pass that may have stopped early: due ticks it did not reach
+    /// go back to their chunks with the time and order they had, so the next pass runs them. Each
+    /// replaces a tick of its kind and position scheduled during the pass: the first one wins, as
+    /// in [`ChunkTicks::schedule`].
+    pub fn stop_tick(&mut self) -> Result<(), TickError> {
+        if !self.collecting {
+            return Err(TickError::NotCollecting);
+        }
+        let mut replaced: FxHashMap<i64, FxHashSet<(TickTypeId, BlockPos)>> = FxHashMap::default();
+        for tick in &self.to_run {
+            if self.has_scheduled(tick.pos, tick.kind) {
+                let key = tick.pos.chunk().pack();
+                replaced.entry(key).or_default().insert(tick.key());
+            }
+        }
+        for (key, again) in replaced {
+            if let Some(chunk) = self.chunks.get_mut(&key) {
+                chunk.remove_if(|tick| again.contains(&tick.key()));
+            }
+        }
+        while let Some(tick) = self.to_run.pop_front() {
+            let key = tick.pos.chunk().pack();
+            if let Some(chunk) = self.chunks.get_mut(&key) {
+                chunk.restore(tick);
+                if chunk.peek() == Some(tick) {
+                    self.deadlines.put(key, tick.trigger_tick);
+                }
+                self.dirty_chunks.insert(key);
+            }
+        }
+        self.finish_tick()
     }
     pub fn tick(
         &mut self,

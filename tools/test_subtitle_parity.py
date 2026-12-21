@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Horizon's subtitle overlay with the vanilla 26.3 client's SubtitleOverlay.
+"""Compare Horizon's subtitle overlay with the vanilla 26.4 client's SubtitleOverlay.
 
 The Java oracle (VanillaSubtitleOracle) runs vanilla's own SubtitleOverlay with a
 stand-in client: sounds the sound engine reports to its listeners (subtitles from
@@ -39,14 +39,6 @@ def subtitle_keys(resources):
     sounds = json.loads((resources / 'assets/minecraft/sounds.json').read_text())
     keys = sorted({v['subtitle'] for v in sounds.values() if isinstance(v, dict) and 'subtitle' in v})
     return keys
-
-
-def unit(rng):
-    while True:
-        v = [rng.uniform(-1, 1) for _ in range(3)]
-        n = math.sqrt(sum(x * x for x in v))
-        if n > 0.1:
-            return [x / n for x in v]
 
 
 def listener(rng, pos):

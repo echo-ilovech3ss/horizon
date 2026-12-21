@@ -227,6 +227,17 @@ pub fn native_living_model_posed(
     );
 }
 
+/// The pose `m` interpolates between this frame, beside its render state: its current and
+/// previous position and rotation, for `BlockEntityDrawContext::entity_transform`.
+pub fn entity_transform(m: &Mob) -> mod_api::EntityTransform {
+    mod_api::EntityTransform::new(
+        [m.position.x, m.position.y, m.position.z],
+        [m.previous.x, m.previous.y, m.previous.z],
+        [m.yaw, m.head_pitch],
+        Some([m.previous_yaw, m.previous_head_pitch]),
+    )
+}
+
 /// The frame of `m` at `partial` an entity renderer, layer, or `living_model_posed` listener
 /// reads, told as entity `id`: `LivingEntityRenderer.extractRenderState`'s
 /// `LivingEntityRenderState`.
@@ -800,6 +811,10 @@ pub fn body<'a>(m: &'a Mob) -> (Cow<'static, str>, Cow<'a, str>) {
         S::Drowned => (
             baby_or(m, "drowned#main", "drowned_baby#main"),
             b("entity/zombie/drowned"),
+        ),
+        S::Frostbite => (
+            baby_or(m, "frostbite#main", "frostbite_baby#main"),
+            b("entity/zombie/frostbite"),
         ),
         S::ZombieVillager => (
             baby_or(m, "zombie_villager#main", "zombie_villager_baby#main"),
@@ -1753,7 +1768,6 @@ fn species_scale(m: &Mob, alpha: f32) -> glam::Mat4 {
     }
 }
 /// Draw a part tree with a pose map, texture rect, colour and light.
-#[allow(clippy::too_many_arguments)]
 pub fn draw(
     part: &Part,
     base: glam::Mat4,
@@ -1769,7 +1783,6 @@ pub fn draw(
 /// `draw` for a texture that scrolls: the vertex's U is moved by the offset
 /// and wraps inside the texture, as the texture matrix of
 /// `RenderTypes.breezeWind` does.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_scrolled(
     part: &Part,
     base: glam::Mat4,
@@ -1794,7 +1807,6 @@ pub fn draw_scrolled(
         out,
     );
 }
-#[allow(clippy::too_many_arguments)]
 fn draw_normals(
     part: &Part,
     base: glam::Mat4,
@@ -1892,7 +1904,6 @@ pub(super) fn posed_rotated(
 }
 /// `draw_scrolled` through the GPU path when the mob takes it (`skin`), on
 /// the CPU otherwise.
-#[allow(clippy::too_many_arguments)]
 pub fn put(
     skin: &mut Option<&mut super::skin::Skin>,
     part: &std::sync::Arc<Part>,
@@ -1945,7 +1956,6 @@ pub fn render(
 /// the armour model's parts copy the body's): (model, texture rect, colour,
 /// overlay: 0 or `ARMOR_GLINT`, as `EquipmentLayerRenderer` never tints them).
 /// `worn` is the mob's [`WornArmor`].
-#[allow(clippy::too_many_arguments)]
 pub fn render_with(
     m: &Mob,
     alpha: f32,
@@ -1976,7 +1986,6 @@ pub fn render_with(
 /// every part. `parts`, given while the mods' post hooks want them, gets the humanoid parts as the
 /// body was drawn ([`PosedParts`](mod_api::PosedParts)); it stays None for a mob that isn't a
 /// humanoid or isn't drawn.
-#[allow(clippy::too_many_arguments)]
 pub fn render_with_hidden(
     m: &Mob,
     alpha: f32,
@@ -2130,7 +2139,6 @@ impl Drop for PooledLayers {
 /// `render` with the model's ordinary draws posed on the GPU when the mob
 /// allows it (`super::skin`): the same picture, no vertices on the CPU.
 /// `hidden` and `parts` as for [`render_with_hidden`].
-#[allow(clippy::too_many_arguments)]
 pub fn render_skinned(
     m: &Mob,
     alpha: f32,
@@ -2164,7 +2172,6 @@ impl HeldTransforms {
 /// [`render_skinned`] reusing [`RenderPacks`] acquired once for the frame, and
 /// optionally computing the held-item transforms from the already posed body for
 /// the following item layer.
-#[allow(clippy::too_many_arguments)]
 pub fn render_skinned_with_packs(
     m: &Mob,
     alpha: f32,
@@ -2222,7 +2229,6 @@ pub fn render_skinned_with_packs(
 /// as the player's, its cape turned by `ModelPart.rotateBy` with the cape's
 /// flap and leans. `base` is the player's root transform (moved out over a
 /// chestplate); `uv` the cape texture.
-#[allow(clippy::too_many_arguments)]
 pub fn cape(
     m: &Mob,
     alpha: f32,
@@ -2265,7 +2271,6 @@ pub fn cape(
 /// head carrying two 6x6x1 ears (the model's other cubes are cleared),
 /// drawn with the player's skin as `RenderTypes.entitySolid`. The caller has
 /// checked `showExtraEars`; an invisible avatar draws no ears.
-#[allow(clippy::too_many_arguments)]
 pub fn ears(
     m: &Mob,
     alpha: f32,
@@ -2386,7 +2391,6 @@ fn stuck_placements(
 /// copies of `item` (`ArrowLayer`'s arrow model, `BeeStingerLayer`'s stinger)
 /// stuck in random cubes of the posed body, placed from a random source
 /// seeded by the entity id `id`. `on_surface` is `PlacementStyle.ON_SURFACE`.
-#[allow(clippy::too_many_arguments)]
 pub fn stuck_in_body(
     m: &Mob,
     id: i32,
@@ -2445,7 +2449,6 @@ pub fn stuck_in_body(
 /// avatar's left or right shoulder, in `ParrotModel.Pose.ON_SHOULDER` with
 /// the avatar's walk animation, age and head turn. `base` is the avatar's
 /// root transform; `parrot` the parrot's entity type (its model).
-#[allow(clippy::too_many_arguments)]
 pub fn shoulder_parrot(
     avatar: &Mob,
     parrot: &super::MobType,
@@ -2506,7 +2509,6 @@ fn shoulder_parrot_texture(variant: i32) -> String {
 /// (`HumanoidArmorLayer`: the armour in `extra` and `worn`; the eyes, saddles and the others
 /// [`layers`] keeps on an invisible body). `parts` as for [`render_with_hidden`], posed as the
 /// layers draw over the unseen body.
-#[allow(clippy::too_many_arguments)]
 pub fn render_layers(
     m: &Mob,
     alpha: f32,
@@ -2534,7 +2536,6 @@ pub fn render_layers(
     );
 }
 /// [`render_layers`] with the parts a mod's render hook hid (`mod_render_pre`) left out.
-#[allow(clippy::too_many_arguments)]
 pub fn render_layers_with_hidden(
     m: &Mob,
     alpha: f32,
@@ -2589,7 +2590,6 @@ pub fn render_armor_only(
 /// `LivingEntityRenderer.getRenderType` for a body no one sees (`isBodyVisible` false, invisible
 /// to the viewer) that appears glowing: `RenderTypes.outline(texture)`, the body drawn into the
 /// outline only. The caller hands `out` to the outline pass, not to the frame.
-#[allow(clippy::too_many_arguments)]
 pub fn render_outline_body(
     m: &Mob,
     alpha: f32,
@@ -2748,7 +2748,6 @@ fn resolve_layer<'a>(
 }
 /// Resets `poses` onto `part`, applies vanilla animations, any custom CEM animation, and finally
 /// `living_model_posed` listeners when any mod subscribes.
-#[allow(clippy::too_many_arguments)]
 fn pose_layer(
     model_key: &str,
     part: &std::sync::Arc<Part>,
@@ -2985,7 +2984,6 @@ fn report_unknown_hidden_part(kind: &str, name: &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_visible(
     m: &Mob,
     alpha: f32,
@@ -3009,7 +3007,6 @@ fn render_visible(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_visible_with_packs(
     m: &Mob,
     alpha: f32,
@@ -4759,7 +4756,7 @@ mod tests {
     #[test]
     fn villager_layers_name_textures_that_exist() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -4795,7 +4792,7 @@ mod tests {
     #[test]
     fn sulfur_cube_opaque_core_is_submitted_before_its_translucent_shell() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -4891,7 +4888,7 @@ mod tests {
     #[test]
     fn copper_golem_eyes_are_drawn_on_the_body_model() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -4949,7 +4946,7 @@ mod tests {
     #[test]
     fn the_vex_holds_its_item_at_the_small_scale() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -4992,7 +4989,7 @@ mod tests {
     #[test]
     fn villagers_and_traders_hold_items_in_crossed_arms() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5113,7 +5110,7 @@ mod tests {
     #[test]
     fn the_phantom_model_sits_in_its_box() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5160,7 +5157,7 @@ mod tests {
             .contains(&ARMOR_GLINT)
         );
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5267,7 +5264,7 @@ mod tests {
     #[test]
     fn a_jeb_sheep_cycles_its_wool_colour_and_keeps_the_undercoat() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5364,7 +5361,7 @@ mod scroll_tests {
     #[test]
     fn a_sheared_dyed_sheep_keeps_its_wool_undercoat() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5421,7 +5418,7 @@ mod scroll_tests {
     #[test]
     fn no_two_part_names_share_a_key() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5458,7 +5455,7 @@ mod scroll_tests {
     fn benchmark_mob_farm_geometry() {
         use std::{hash::Hasher, hint::black_box, time::Instant};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5593,36 +5590,39 @@ mod scroll_tests {
     }
 }
 
+/// A silverfish (drawn with its type's texture) whose model is one quad.
+#[cfg(test)]
+fn silverfish() -> Mob {
+    use crate::mobs::Polygon;
+    use std::sync::Arc;
+
+    let mut kind = crate::mobs::sensor_scan_tests::kind();
+    let k = Arc::make_mut(&mut kind);
+    k.species = Species::Silverfish;
+    k.texture = "entity/silverfish".into();
+    k.model = Arc::new(Part {
+        name: "root".into(),
+        pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        polygons: vec![Polygon {
+            normal: [0.0, 0.0, -1.0],
+            cull_back: false,
+            vertices: [
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 0.0, 1.0],
+            ],
+        }],
+        children: Vec::new(),
+    });
+    Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0)
+}
+
 #[cfg(test)]
 mod emissive_tests {
     use super::*;
-    use crate::mobs::{Polygon, Species};
     use horizon_optifine::{blink::Blinks, emissive::Emissive, random_textures::RandomTextures};
     use std::sync::{Arc, RwLock};
-
-    /// A silverfish (drawn with its type's texture) whose model is one quad.
-    fn silverfish() -> Mob {
-        let mut kind = crate::mobs::sensor_scan_tests::kind();
-        let k = Arc::make_mut(&mut kind);
-        k.species = Species::Silverfish;
-        k.texture = "entity/silverfish".into();
-        k.model = Arc::new(Part {
-            name: "root".into(),
-            pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            polygons: vec![Polygon {
-                normal: [0.0, 0.0, -1.0],
-                cull_back: false,
-                vertices: [
-                    [0.0, 0.0, 0.0, 0.0, 0.0],
-                    [1.0, 0.0, 0.0, 1.0, 0.0],
-                    [1.0, 1.0, 0.0, 1.0, 1.0],
-                    [0.0, 1.0, 0.0, 0.0, 1.0],
-                ],
-            }],
-            children: Vec::new(),
-        });
-        Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0)
-    }
 
     fn data(files: &[&str]) -> MobData {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -6119,33 +6119,8 @@ mod emissive_tests {
 #[cfg(test)]
 mod random_texture_tests {
     use super::*;
-    use crate::mobs::{Polygon, Species};
     use horizon_optifine::random_textures::RandomTextures;
-    use std::sync::{Arc, RwLock};
-
-    /// A silverfish (drawn with its type's texture) whose model is one quad.
-    fn silverfish() -> Mob {
-        let mut kind = crate::mobs::sensor_scan_tests::kind();
-        let k = Arc::make_mut(&mut kind);
-        k.species = Species::Silverfish;
-        k.texture = "entity/silverfish".into();
-        k.model = Arc::new(Part {
-            name: "root".into(),
-            pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            polygons: vec![Polygon {
-                normal: [0.0, 0.0, -1.0],
-                cull_back: false,
-                vertices: [
-                    [0.0, 0.0, 0.0, 0.0, 0.0],
-                    [1.0, 0.0, 0.0, 1.0, 0.0],
-                    [1.0, 1.0, 0.0, 1.0, 1.0],
-                    [0.0, 1.0, 0.0, 0.0, 1.0],
-                ],
-            }],
-            children: Vec::new(),
-        });
-        Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0)
-    }
+    use std::sync::RwLock;
 
     /// A pack whose silverfish has a second variant, every silverfish wearing it.
     fn data() -> MobData {

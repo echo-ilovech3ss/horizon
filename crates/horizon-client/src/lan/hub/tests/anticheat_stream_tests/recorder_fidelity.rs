@@ -30,6 +30,7 @@ thread_local! {
 fn recorder_config() -> RecorderConfig {
     RecorderConfig {
         enabled: true,
+        alerts_only: false,
         before_seconds: 20,
         after_seconds: 10,
         max_seconds: 60,
@@ -64,7 +65,7 @@ fn turn(bench: &mut Bench) -> Option<Over> {
         };
         let run = |body: &mut PlayerMotion, keys, sprinting| {
             // Game::guest_replay's push out of a wall, read from the blocks before the tick.
-            body.nudge = closest_space_nudge(body, &*world, &fixture.facts, &fixture.collision);
+            body.nudge = closest_space_nudge(body, &*world, &fixture.suffocation);
             if body.nudge != [None; 2] {
                 NUDGED.set(NUDGED.get() + 1);
             }
@@ -467,7 +468,7 @@ fn record(f: &'static Vanilla, run: &Run, kept: Kept) -> Recorded {
                     let tick = bench.hub.ticks;
                     let ac = bench.hub.anticheat.as_deref_mut().unwrap();
                     if let Some(r) = ac.recorder.as_deref_mut() {
-                        r.flag(conn, "mark", 0.0, 0.0, false, false, tick);
+                        r.flag(conn, "mark", 0.0, 0.0, false, false, tick, false);
                     }
                 }
                 _ => {}
@@ -487,7 +488,7 @@ fn record(f: &'static Vanilla, run: &Run, kept: Kept) -> Recorded {
                     let tick = bench.hub.ticks;
                     let ac = bench.hub.anticheat.as_deref_mut().unwrap();
                     if let Some(r) = ac.recorder.as_deref_mut() {
-                        r.flag(conn, "mark", 0.0, 0.0, false, false, tick);
+                        r.flag(conn, "mark", 0.0, 0.0, false, false, tick, false);
                     }
                 }
                 Event::Unload(x, z) => {

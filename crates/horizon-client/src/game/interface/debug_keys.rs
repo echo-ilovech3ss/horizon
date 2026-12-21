@@ -238,9 +238,7 @@ impl Game<'_> {
         let requested = horizon_client::debug_subscriber::DebugSubscriber::requested_subscriptions(
             self.debug_charts.fps,
         );
-        if let Some(request) = self
-            .debug_subscriber
-            .tick(self.world.game_time, &requested)
+        if let Some(request) = self.debug_subscriber.tick(self.world.game_time, &requested)
             && self.remote.is_some()
         {
             self.send(Serverbound::DebugSubscriptionRequest(request));
@@ -1341,10 +1339,7 @@ impl Game<'_> {
                 true,
                 None,
                 HitboxShape {
-                    bounds: [
-                        offset(bounds.min_position()),
-                        offset(bounds.max_position()),
-                    ],
+                    bounds: [offset(bounds.min_position()), offset(bounds.max_position())],
                     position: pos,
                     eye,
                     living: false,
@@ -1543,7 +1538,6 @@ fn show_local_server_entity_hitboxes() -> bool {
 /// green (`-16711936`) and with the yellow delta-movement arrow. Both
 /// carry the rider slab when the mob is seated. Debug-only: built only
 /// under the hitboxes entry above.
-#[allow(clippy::too_many_arguments)]
 fn mob_hitbox_views(
     min: [f64; 3],
     max: [f64; 3],

@@ -271,6 +271,58 @@ impl Title {
         );
     }
 
+    pub fn draw_notice(&self, atlas: &HudAtlas, batch: &mut HudBatch, cursor: (f32, f32)) {
+        let (w, h) = (batch.width.ceil(), batch.height.ceil());
+        let notice = &lang::get_or(
+            "horizon.title.not_affiliated",
+            "Not affiliated with Mojang or Microsoft",
+        );
+        // TitleScreen.init's `PlainTextButton`: the text's width wide, 10
+        // high at `height - 10`; `extractContents` underlines it while
+        // hovered or focused, and its press opens the credits.
+        let tw = HudBatch::text_width(atlas, notice).ceil();
+        let rect = [w - tw - 2.0, h - 10.0, tw, 10.0];
+        self.credits_button.set(rect);
+        crate::widgets::record_with_id(
+            Some(Self::NOTICE_CHILD_ID),
+            notice,
+            rect,
+            true,
+            crate::widgets::Kind::Button,
+        );
+        let inside = cursor.0 >= rect[0]
+            && cursor.0 < rect[0] + rect[2]
+            && cursor.1 >= rect[1]
+            && cursor.1 < rect[1] + rect[3];
+        crate::widgets::widget_cursor(inside, true);
+        let mut text = Text::literal(notice);
+        if inside {
+            text = text.underlined();
+        }
+        batch.text_styled(atlas, &text, rect[0], rect[1], u32::MAX, true);
+    }
+
+    /// The notice as plain text over a mod screen replacing the title main
+    /// page: same words, same spot, but no button, hover or focus target,
+    /// since the credits press is unreachable from the replacement.
+    pub fn draw_notice_text(&self, atlas: &HudAtlas, batch: &mut HudBatch) {
+        let (w, h) = (batch.width.ceil(), batch.height.ceil());
+        let notice = &lang::get_or(
+            "horizon.title.not_affiliated",
+            "Not affiliated with Mojang or Microsoft",
+        );
+        let tw = HudBatch::text_width(atlas, notice).ceil();
+        let rect = [w - tw - 2.0, h - 10.0, tw, 10.0];
+        batch.text_styled(
+            atlas,
+            &Text::literal(notice),
+            rect[0],
+            rect[1],
+            u32::MAX,
+            true,
+        );
+    }
+
     pub fn draw(
         &self,
         atlas: &HudAtlas,
@@ -283,7 +335,6 @@ impl Title {
     }
     /// [`Title::draw`] with the item models, which draw the item icons of the
     /// Superflat screens the way `GuiGraphicsExtractor.item` does.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_with_items(
         &self,
         atlas: &HudAtlas,
@@ -342,7 +393,6 @@ impl Title {
             return screen.draw(batch, atlas, cursor, phases);
         }
         let mut fade_from = None;
-        let mut main_fade = None;
         let mut row_tooltip = Vec::new();
         if crate::widgets::narrating()
             && let Some(info) = self.narration()
@@ -352,21 +402,13 @@ impl Title {
         match &self.mode {
             Mode::Main => {
                 phases(crate::screen_draw::RenderPhase::Background, batch);
-                // `TitleScreen.extractRenderState`: the panorama behind this
-                // is not faded; the logo takes `ARGB.white(fade)` unless kept
-                // through the fade, and everything drawn from here — splash,
-                // version text, credits button, the menu buttons below —
-                // takes the fade as its widget alpha.
-                let fade = self.title_fade(self.fade_now());
-                let logo_tint = self.logo_tint(fade);
                 if self.title_banner_parallax.get()
                     && crate::options_ui::HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
                 {
-                    self.draw_main_logo(atlas, batch, w, h, cursor, logo_tint);
+                    self.draw_main_logo(atlas, batch, w, h, cursor);
                 } else {
-                    draw_logo(atlas, batch, w, logo_tint);
+                    draw_logo(atlas, batch, w);
                 }
-                main_fade = Some((batch.vertices.len(), fade));
                 if let Some(splash) = self.splash_text(hide_splash) {
                     let tw = HudBatch::text_width(atlas, splash);
                     let start = batch.vertices.len();
@@ -402,33 +444,7 @@ impl Title {
                     batch.text(atlas, &nightly, 2.0, 2.0, u32::MAX, true);
                 }
                 if !self.is_child_removed(Self::NOTICE_CHILD_ID) {
-                    let notice = &lang::get_or(
-                        "horizon.title.not_affiliated",
-                        "Not affiliated with Mojang or Microsoft",
-                    );
-                    // TitleScreen.init's `PlainTextButton`: the text's width wide, 10
-                    // high at `height - 10`; `extractContents` underlines it while
-                    // hovered or focused, and its press opens the credits.
-                    let tw = HudBatch::text_width(atlas, notice).ceil();
-                    let rect = [w - tw - 2.0, h - 10.0, tw, 10.0];
-                    self.credits_button.set(rect);
-                    crate::widgets::record_with_id(
-                        Some(Self::NOTICE_CHILD_ID),
-                        notice,
-                        rect,
-                        true,
-                        crate::widgets::Kind::Button,
-                    );
-                    let inside = cursor.0 >= rect[0]
-                        && cursor.0 < rect[0] + rect[2]
-                        && cursor.1 >= rect[1]
-                        && cursor.1 < rect[1] + rect[3];
-                    crate::widgets::widget_cursor(inside, true);
-                    let mut text = Text::literal(notice);
-                    if inside {
-                        text = text.underlined();
-                    }
-                    batch.text_styled(atlas, &text, rect[0], rect[1], u32::MAX, true);
+                    self.draw_notice(atlas, batch, cursor);
                 } else {
                     self.credits_button.set([0.0; 4]);
                 }
@@ -1061,9 +1077,6 @@ impl Title {
         }
         if let Some(from) = fade_from {
             self.draw_onboarding_logo(atlas, batch, w, from);
-        }
-        if let Some((from, fade)) = main_fade {
-            fade_vertices_since(batch, from, fade);
         }
         phases(crate::screen_draw::RenderPhase::Foreground, batch);
         if let Mode::Create {

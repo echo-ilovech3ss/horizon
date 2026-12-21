@@ -10,7 +10,6 @@ const MIN_MOBS: usize = 1024;
 
 /// One mob's entity data (`meta`, and the `defaults` its entries can go back to); whether its
 /// position is sent precisely.
-#[allow(clippy::too_many_arguments)]
 fn mob_state(
     m: &Mob,
     sync: &SyncData,
@@ -43,12 +42,15 @@ thread_local! {
 }
 
 /// Whether metadata waits until after the snapshot pass.
+/// Metadata is always built serially on the owning thread (because `Mob` contains non-`Sync`
+/// interior-mutable state), so deferring in production only allocates an extra `Vec<Waiting>`
+/// and walks the mob list a second time.
 fn deferring() -> bool {
     #[cfg(test)]
     if let Some(defer) = DEFER.with(std::cell::Cell::get) {
         return defer;
     }
-    horizon_client::parallel::lanes() > 1
+    false
 }
 
 /// What a waiting mob needs besides the mob: (its slot in the states, its index in the mobs, the
@@ -76,7 +78,6 @@ impl Later {
     // `mob_attributes` can initialize `m.extra.live` through a shared read.
     // Its `std::cell::OnceCell` is not `Sync`; neither attributes nor metadata
     // may share `&Mob` with helper threads, even if the live map was built first.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn state(
         &mut self,
         game: &Game<'_>,

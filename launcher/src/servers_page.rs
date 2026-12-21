@@ -1293,7 +1293,10 @@ impl Launcher {
 
     /// A player's face, from the default skin their UUID picks (the server knows no other).
     pub(super) fn head(&mut self, uuid: &str, size: f32) -> Div {
-        let resources = servers::game_files(&servers::runtime_root(), "26.3");
+        let resources = servers::game_files(
+            &servers::runtime_root(),
+            horizon_platform::version::VERSION_ID,
+        );
         let face = self
             .servers
             .faces
@@ -1412,8 +1415,7 @@ impl Launcher {
         {
             page = page.child(self.problem_notice(p, cx));
         }
-        // The banner, with a "Hide" once it has been on screen a while: hiding it hides the
-        // sidebar's card too, for good. Nothing at all once hidden.
+        // The banner, with a "Hide" once it has been on screen a while. Nothing at all once hidden.
         let partner = (!self.settings.partner_hidden).then(|| {
             let mut slot = div().relative().w(px(600.)).child(super::partner::banner(
                 "partner-servers",

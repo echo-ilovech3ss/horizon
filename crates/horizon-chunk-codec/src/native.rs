@@ -1,31 +1,48 @@
 use crate::{
     Codec, NATIVE_LZ4, NATIVE_NONE, NATIVE_ZSTD, bounded, invalid, is_native_record,
     native_payload, nbt_limits, parse_nbt, read_nbt_record,
-    tables::{TableCache, TableHashes},
+    tables::{BlockRemap, NameRemap, TableCache, TableHashes, TableResolver},
 };
 use horizon_client_lib::{
-    chunk::{BIOME_STRATEGY, Chunk, Light, NibbleRows, Section, block_strategy},
+    biome::Biomes,
+    chunk::{
+        BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, Light, NibbleRows, Section, block_strategy,
+    },
     save::{self, BackendChunk, BackendContext, BlockEntityCache},
 };
 use horizon_core::{
     nbt::{self, NamedTag, Tag},
-    paletted::{PalettedContainer, Strategy},
+    paletted::{PalettedContainer, Strategy, ceil_log2},
     position::BlockPos,
     provenance,
     ticks::{SavedTick, TickPriority, TickTypeId},
 };
-use horizon_world::{DATA_VERSION, chunk::legacy_entities, worldgen::blending::BlendingData};
+use horizon_world::{
+    WORLD_DATA_VERSION, chunk::legacy_entities, registry::BlockRegistry,
+    worldgen::blending::BlendingData,
+};
 use std::{
+    collections::HashMap,
     io,
     sync::{Arc, RwLock},
 };
 
 const VERSION: u8 = 1;
+// The high bit of a biome palette's width distinguishes 4096 block samples
+// from the original 64 quart samples, including uniform (zero-bit) sections.
+const BLOCK_BIOMES: u8 = 0x80;
 const FLAG_LIT: u8 = 1;
 const FLAG_DELTA: u8 = 2;
 const TAIL_FIELD: usize = 22;
 const MIN_TICK_BYTES: usize = 18;
 const MAX_TICKS: usize = 1 << 20;
+
+#[derive(Default)]
+struct RemapCache {
+    blocks: HashMap<(u64, u64), Arc<BlockRemap>>,
+    biomes: HashMap<(u64, u64), Arc<NameRemap>>,
+    fluids: HashMap<(u64, u64), Arc<NameRemap>>,
+}
 
 /// A codec for one dimension. Each call supplies its current save context.
 /// Share one codec per dimension: `encode_chunk` takes `&self`, and its block entity cache
@@ -34,6 +51,8 @@ pub struct ChunkCodec {
     codec: Codec,
     tables: RwLock<TableCache>,
     block_entities: BlockEntityCache,
+    resolver: Option<Arc<dyn TableResolver>>,
+    remaps: RwLock<RemapCache>,
 }
 
 pub(crate) struct Decoded {
@@ -49,11 +68,99 @@ impl ChunkCodec {
             codec,
             tables: RwLock::default(),
             block_entities: BlockEntityCache::default(),
+            resolver: None,
+            remaps: RwLock::default(),
+        }
+    }
+
+    /// Create a codec that resolves historical registry maps through `resolver`
+    /// when reading native records written under another block, biome, or fluid table.
+    pub fn with_resolver(codec: Codec, resolver: Arc<dyn TableResolver>) -> Self {
+        Self {
+            codec,
+            tables: RwLock::default(),
+            block_entities: BlockEntityCache::default(),
+            resolver: Some(resolver),
+            remaps: RwLock::default(),
         }
     }
 
     pub(crate) fn tables(&self, context: &BackendContext<'_>) -> io::Result<TableHashes> {
         TableCache::get(&self.tables, context.registry, context.biomes)
+    }
+
+    /// The cached `(blocks, biomes, fluids)` XXH3-64 hashes for `context`.
+    pub fn table_hashes(&self, context: &BackendContext<'_>) -> io::Result<[u64; 3]> {
+        let tables = self.tables(context)?;
+        Ok([tables.blocks.1, tables.biomes.1, tables.fluids.1])
+    }
+
+    fn resolve_blocks(
+        &self,
+        record_hash: u64,
+        record_states: usize,
+        active_hash: u64,
+        registry: &BlockRegistry,
+    ) -> io::Result<Arc<BlockRemap>> {
+        let key = (record_hash, active_hash);
+        if let Some(hit) = self.remaps.read().unwrap().blocks.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+        let Some(resolver) = &self.resolver else {
+            return Err(invalid("native record block state table mismatch"));
+        };
+        let Some(map) = resolver.blocks(record_hash)? else {
+            return Err(invalid("native record block state table mismatch"));
+        };
+        if map.hash() != record_hash || map.state_count() != record_states {
+            return Err(invalid("native record block state table mismatch"));
+        }
+        let remap = Arc::new(map.remap_to(registry));
+        let mut cache = self.remaps.write().unwrap();
+        Ok(Arc::clone(cache.blocks.entry(key).or_insert(remap)))
+    }
+
+    fn resolve_biomes(
+        &self,
+        record_hash: u64,
+        active_hash: u64,
+        biomes: &Biomes,
+    ) -> io::Result<Arc<NameRemap>> {
+        let key = (record_hash, active_hash);
+        if let Some(hit) = self.remaps.read().unwrap().biomes.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+        let Some(resolver) = &self.resolver else {
+            return Err(invalid("native record biome table mismatch"));
+        };
+        let Some(map) = resolver.biomes(record_hash)? else {
+            return Err(invalid("native record biome table mismatch"));
+        };
+        if map.hash() != record_hash || map.is_empty() {
+            return Err(invalid("native record biome table mismatch"));
+        }
+        let remap = Arc::new(map.remap_biomes(biomes)?);
+        let mut cache = self.remaps.write().unwrap();
+        Ok(Arc::clone(cache.biomes.entry(key).or_insert(remap)))
+    }
+
+    fn resolve_fluids(&self, record_hash: u64, active_hash: u64) -> io::Result<Arc<NameRemap>> {
+        let key = (record_hash, active_hash);
+        if let Some(hit) = self.remaps.read().unwrap().fluids.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+        let Some(resolver) = &self.resolver else {
+            return Err(invalid("native record fluid table mismatch"));
+        };
+        let Some(map) = resolver.fluids(record_hash)? else {
+            return Err(invalid("native record fluid table mismatch"));
+        };
+        if map.hash() != record_hash || map.is_empty() {
+            return Err(invalid("native record fluid table mismatch"));
+        }
+        let remap = Arc::new(map.remap_fluids());
+        let mut cache = self.remaps.write().unwrap();
+        Ok(Arc::clone(cache.fluids.entry(key).or_insert(remap)))
     }
 
     /// Encode a full chunk. `blending` comes from `BackendRecord::Chunk`.
@@ -225,27 +332,49 @@ impl ChunkCodec {
         header.require_base()?;
         check_layout(context, header.first, header.count)?;
         let tables = self.tables(context)?;
-        if header.states != context.registry.len() || header.hashes[0] != tables.blocks.1 {
-            return Err(invalid("native record block state table mismatch"));
-        }
-        if header.hashes[1] != tables.biomes.1 {
-            return Err(invalid("native record biome table mismatch"));
-        }
-        if header.hashes[2] != tables.fluids.1 {
-            return Err(invalid("native record fluid table mismatch"));
-        }
+        let block_remap =
+            if header.states != context.registry.len() || header.hashes[0] != tables.blocks.1 {
+                Some(self.resolve_blocks(
+                    header.hashes[0],
+                    header.states,
+                    tables.blocks.1,
+                    context.registry,
+                )?)
+            } else {
+                None
+            };
+        let biome_remap = if header.hashes[1] != tables.biomes.1 {
+            Some(self.resolve_biomes(header.hashes[1], tables.biomes.1, context.biomes)?)
+        } else {
+            None
+        };
+        let fluid_remap = if header.hashes[2] != tables.fluids.1 {
+            Some(self.resolve_fluids(header.hashes[2], tables.fluids.1)?)
+        } else {
+            None
+        };
+        let remapped = block_remap.is_some() || biome_remap.is_some() || fluid_remap.is_some();
+        let target_blocks = block_strategy();
+        let source_blocks = if block_remap.is_some() {
+            block_strategy_for(header.states)
+        } else {
+            target_blocks
+        };
+        let biome_count = biome_remap
+            .as_deref()
+            .map_or(tables.biomes.0, NameRemap::old_count);
         let mut chunk = Box::new(Chunk::with_layout(
             header.x,
             header.z,
             context.shape.column(),
         ));
-        read_sections(&header, sections, &mut chunk, tables.biomes.0)?;
+        read_sections(&header, sections, &mut chunk, source_blocks, biome_count)?;
         let delta = delta.map(native_payload).transpose()?;
         let mut mask = vec![0; header.count.div_ceil(8)];
         let mut tail = if let Some(payload) = delta.as_deref() {
             let (overlay, sections, delta_tail) = Header::split(payload)?;
             if let Some(bits) = overlay.mask_for(&header)? {
-                read_sections(&overlay, sections, &mut chunk, tables.biomes.0)?;
+                read_sections(&overlay, sections, &mut chunk, source_blocks, biome_count)?;
                 mask.copy_from_slice(bits);
                 delta_tail
             } else {
@@ -254,19 +383,42 @@ impl ChunkCodec {
         } else {
             tail
         };
+        // Remap only the effective sections after any matching delta has replaced
+        // superseded base sections, so removed states overwritten by the delta do
+        // not falsely fail the read.
+        if block_remap.is_some() || biome_remap.is_some() {
+            remap_sections(
+                &mut chunk,
+                target_blocks,
+                block_remap.as_deref(),
+                biome_remap.as_deref(),
+            )?;
+        }
         // SavedTick.filterTickListForChunk drops ticks outside the chunk; a
         // strict (conversion) read refuses them, as the strict Anvil decode does.
         let in_chunk =
             |tick: &SavedTick| (tick.pos.x >> 4, tick.pos.z >> 4) == (header.x, header.z);
-        let mut block_ticks = tail.ticks(tables.blocks.0, false)?;
-        let mut fluid_ticks = tail.ticks(tables.fluids.0, true)?;
+        let block_tick_count = block_remap
+            .as_deref()
+            .map_or(tables.blocks.0, BlockRemap::old_block_count);
+        let fluid_tick_count = fluid_remap
+            .as_deref()
+            .map_or(tables.fluids.0, NameRemap::old_count);
+        let mut block_ticks = tail.ticks(block_tick_count, false)?;
+        let mut fluid_ticks = tail.ticks(fluid_tick_count, true)?;
         if strict && !block_ticks.iter().chain(&fluid_ticks).all(in_chunk) {
             return Err(invalid("native tick outside its chunk"));
         }
         block_ticks.retain(in_chunk);
         fluid_ticks.retain(in_chunk);
+        if let Some(remap) = block_remap.as_deref() {
+            remap_ticks(&mut block_ticks, |id| remap.map_block_tick(id))?;
+        }
+        if let Some(remap) = fluid_remap.as_deref() {
+            remap_ticks(&mut fluid_ticks, |id| remap.map_fluid_tick(id))?;
+        }
         let rest = tail.nbt()?;
-        if rest.tag.get("DataVersion") != Some(&Tag::Int(DATA_VERSION)) {
+        if rest.tag.get("DataVersion") != Some(&Tag::Int(WORLD_DATA_VERSION)) {
             return Err(invalid("native chunk Minecraft data version mismatch"));
         }
         if rest.tag.get("xPos") != Some(&Tag::Int(header.x))
@@ -275,7 +427,7 @@ impl ChunkCodec {
         {
             return Err(invalid("native rest NBT disagrees with the chunk position"));
         }
-        let status = rest.tag.get("Status");
+        let status = rest.tag.get("status").or_else(|| rest.tag.get("Status"));
         if strict && status.is_some_and(|tag| !matches!(tag, Tag::String(_))) {
             return Err(invalid("native rest NBT Status must be a string"));
         }
@@ -314,24 +466,84 @@ impl ChunkCodec {
         chunk.light_loaded = header.lit;
         Ok(Decoded {
             chunk,
-            stamp: header.stamp,
+            // A remapped chunk must not seed a delta baseline against an old-registry base.
+            stamp: if remapped { 0 } else { header.stamp },
             mask,
             tables,
         })
     }
 }
 
+fn remap_ticks(
+    ticks: &mut [SavedTick],
+    mut map: impl FnMut(u32) -> io::Result<u32>,
+) -> io::Result<()> {
+    for tick in ticks {
+        tick.kind = TickTypeId(map(tick.kind.0)?);
+    }
+    Ok(())
+}
+
+fn block_strategy_for(states: usize) -> Strategy {
+    Strategy::blocks(ceil_log2(states).max(16))
+}
+
+fn remap_container(
+    container: PalettedContainer,
+    target: Strategy,
+    mut map: impl FnMut(u32) -> io::Result<u32>,
+) -> io::Result<PalettedContainer> {
+    if let Some(palette) = container.palette() {
+        let mut remapped = Vec::with_capacity(palette.len());
+        let mut fast = true;
+        for &old_id in palette {
+            match map(old_id) {
+                Ok(new_id) => {
+                    if remapped.contains(&new_id) {
+                        fast = false;
+                        break;
+                    }
+                    remapped.push(new_id);
+                }
+                Err(_) => {
+                    // An unmapped entry may be a stale unused palette slot left behind by
+                    // `PalettedContainer::set`; remap live cell values before failing.
+                    fast = false;
+                    break;
+                }
+            }
+        }
+        if fast {
+            let (bits, _, words) = container.to_wire();
+            return PalettedContainer::from_wire(target, bits, remapped, words.to_vec())
+                .map_err(|err| invalid(format!("remapped native palette invalid: {err:?}")));
+        }
+        let values = (0..container.strategy().entries())
+            .map(|index| map(container.get(index)))
+            .collect::<io::Result<Vec<_>>>()?;
+        return Ok(PalettedContainer::from_values(target, &values));
+    }
+    if !container.is_global() {
+        return Ok(PalettedContainer::new(target, map(container.get(0))?));
+    }
+    let values = (0..container.strategy().entries())
+        .map(|index| map(container.get(index)))
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(PalettedContainer::from_values(target, &values))
+}
+
 fn read_sections(
     header: &Header<'_>,
     mut reader: Reader<'_>,
     chunk: &mut Chunk,
+    block_strat: Strategy,
     biome_count: usize,
 ) -> io::Result<()> {
     for (index, section) in chunk.sections.iter_mut().enumerate() {
         if header.mask.is_some_and(|mask| !section_bit(mask, index)) {
             continue;
         }
-        let blocks = reader.container(block_strategy(), header.states)?;
+        let blocks = reader.container(block_strat, header.states)?;
         let biomes = reader.container(BIOME_STRATEGY, biome_count)?;
         let light = if header.lit {
             reader.light()?
@@ -346,6 +558,31 @@ fn read_sections(
     }
     if !reader.0.is_empty() {
         return Err(invalid("trailing bytes after native sections"));
+    }
+    Ok(())
+}
+
+fn remap_sections(
+    chunk: &mut Chunk,
+    target_blocks: Strategy,
+    block_remap: Option<&BlockRemap>,
+    biome_remap: Option<&NameRemap>,
+) -> io::Result<()> {
+    for section in &mut chunk.sections {
+        let mut blocks = section.blocks.clone();
+        if let Some(remap) = block_remap {
+            blocks = remap_container(blocks, target_blocks, |id| remap.map_state(id))?;
+        }
+        let mut biomes = section.biomes.clone();
+        if let Some(remap) = biome_remap {
+            let target_biomes = biomes.strategy();
+            biomes = remap_container(biomes, target_biomes, |id| remap.map_biome(id))?;
+        }
+        *section = Arc::new(Section {
+            blocks,
+            biomes,
+            light: section.light.clone(),
+        });
     }
     Ok(())
 }
@@ -401,7 +638,8 @@ fn put_container(
     strategy: Strategy,
     ids: usize,
 ) -> io::Result<()> {
-    if container.strategy() != strategy {
+    let block_biomes = strategy == BIOME_STRATEGY && container.strategy() == BLOCK_BIOME_STRATEGY;
+    if !block_biomes && container.strategy() != strategy {
         return Err(invalid("unexpected section palette strategy"));
     }
     let rebuilt;
@@ -410,8 +648,8 @@ fn put_container(
             .palette()
             .is_some_and(|palette| palette.iter().any(|&id| id as usize >= ids))
     {
-        let values: [_; BIOME_STRATEGY.entries()] =
-            std::array::from_fn(|index| container.get(index));
+        let strategy = container.strategy();
+        let values: Vec<_> = (0..strategy.entries()).map(|i| container.get(i)).collect();
         rebuilt = PalettedContainer::from_values(strategy, &values);
         &rebuilt
     } else {
@@ -419,7 +657,11 @@ fn put_container(
     };
     check_ids(container, ids)?;
     let (bits, palette, words) = container.to_wire();
-    out.push(bits);
+    out.push(if block_biomes {
+        bits | BLOCK_BIOMES
+    } else {
+        bits
+    });
     put_varint(out, palette.len() as u32);
     for id in palette {
         put_varint(out, id);
@@ -527,6 +769,11 @@ impl<'a> Reader<'a> {
 
     fn container(&mut self, strategy: Strategy, ids: usize) -> io::Result<PalettedContainer> {
         let bits = self.byte()?;
+        let (strategy, bits) = if strategy == BIOME_STRATEGY && bits & BLOCK_BIOMES != 0 {
+            (BLOCK_BIOME_STRATEGY, bits & !BLOCK_BIOMES)
+        } else {
+            (strategy, bits)
+        };
         let count = self.varint()? as usize;
         if count > strategy.entries()
             || count > self.0.len()

@@ -156,14 +156,10 @@ impl StartupMenu {
             );
             title.last_server = settings.file.string("lastServer");
             title.skip_multiplayer_warning = settings.file.bool("skipMultiplayerWarning");
-            // Gui.addInitialScreens: the accessibility onboarding comes first,
-            // and having queued it makes the initial title keep its logo
-            // through the fade-in (`new TitleScreen(true, LogoRenderer(keep))`).
-            let onboarding = settings.file.bool("onboardAccessibility");
-            if onboarding {
+            // Gui.addInitialScreens: the accessibility onboarding comes first.
+            if settings.file.bool("onboardAccessibility") {
                 title.start_onboarding();
             }
-            title.start_title_fade(onboarding);
             self.title = Some(title);
         }
         if let Some(title) = &mut self.title {
@@ -231,6 +227,7 @@ impl StartupMenu {
             let targets = key_focus::keyboard_targets(
                 key_focus::on_screen(key_focus::drawn_targets(), gui),
                 false,
+                true,
             );
             let screen = self.key_screen();
             self.key_focus = if screen == self.key_screen {
@@ -989,6 +986,7 @@ impl Loading {
         key_focus::keyboard_targets(
             key_focus::on_screen(key_focus::drawn_targets(), (batch.width, batch.height)),
             false,
+            true,
         )
     }
 

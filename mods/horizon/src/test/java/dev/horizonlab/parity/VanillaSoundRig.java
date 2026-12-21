@@ -7,10 +7,10 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
 import javax.sound.sampled.AudioFormat;
 import net.minecraft.client.OptionInstance;
 import net.minecraft.client.Options;
+import net.minecraft.client.gui.components.debug.DebugFact;
 import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.sounds.*;
 import net.minecraft.network.chat.contents.TranslatableContents;
@@ -138,9 +138,9 @@ public final class VanillaSoundRig {
             volumes.put(source, (OptionInstance<Double>) slider.invoke(options, "soundCategory." + source.getName(), source));
         }
         set(options, Options.class, "soundSourceVolumes", volumes);
-        manager.addListener((sound, event, range) -> {
+        manager.addListener((sound, event, range, loaded) -> {
             String subtitle = "-";
-            if (event.getSubtitle() != null && event.getSubtitle().getContents() instanceof TranslatableContents t) subtitle = t.getKey();
+            if (event != null && event.getSubtitle() != null && event.getSubtitle().getContents() instanceof TranslatableContents t) subtitle = t.getKey();
             heard.add(String.format("notify %s %s %08x %s %016x %016x %016x", sound.getIdentifier(), subtitle, Float.floatToRawIntBits(range),
                 sound.isLooping(), Double.doubleToRawLongBits(sound.getX()), Double.doubleToRawLongBits(sound.getY()),
                 Double.doubleToRawLongBits(sound.getZ())));
@@ -199,6 +199,8 @@ public final class VanillaSoundRig {
     public void flush(PrintWriter out) {
         for (String h : heard) out.println(h);
         heard.clear();
-        out.println("  " + manager.getChannelDebugString());
+        var fact = new DebugFact();
+        manager.fillChannelDebug(fact);
+        out.println("  " + fact.result().getString());
     }
 }

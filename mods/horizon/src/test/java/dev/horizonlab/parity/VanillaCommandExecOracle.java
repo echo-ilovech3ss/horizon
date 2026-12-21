@@ -31,7 +31,6 @@ import net.minecraft.network.chat.ChatType;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.OutgoingChatMessage;
 import net.minecraft.network.chat.Style;
-import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
@@ -134,7 +133,7 @@ public final class VanillaCommandExecOracle {
         Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, Path script, Path output) {
             super(thread, access, packs, stem, Optional.of(new GameRules(WorldDataConfiguration.DEFAULT.enabledFeatures())), Proxy.NO_PROXY,
                 DataFixers.getDataFixer(), new Services(null, ServicesKeySet.EMPTY, null, new Resolver(), new Resolver()),
-                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager());
+                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager(), 0L);
             this.script = script;
             this.output = output;
         }
@@ -1588,7 +1587,7 @@ public final class VanillaCommandExecOracle {
                 span.add(key);
                 out.add(span);
                 return Optional.empty();
-            }, Style.EMPTY);
+            }, (Object) null, Style.EMPTY);
             return out;
         }
 

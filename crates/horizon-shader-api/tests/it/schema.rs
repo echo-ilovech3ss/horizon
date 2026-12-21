@@ -1,5 +1,5 @@
 //! Schema 1 of `horizon-shaders.toml` and the `.hshader` package.
-use horizon_shader_api::{MANIFEST, Manifest, OptionKind, Pack, PageItem};
+use horizon_shader_api::{MANIFEST, Manifest, OptionKind, Pack, PageItem, SkyClouds};
 use std::{collections::BTreeMap, path::Path};
 
 fn sample_dir() -> &'static Path {
@@ -472,11 +472,13 @@ fn a_sky_can_keep_or_replace_minecrafts_clouds_sun_moon_and_stars() {
     let sky = m.sky.unwrap();
     assert_eq!(
         (sky.clouds, sky.sun, sky.moon, sky.stars),
-        (Some(false), Some(false), Some(false), Some(true))
+        (Some(SkyClouds::Off), Some(false), Some(false), Some(true))
     );
+    let m = manifest("[sky]\nfile = \"s.wgsl\"\nclouds = true\n").unwrap();
+    assert_eq!(m.sky.unwrap().clouds, Some(SkyClouds::On));
     let m = manifest("[sky]\nfile = \"s.wgsl\"\n").unwrap();
     let sky = m.sky.unwrap();
-    assert_eq!((sky.sun, sky.moon), (None, None));
+    assert_eq!((sky.clouds, sky.sun, sky.moon), (None, None, None));
     for key in ["clouds", "sun", "moon", "stars"] {
         for stages in [
             format!("[material]\nfile = \"m.wgsl\"\n{key} = false\n"),
@@ -489,6 +491,137 @@ fn a_sky_can_keep_or_replace_minecrafts_clouds_sun_moon_and_stars() {
                 "{stages}"
             );
         }
+    }
+}
+
+#[test]
+fn sky_clouds_can_be_driven_by_an_option() {
+    let manifest = |clouds: &str, options: &str| {
+        Manifest::parse(&format!(
+            "schema = 1\nid = \"a\"\nname = \"A\"\nversion = \"1\"\napi = \"0.2\"\n\
+             [sky]\nfile = \"s.wgsl\"\nclouds = {clouds}\n{options}"
+        ))
+    };
+    let bool_opt = "[[options]]\nid = \"vanilla_clouds\"\nname = \"Vanilla clouds\"\n\
+                    type = \"bool\"\ndefault = false\n";
+    let choice_opt = "[[options]]\nid = \"clouds\"\nname = \"Clouds\"\ntype = \"choice\"\n\
+                      values = [\"Off\", \"Vanilla\", \"Volumetric\"]\ndefault = \"Volumetric\"\n";
+    let int_opt = "[[options]]\nid = \"cloud_mode\"\nname = \"Cloud mode\"\ntype = \"int\"\n\
+                   min = -1\nmax = 2\ndefault = 0\n";
+    let float_opt = "[[options]]\nid = \"cloud_density\"\nname = \"Density\"\ntype = \"float\"\n\
+                     min = 0.0\nmax = 1.0\ndefault = 0.5\n";
+
+    // Booleans keep exact semantics.
+    assert!(SkyClouds::On.shows(&[], &[]));
+    assert!(!SkyClouds::Off.shows(&[], &[]));
+
+    // String option id: draws while non-zero.
+    let m = manifest("\"vanilla_clouds\"", bool_opt).unwrap();
+    let clouds = m.sky.unwrap().clouds.unwrap();
+    assert_eq!(clouds, SkyClouds::Option("vanilla_clouds".into()));
+    assert_eq!(clouds.option_id(), Some("vanilla_clouds"));
+    assert!(!clouds.shows(&m.options, &[]));
+    assert!(!clouds.shows(&m.options, &[("vanilla_clouds".into(), 0.0)]));
+    assert!(clouds.shows(&m.options, &[("vanilla_clouds".into(), 1.0)]));
+
+    let m = manifest("\"clouds\"", choice_opt).unwrap();
+    let clouds = m.sky.unwrap().clouds.unwrap();
+    assert!(clouds.shows(&m.options, &[]));
+    assert!(!clouds.shows(&m.options, &[("clouds".into(), 0.0)]));
+    assert!(clouds.shows(&m.options, &[("clouds".into(), 1.0)]));
+    assert!(clouds.shows(&m.options, &[("clouds".into(), 2.0)]));
+
+    // Table form: draws when option value matches one of `values`.
+    let m = manifest("{ option = \"clouds\", values = [1] }", choice_opt).unwrap();
+    let clouds = m.sky.unwrap().clouds.unwrap();
+    assert_eq!(
+        clouds,
+        SkyClouds::Values {
+            option: "clouds".into(),
+            values: vec![1],
+        }
+    );
+    assert_eq!(clouds.option_id(), Some("clouds"));
+    // Default is index 2 ("Volumetric"), which is not in [1].
+    assert!(!clouds.shows(&m.options, &[]));
+    assert!(!clouds.shows(&m.options, &[("clouds".into(), 0.0)]));
+    assert!(clouds.shows(&m.options, &[("clouds".into(), 1.0)]));
+    assert!(!clouds.shows(&m.options, &[("clouds".into(), 2.0)]));
+
+    // Multiple values and negative ints.
+    let m = manifest("{ option = \"cloud_mode\", values = [-1, 2] }", int_opt).unwrap();
+    let clouds = m.sky.unwrap().clouds.unwrap();
+    assert!(!clouds.shows(&m.options, &[]));
+    assert!(clouds.shows(&m.options, &[("cloud_mode".into(), -1.0)]));
+    assert!(!clouds.shows(&m.options, &[("cloud_mode".into(), 0.0)]));
+    assert!(!clouds.shows(&m.options, &[("cloud_mode".into(), 1.0)]));
+    assert!(clouds.shows(&m.options, &[("cloud_mode".into(), 2.0)]));
+
+    // Missing option id errors.
+    let err = manifest("\"missing\"", "").unwrap_err();
+    assert!(err.contains("sky.clouds: `missing` is no option"), "{err}");
+    let err = manifest("{ option = \"missing\", values = [1] }", "").unwrap_err();
+    assert!(err.contains("sky.clouds: `missing` is no option"), "{err}");
+
+    // Empty and out-of-range values.
+    let err = manifest("{ option = \"clouds\", values = [] }", choice_opt).unwrap_err();
+    assert!(err.contains("sky.clouds.values: can't be empty"), "{err}");
+    for bad in ["-1", "3"] {
+        let err = manifest(
+            &format!("{{ option = \"clouds\", values = [{bad}] }}"),
+            choice_opt,
+        )
+        .unwrap_err();
+        assert!(err.contains("not an index of choice `clouds`"), "{err}");
+    }
+    for bad in ["-2", "3"] {
+        let err = manifest(
+            &format!("{{ option = \"cloud_mode\", values = [{bad}] }}"),
+            int_opt,
+        )
+        .unwrap_err();
+        assert!(err.contains("not in -1..=2 for int `cloud_mode`"), "{err}");
+    }
+
+    // Wrong option kind for table form.
+    for opts in [bool_opt, float_opt] {
+        let id = if opts == bool_opt {
+            "vanilla_clouds"
+        } else {
+            "cloud_density"
+        };
+        let err = manifest(&format!("{{ option = \"{id}\", values = [1] }}"), opts).unwrap_err();
+        assert!(err.contains("is no int or choice option"), "{err}");
+    }
+
+    // Unknown keys, missing keys, and invalid types.
+    let err = manifest(
+        "{ option = \"clouds\", values = [1], extra = true }",
+        choice_opt,
+    )
+    .unwrap_err();
+    assert!(err.contains("unknown field `extra`"), "{err}");
+    let err = manifest("{ option = \"clouds\" }", choice_opt).unwrap_err();
+    assert!(err.contains("missing field `values`"), "{err}");
+    let err = manifest("{ values = [1] }", choice_opt).unwrap_err();
+    assert!(err.contains("missing field `option`"), "{err}");
+    for bad in [
+        "1",
+        "[1]",
+        "{ option = \"clouds\", values = [\"Vanilla\"] }",
+        "{ option = \"clouds\", values = [1.5] }",
+    ] {
+        assert!(manifest(bad, choice_opt).is_err(), "{bad}");
+    }
+
+    // Non-[sky] stages still reject string and table forms.
+    for value in ["\"clouds\"", "{ option = \"clouds\", values = [1] }"] {
+        let err = Manifest::parse(&format!(
+            "schema = 1\nid = \"a\"\nname = \"A\"\nversion = \"1\"\napi = \"0.2\"\n\
+             [material]\nfile = \"m.wgsl\"\nclouds = {value}\n{choice_opt}"
+        ))
+        .unwrap_err();
+        assert!(err.contains("keys of [sky] only"), "{err}");
     }
 }
 
@@ -1002,6 +1135,40 @@ fn the_entity_surface_key_is_read() {
     assert!(surface("surface = true\n"));
 }
 
+/// `[entity] hand`: overlay unless the entity stage sets scene; refused elsewhere or unknown.
+#[test]
+fn the_entity_hand_key_is_read_and_checked() {
+    use horizon_shader_api::Hand;
+    let hand = |keys: &str| {
+        let text = format!("{SMALLEST}[entity]\nfile = \"e.wgsl\"\n{keys}");
+        Manifest::parse(&text).unwrap().entity_hand
+    };
+    assert_eq!(
+        Manifest::parse(SMALLEST).unwrap().entity_hand,
+        Hand::Overlay
+    );
+    assert_eq!(hand(""), Hand::Overlay);
+    assert_eq!(hand("hand = \"overlay\"\n"), Hand::Overlay);
+    assert_eq!(hand("hand = \"scene\"\n"), Hand::Scene);
+    assert!(
+        refused(&format!(
+            "{SMALLEST}[entity]\nfile = \"e.wgsl\"\nhand = \"world\"\n"
+        ))
+        .contains("entity.hand")
+    );
+    assert!(
+        refused(&SMALLEST.replace("[[post]]\n", "[[post]]\nhand = \"scene\"\n"))
+            .contains("`hand` is a key of [entity] only")
+    );
+    assert!(
+        refused(&format!(
+            "{SMALLEST}[entity]\nfile = \"e.wgsl\"\nhand = \"scene\"\n\
+         [[textures]]\nid = \"hand_mask\"\nfile = \"m.png\"\n"
+        ))
+        .contains("texture id \"hand_mask\"")
+    );
+}
+
 #[test]
 fn the_frame_tonemap_and_entity_keys_are_checked() {
     let cases = [
@@ -1373,5 +1540,130 @@ fn a_pack_texture_with_depth_is_a_3d_texture_of_stacked_slices() {
         .unwrap_err()
         .to_string();
         assert!(e.contains("2 to 256 slices"), "{e}");
+    }
+}
+
+#[test]
+fn reflection_scale_accepts_half_or_one_and_validates_scale_option() {
+    let head = "schema = 1\nid = \"r\"\nname = \"R\"\nversion = \"1\"\napi = \"0.2\"\n\
+                [material]\nfile = \"m.wgsl\"\n";
+    let refused = |body: &str, needle: &str| {
+        let e = Manifest::parse(&format!("{head}{body}"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(needle), "{needle:?} not in {e:?}");
+    };
+
+    // Absent `[reflection]` and empty `[reflection]` leave scale unset (0.5 at runtime).
+    assert_eq!(Manifest::parse(head).unwrap().reflection, None);
+    let empty = Manifest::parse(&format!("{head}[reflection]\n")).unwrap();
+    let r = empty.reflection.unwrap();
+    assert_eq!((r.option, r.scale, r.scale_option), (None, None, None));
+
+    // Explicit valid scales: 0.5, integer 1, float 1.0.
+    for (toml_val, expected) in [("0.5", 0.5), ("1", 1.0), ("1.0", 1.0)] {
+        let m = Manifest::parse(&format!("{head}[reflection]\nscale = {toml_val}\n")).unwrap();
+        assert_eq!(m.reflection.unwrap().scale, Some(expected));
+    }
+
+    // Valid scale_option kinds: bool, choice of 0.5/1/1.0.
+    let bool_opt = Manifest::parse(&format!(
+        "{head}[reflection]\nscale_option = \"hi\"\n\
+         [[options]]\nid = \"hi\"\nname = \"Hi\"\ntype = \"bool\"\ndefault = false\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        bool_opt.reflection.unwrap().scale_option.as_deref(),
+        Some("hi")
+    );
+    let choice_opt = Manifest::parse(&format!(
+        "{head}[reflection]\nscale_option = \"mscale\"\n\
+         [[options]]\nid = \"mscale\"\nname = \"Scale\"\ntype = \"choice\"\n\
+         values = [\"0.5\", \"1\", \"1.0\"]\ndefault = \"0.5\"\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        choice_opt.reflection.unwrap().scale_option.as_deref(),
+        Some("mscale")
+    );
+
+    // Invalid scale values.
+    for bad in ["0.25", "0.3", "0.0", "-0.5", "2.0"] {
+        refused(
+            &format!("[reflection]\nscale = {bad}\n"),
+            "[reflection] scale",
+        );
+    }
+
+    // Invalid scale_option references and types.
+    refused(
+        "[reflection]\nscale_option = \"missing\"\n",
+        "reflection.scale_option: `missing` is no bool or choice of scales",
+    );
+    refused(
+        "[reflection]\nscale_option = \"s\"\n\
+         [[options]]\nid = \"s\"\nname = \"S\"\ntype = \"float\"\n\
+         min = 0.5\nmax = 1.0\nstep = 0.5\ndefault = 0.5\n",
+        "reflection.scale_option: `s` is no bool or choice of scales",
+    );
+    refused(
+        "[reflection]\nscale_option = \"s\"\n\
+         [[options]]\nid = \"s\"\nname = \"S\"\ntype = \"choice\"\n\
+         values = [\"0.5\", \"0.25\"]\ndefault = \"0.5\"\n",
+        "reflection.scale_option: `s` is no bool or choice of scales",
+    );
+    refused(
+        "[reflection]\nscale_option = \"s\"\n\
+         [[options]]\nid = \"s\"\nname = \"S\"\ntype = \"choice\"\n\
+         values = [\"0.50000001\", \"1\"]\ndefault = \"1\"\n",
+        "reflection.scale_option: `s` is no bool or choice of scales",
+    );
+    refused(
+        "[reflection]\nscale_option = \"s\"\n\
+         [[options]]\nid = \"s\"\nname = \"S\"\ntype = \"choice\"\n\
+         values = [\"low\", \"high\"]\ndefault = \"low\"\n",
+        "reflection.scale_option: `s` is no bool or choice of scales",
+    );
+    refused(
+        "[reflection]\nscale_option = \"s\"\n\
+         [[options]]\nid = \"s\"\nname = \"S\"\ntype = \"int\"\n\
+         min = 0\nmax = 1\ndefault = 1\n",
+        "reflection.scale_option: `s` is no bool or choice of scales",
+    );
+
+    // `[reflection]` with scale or scale_option still requires `[material]`.
+    let no_mat = "schema = 1\nid = \"r\"\nname = \"R\"\nversion = \"1\"\napi = \"0.2\"\n\
+                  [sky]\nfile = \"s.wgsl\"\n[reflection]\nscale = 1.0\n";
+    assert!(
+        Manifest::parse(no_mat)
+            .unwrap_err()
+            .to_string()
+            .contains("[reflection] needs [material]")
+    );
+
+    // Reject `scale` and `scale_option` on non-`[reflection]` stages/sections.
+    let small = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n";
+    for (section, needle) in [
+        (
+            "[material]\nfile = \"m.wgsl\"\nscale = 1.0\n",
+            "`scale` and `output` are keys of [[post]] only",
+        ),
+        (
+            "[sky]\nfile = \"s.wgsl\"\nscale_option = \"hi\"\n",
+            "unknown field `scale_option`",
+        ),
+        (
+            "[material]\nfile = \"m.wgsl\"\nscale_option = \"hi\"\n",
+            "unknown field `scale_option`",
+        ),
+        (
+            "[material]\nfile = \"m.wgsl\"\n[shadow]\nscale = 1.0\n",
+            "unknown field `scale`",
+        ),
+    ] {
+        let e = Manifest::parse(&format!("{small}{section}"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(needle), "{needle:?} not in {e:?}");
     }
 }

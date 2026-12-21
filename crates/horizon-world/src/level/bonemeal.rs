@@ -185,7 +185,6 @@ impl Behaviours {
     /// `flags` are the `setBlock` flags. Returns whether the template placed
     /// and the entities it carried (their NBT, for the caller to spawn);
     /// `None` when the level has no structure resources.
-    #[allow(clippy::too_many_arguments)]
     pub fn place_template<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
@@ -303,6 +302,23 @@ impl Behaviours {
         let mut sim = self.sim(level, &mut ticks);
         let state = sim.state(pos);
         BonemealCheck(sim.bonemeal_target(pos, state, client))
+    }
+    /// One of the biome's bone meal features (its flower patches, `getBoneMealFeatures`) placed at
+    /// the air block `pos`, as the 12.5 % branch of `GrassBlock.performBonemeal` does, for a
+    /// block that runs the grass spread from its own position (a mod's grass slab). False for a
+    /// block that is not air, a position outside the build height, or a biome with no such
+    /// feature.
+    pub fn place_grass_bone_meal_flower<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) -> bool {
+        let mut sim = self.sim(level, ticks);
+        let state = sim.state(pos);
+        self.is_air(state)
+            && sim.is_inside_build_height(pos.y)
+            && sim.place_biome_bone_meal_feature(pos)
     }
     /// `BoneMealItem.growCrop` (dispensers call this directly); `check` is
     /// the target's validity when the event already asked for it.
@@ -495,7 +511,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     && self.is_empty_block(up)
                     && self.is_inside_build_height(up.y)
             }
-            Kind::TallFlower | Kind::FlowerBed | Kind::SmallDripleaf | Kind::ShortDryGrass => true,
+            Kind::TallFlower | Kind::FlowerBed | Kind::ShortDryGrass => true,
+            // `SmallDripleafBlock.isValidBonemealTarget` is `hasOtherHalf`.
+            Kind::SmallDripleaf => self.dripleaf_has_other_half(pos, state),
             Kind::SpreadingBush => self.spreadable_neighbour(pos, state, false).is_some(),
             Kind::TallDryGrass => {
                 let Some(short) = self.block_named("minecraft:short_dry_grass") else {
@@ -758,19 +776,22 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
             }
             Kind::SmallDripleaf => {
-                if b.table.text(state, p.half) == "lower" {
-                    let empty = b.legacy_block(self.fluid_at(up));
-                    self.set_block(up, empty, 18);
-                    let facing = b.facing(state);
-                    self.dripleaf_place_random_height(pos, facing);
-                } else {
-                    let below_pos = below(pos);
-                    let below_state = self.state(below_pos);
-                    if b.bonemeal_kind(below_state) == Some(Kind::SmallDripleaf) {
-                        self.perform_bonemeal(Kind::SmallDripleaf, below_pos, below_state);
+                // `performBonemeal` returns at once without the other half.
+                if self.dripleaf_has_other_half(pos, state) {
+                    if b.table.text(state, p.half) == "lower" {
+                        let empty = b.legacy_block(self.fluid_at(up));
+                        self.set_block(up, empty, 18);
+                        let facing = b.facing(state);
+                        self.dripleaf_place_random_height(pos, facing);
                     } else {
-                        // performBonemeal on a non-dripleaf below: vanilla reads
-                        // FACING/HALF of that state and would throw; do nothing.
+                        let below_pos = below(pos);
+                        let below_state = self.state(below_pos);
+                        if b.bonemeal_kind(below_state) == Some(Kind::SmallDripleaf) {
+                            self.perform_bonemeal(Kind::SmallDripleaf, below_pos, below_state);
+                        } else {
+                            // performBonemeal on a non-dripleaf below: vanilla reads
+                            // FACING/HALF of that state and would throw; do nothing.
+                        }
                     }
                 }
             }
@@ -1090,6 +1111,18 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn dripleaf_stem_place(&mut self, pos: BlockPos, fluid: FluidState, facing: Direction) {
         self.dripleaf_set("minecraft:big_dripleaf_stem", pos, fluid, facing);
     }
+    /// `SmallDripleafBlock.hasOtherHalf`: the neighbouring half is the same
+    /// block in the opposite half.
+    fn dripleaf_has_other_half(&self, pos: BlockPos, state: BlockStateId) -> bool {
+        let b = self.b;
+        let (other_pos, want) = if b.table.text(state, b.props.half) == "lower" {
+            (above(pos), "upper")
+        } else {
+            (below(pos), "lower")
+        };
+        let other = self.state(other_pos);
+        b.block(other) == b.block(state) && b.table.text(other, b.props.half) == want
+    }
     /// `BigDripleafBlock.placeWithRandomHeight`.
     fn dripleaf_place_random_height(&mut self, bottom: BlockPos, facing: Direction) {
         let desired = next_int_between(self.random(), 2, 5);
@@ -1304,6 +1337,27 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.grass_bonemeal_effect(test);
         }
     }
+    /// The 12.5 % branch of `GrassBlock.placeBonemealEffect`: one of the biome's bone meal features
+    /// (its flower patches) placed at `test`. False when the biome has none, the world has no
+    /// feature data, or the chosen feature did not place (a flower that cannot survive there).
+    fn place_biome_bone_meal_feature(&mut self, test: BlockPos) -> bool {
+        let Some(features) = self.b.live_features() else {
+            return false;
+        };
+        let Some(biome) = self
+            .level
+            .biome_name(test)
+            .and_then(|name| features.biome_id(name))
+        else {
+            return false;
+        };
+        let list = features.bone_meal_features(biome);
+        if list.is_empty() {
+            return false;
+        }
+        let feature = list[self.next_int(list.len() as i32) as usize].clone();
+        self.place_configured_feature(&feature, test)
+    }
     /// `GrassBlock.placeBonemealEffect`.
     fn grass_bonemeal_effect(&mut self, test: BlockPos) {
         let b = self.b;
@@ -1316,22 +1370,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         if b.is_air(test_state) && self.is_inside_build_height(test.y) {
             if self.random().next_float() < 0.125 {
-                let Some(features) = b.live_features() else {
-                    return;
-                };
-                let Some(biome) = self
-                    .level
-                    .biome_name(test)
-                    .and_then(|name| features.biome_id(name))
-                else {
-                    return;
-                };
-                let list = features.bone_meal_features(biome);
-                if list.is_empty() {
-                    return;
-                }
-                let feature = list[self.next_int(list.len() as i32) as usize].clone();
-                self.place_configured_feature(&feature, test);
+                self.place_biome_bone_meal_feature(test);
             } else {
                 self.place_placed_feature("minecraft:grass_bonemeal", test);
             }

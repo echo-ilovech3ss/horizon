@@ -29,6 +29,7 @@ use {
         registry::{BlockRegistry, BlockStateId},
         worldgen::{
             anchor::WorldGenerationContext,
+            biome::BiomeId,
             block_feature::FeatureBlockBindings,
             feature::{FeatureBlocks, FeatureWorld},
             feature_catalog::FeatureCatalog,
@@ -282,6 +283,19 @@ impl<W: Write> PlacementContext for World<'_, '_, W> {
     fn sea_level(&mut self) -> Result<i32, PlacementQueryError> {
         Ok(63)
     }
+    /// The fixture biome is plains (as in the oracle), which never freezes
+    /// at these heights/brightness, matching Biome.shouldFreeze there.
+    fn biome_identity(&mut self, _position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
+        Ok(BiomeId(0))
+    }
+    fn biome_should_freeze(
+        &mut self,
+        _biome: BiomeId,
+        _position: [i32; 3],
+        _require_edge: bool,
+    ) -> Result<bool, PlacementQueryError> {
+        Ok(false)
+    }
     fn water_at(&mut self, p: [i32; 3]) -> Result<bool, PlacementQueryError> {
         let fluid = PlacementContext::fluid_state(self, p)?;
         Ok(fluid.kind().mask() & self.water_mask != 0)
@@ -394,7 +408,6 @@ impl<W: Write> PlacementContext for World<'_, '_, W> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fixture<R: RandomSource>(
     f: &Value,
     mut random: R,

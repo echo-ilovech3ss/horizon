@@ -242,6 +242,12 @@ pub trait LodSource: Send + Sync {
     fn keeps_observed(&self) -> bool {
         false
     }
+    fn invalidated(&self) -> bool {
+        false
+    }
+    fn validation_accepted(&self) -> bool {
+        false
+    }
     /// How many sampling threads it wants, when not what the machine's cores
     /// give (`lod::sampling_threads`): a source whose samplers wait for a
     /// server's reply, one request each, takes no CPU while they wait, so a
@@ -1035,6 +1041,42 @@ pub struct StreamingCommit {
     paused: bool,
 }
 
+/// What `complete_commit`'s `decorated` cleanup looked at last: the cleanup runs again only when
+/// this differs, a mark was added or a keeper left (`dirty`).
+#[derive(Default)]
+struct DecoratedScan {
+    seen: Option<DecoratedSeen>,
+    dirty: bool,
+}
+
+/// The sets that keep a `decorated` mark, as far as a change shows in a count: the world's
+/// membership (identity and revision), the lent columns and the sizes of the protos and finishing
+/// jobs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DecoratedSeen {
+    chunks: (u64, u64),
+    lent: (usize, usize),
+    protos: usize,
+    finishing: usize,
+}
+
+impl DecoratedSeen {
+    fn of(s: &Streaming, world: &World) -> Self {
+        Self {
+            chunks: (
+                world.chunks.touch_cursor().0,
+                world.chunks.membership_revision(),
+            ),
+            lent: s
+                .lent
+                .as_ref()
+                .map_or((0, 0), |l| (Arc::as_ptr(l) as usize, l.len())),
+            protos: s.protos.len(),
+            finishing: s.finishing.len(),
+        }
+    }
+}
+
 pub struct Streaming {
     shared: Arc<Shared>,
     /// Makes another streamer for the same terrain generator ([`Streaming::fork`]).
@@ -1089,6 +1131,9 @@ pub struct Streaming {
     /// the proto is checked out, replaced or removed.
     light_views: FxHashMap<(i32, i32), Arc<Chunk>>,
     decorated: FxHashSet<(i32, i32)>,
+    /// What the last `decorated` cleanup in `complete_commit` saw, and whether a mark was added or a
+    /// keeper left since.
+    decorated_scan: DecoratedScan,
     decorating: usize,
     /// The final chunks a running decoration writes into: another one that
     /// reaches them waits, as vanilla's features run one after the other and
@@ -1148,6 +1193,11 @@ pub struct Streaming {
     /// those a mod holds a ticket for. Changed only through `set_forced_area`,
     /// `clear_forced`, `set_mod_forced` and `load_forced`, through `settle`.
     pub forced: HashSet<(i32, i32)>,
+    /// Subset of `forced` held by at least one compact-footprint mod ticket
+    /// (`TicketFootprint::Compact1x1` or `Compact3x3`), recording whether a
+    /// vanilla `/forceload` or vanilla mod ticket also holds the chunk.
+    /// Kept in `forced` too so `FORCED_FULL_RING = 2` keeps the border resident.
+    pub compact_forced: FxHashMap<(i32, i32), crate::mod_chunk_tickets::CompactForced>,
     /// The `/forceload`ed chunks, the ones saved in `chunk_tickets.dat`.
     commanded: HashSet<(i32, i32)>,
     mod_tickets: ModTickets,
@@ -1851,6 +1901,7 @@ impl Streaming {
             protos: Default::default(),
             light_views: Default::default(),
             decorated: Default::default(),
+            decorated_scan: DecoratedScan::default(),
             dropped_new: Default::default(),
             decorating: 0,
             decorating_finals: HashSet::new(),
@@ -1884,6 +1935,7 @@ impl Streaming {
             center: (0, 0),
             radius: 8,
             forced: HashSet::new(),
+            compact_forced: FxHashMap::default(),
             commanded: HashSet::new(),
             mod_tickets: ModTickets::default(),
             unknown_tickets: UnknownTickets::default(),
@@ -1979,6 +2031,7 @@ impl Streaming {
             self.dropped_new.remove(&key);
             self.failed.remove(&key);
             self.decorated.insert(key);
+            self.decorated_scan.dirty = true;
             self.protos.remove(&key);
             self.light_views.remove(&key);
             self.generating.remove(&key);
@@ -2242,6 +2295,7 @@ impl Streaming {
         // around it wait for the failed one, which is asked for again later.
         if failed.is_empty() {
             self.decorated.insert((x, z));
+            self.decorated_scan.dirty = true;
         }
         if world.chunks.contains_key(&(x, z)) {
             return;
@@ -2291,6 +2345,7 @@ impl Streaming {
                 .and_then(|proto| proto.as_ref())
                 .is_some_and(|proto| !self.generated(proto));
             if failed {
+                self.decorated_scan.dirty = true;
                 self.protos.remove(&pos);
                 self.light_views.remove(&pos);
                 self.written.remove(&pos);
@@ -2314,6 +2369,7 @@ impl Streaming {
         let key = (chunk.x, chunk.z);
         self.generating.remove(&key);
         self.finishing.remove(&key);
+        self.decorated_scan.dirty = true;
         // A column adopted into this world (e.g., on region merge) while an
         // earlier load/finish job was in flight is already live: drop the
         // stale result so it cannot overwrite the live chunk, its block
@@ -2721,6 +2777,7 @@ impl Streaming {
                         self.light_views.remove(&(x, z));
                         self.protos.insert((x, z), Some(proto));
                         if decorated || !self.decorates {
+                            self.decorated_scan.dirty = true;
                             self.decorated.insert((x, z));
                         }
                     }
@@ -2901,6 +2958,7 @@ impl Streaming {
                     .collect();
                 if !far.is_empty() {
                     self.generation_scan.invalidate();
+                    self.decorated_scan.dirty = true;
                     // Those decoration wrote to are saved first (see
                     // `ChunkGenerator::save_protos`), and dropped once back.
                     let written = drop_unsaved_protos(
@@ -2956,7 +3014,15 @@ impl Streaming {
         let mut columns = std::mem::take(&mut self.mesh_columns_scratch);
         columns.clear();
         let mut hz_laps = crate::spans::laps();
-        if !self.protos.is_empty() || !removed.is_empty() {
+        // The marks only lose a column when what keeps it (a proto, a finishing job, a resident or lent
+        // chunk) goes: with none of those seen and no mark added since, the pass finds nothing.
+        let seen = DecoratedSeen::of(self, world);
+        if self.decorated_scan.dirty
+            || self.decorated_scan.seen != Some(seen)
+            || !removed.is_empty()
+        {
+            self.decorated_scan.dirty = false;
+            self.decorated_scan.seen = Some(seen);
             let (protos, finishing) = (&self.protos, &self.finishing);
             let lent = self.lent.as_deref();
             self.decorated.retain(|k| {
@@ -2974,9 +3040,9 @@ impl Streaming {
                 let ranges = self.ranges();
                 for (&(x, z), proto) in &self.protos {
                     if proto.is_none()
+                        || !ranges.in_range(x, z, 1)
                         || world.chunks.contains_key(&(x, z))
                         || self.finishing.contains(&(x, z))
-                        || !ranges.in_range(x, z, 1)
                         || !self.owns(x, z)
                     {
                         continue;
@@ -3124,6 +3190,7 @@ impl Streaming {
                     let has_final = keys.iter().any(|k| world.chunks.contains_key(k));
                     if has_final && !self.saves_beside_final {
                         self.decorated.insert((x, z));
+                        self.decorated_scan.dirty = true;
                         waiting.borrow_mut().insert((x, z), false);
                         continue;
                     }
@@ -3577,6 +3644,7 @@ impl Streaming {
         self.decorating = 0;
         self.decorating_finals.clear();
         self.finishing.clear();
+        self.decorated_scan.dirty = true;
         self.viewing.clear();
         self.waiting.clear();
         self.edge_since = None;
@@ -4095,6 +4163,7 @@ impl Streaming {
         self.mod_tickets = ModTickets::from_saved(tickets);
         self.commanded = commanded;
         self.forced.clear();
+        self.compact_forced.clear();
         let held: Vec<_> = self.commanded.iter().copied().collect();
         for chunk in held {
             self.settle(chunk);
@@ -4117,10 +4186,15 @@ impl Streaming {
     /// Hold or release a mod's ticket: true when the ticket set changed. A
     /// chunk stays forced while `/forceload` or any ticket holds it; one
     /// newly forced is ranked for decoration as `/forceload add` does.
-    pub fn set_mod_forced(&mut self, ticket: ModTicket, forced: bool) -> bool {
+    pub fn set_mod_forced(
+        &mut self,
+        ticket: ModTicket,
+        footprint: crate::mod_chunk_tickets::TicketFootprint,
+        forced: bool,
+    ) -> bool {
         let chunk = ticket.chunk;
         let changed = if forced {
-            self.mod_tickets.insert(ticket)
+            self.mod_tickets.insert_with_footprint(ticket, footprint)
         } else {
             self.mod_tickets.remove(&ticket)
         };
@@ -4134,11 +4208,13 @@ impl Streaming {
     pub fn set_transient_forced(
         &mut self,
         ticket: crate::mod_chunk_tickets::TransientTicket,
+        footprint: crate::mod_chunk_tickets::TicketFootprint,
         forced: bool,
     ) -> bool {
         let chunk = ticket.chunk;
         let changed = if forced {
-            self.mod_tickets.insert_transient(ticket)
+            self.mod_tickets
+                .insert_transient_with_footprint(ticket, footprint)
         } else {
             self.mod_tickets.remove_transient(&ticket)
         };
@@ -4147,10 +4223,17 @@ impl Streaming {
         }
         changed
     }
-    /// Bring `forced` in line with who holds `chunk`: true when it just
-    /// became forced. The one writer of `forced`.
+    /// Bring `forced` and `compact_forced` in line with who holds `chunk`: true
+    /// when it just became forced. The one writer of both sets.
     fn settle(&mut self, chunk: (i32, i32)) -> bool {
-        if self.commanded.contains(&chunk) || self.mod_tickets.holds(chunk) {
+        let commanded = self.commanded.contains(&chunk);
+        if let Some(mut compact) = self.mod_tickets.compact_at(chunk) {
+            compact.also_vanilla |= commanded;
+            self.compact_forced.insert(chunk, compact);
+        } else {
+            self.compact_forced.remove(&chunk);
+        }
+        if commanded || self.mod_tickets.holds(chunk) {
             self.forced.insert(chunk)
         } else {
             self.forced.remove(&chunk);
@@ -4883,18 +4966,24 @@ fn take_resent_column(
 fn same_light(a: &crate::chunk::Light, b: &crate::chunk::Light) -> bool {
     a.same_as(b)
 }
-/// Whether two biome containers (64 cells) hold the same values.
+/// Whether two biome containers hold the same values: 64 quart cells through 26.3, or a biome
+/// per block (4,096 cells) from a 26.4 server. Containers of different resolutions differ.
 fn same_values(
     a: &horizon_core::paletted::PalettedContainer,
     b: &horizon_core::paletted::PalettedContainer,
 ) -> bool {
+    // (a one-value container stores nothing, so two of different resolutions would look alike)
+    let cells = a.strategy().entries();
+    if cells != b.strategy().entries() {
+        return false;
+    }
     if a.same_storage(b) {
         return true;
     }
-    let (mut x, mut y) = ([0u32; 64], [0u32; 64]);
-    a.unpack(&mut x);
-    b.unpack(&mut y);
-    x == y
+    let (mut x, mut y) = (Box::new([0u32; 4096]), Box::new([0u32; 4096]));
+    a.unpack(&mut x[..cells]);
+    b.unpack(&mut y[..cells]);
+    x[..cells] == y[..cells]
 }
 
 /// The most changed blocks one frame relights itself (`Streaming::relight_edits`): a 16^3
@@ -5845,6 +5934,144 @@ mod tests {
         );
         assert_eq!(lit.sections[2].light.get(0), 0xF0);
         assert!(Arc::ptr_eq(&lit.sections[1], &old.sections[1]));
+    }
+
+    #[test]
+    fn a_resent_column_with_block_biomes_takes_a_changed_block_biome() {
+        // A 26.4 server's column: a biome per block. It sends a resident column again (after a
+        // respawn) with the same blocks and one block's biome changed in section 0.
+        let block_biomes = |chunk: &mut Chunk| {
+            for section in &mut chunk.sections {
+                Arc::make_mut(section).biomes = horizon_core::paletted::PalettedContainer::new(
+                    crate::chunk::BLOCK_BIOME_STRATEGY,
+                    1,
+                );
+            }
+        };
+        let mut old = Chunk::empty(2, -3);
+        old.set(1, 10, 1, 1);
+        block_biomes(&mut old);
+        let mut new = old.clone();
+        let mut cells = vec![1u32; 4096];
+        cells[5 << 8 | 3 << 4 | 2] = 3;
+        Arc::make_mut(&mut new.sections[0]).biomes =
+            horizon_core::paletted::PalettedContainer::from_values(
+                crate::chunk::BLOCK_BIOME_STRATEGY,
+                &cells,
+            );
+        let mut changes = crate::light::LightChanges::default();
+        changes.keyed(crate::chunk::ColumnLayout::VANILLA);
+        let kept = keep_unchanged_sections(&old, &mut new, &mut changes);
+        assert_eq!(
+            kept,
+            Resent {
+                biomes: vec![0],
+                ..Resent::default()
+            }
+        );
+        assert_eq!(new.biome(2, -64 + 5, 3), 3);
+        assert_eq!(new.biome(3, -64 + 5, 3), 1);
+    }
+
+    #[test]
+    fn a_resent_column_with_re_encoded_block_biomes_keeps_them_unchanged() {
+        // What a vanilla 26.4 server sent after a respawn: the same biome per block, but with the
+        // palette in another order, so the containers' storage differs and their values do not.
+        let one_block = 5 << 8 | 3 << 4 | 2;
+        let mut cells = vec![1u32; 4096];
+        cells[one_block] = 3;
+        let palette_1_3 = horizon_core::paletted::PalettedContainer::from_values(
+            crate::chunk::BLOCK_BIOME_STRATEGY,
+            &cells,
+        );
+        // One bit per cell, index 1 (biome 1) everywhere but at that block.
+        let mut words = vec![u64::MAX; 64];
+        words[one_block / 64] &= !(1 << (one_block % 64));
+        let palette_3_1 = horizon_core::paletted::PalettedContainer::from_wire(
+            crate::chunk::BLOCK_BIOME_STRATEGY,
+            1,
+            vec![3, 1],
+            words,
+        )
+        .unwrap();
+        assert!(!palette_1_3.same_storage(&palette_3_1));
+
+        let mut old = Chunk::empty(2, -3);
+        old.set(1, 10, 1, 1);
+        Arc::make_mut(&mut old.sections[0]).biomes = palette_1_3;
+        let mut new = old.clone();
+        Arc::make_mut(&mut new.sections[0]).biomes = palette_3_1;
+        let mut changes = crate::light::LightChanges::default();
+        changes.keyed(crate::chunk::ColumnLayout::VANILLA);
+        let kept = keep_unchanged_sections(&old, &mut new, &mut changes);
+        assert_eq!(kept, Resent::default());
+        assert_eq!(new.biome(2, -64 + 5, 3), 3);
+        assert_eq!(new.biome(3, -64 + 5, 3), 1);
+    }
+
+    #[test]
+    fn a_resent_column_with_re_encoded_quart_biomes_keeps_them_unchanged() {
+        // 26.3's 64 quart cells: biome 1 everywhere but cell 0 (biome 3), stored in one bit
+        // against two bits with the palette the other way round.
+        let mut cells = vec![1u32; 64];
+        cells[0] = 3;
+        let one_bit = horizon_core::paletted::PalettedContainer::from_values(
+            crate::chunk::BIOME_STRATEGY,
+            &cells,
+        );
+        // Two bits per cell, index 1 (biome 1) everywhere but at cell 0, index 0 (biome 3).
+        let two_bits = horizon_core::paletted::PalettedContainer::from_wire(
+            crate::chunk::BIOME_STRATEGY,
+            2,
+            vec![3, 1],
+            vec![0x5555_5555_5555_5554, 0x5555_5555_5555_5555],
+        )
+        .unwrap();
+        assert!(!one_bit.same_storage(&two_bits));
+        let mut old = Chunk::empty(2, -3);
+        old.set(1, 10, 1, 1);
+        Arc::make_mut(&mut old.sections[0]).biomes = one_bit;
+        let mut new = old.clone();
+        Arc::make_mut(&mut new.sections[0]).biomes = two_bits;
+        let mut changes = crate::light::LightChanges::default();
+        changes.keyed(crate::chunk::ColumnLayout::VANILLA);
+        let kept = keep_unchanged_sections(&old, &mut new, &mut changes);
+        assert_eq!(kept, Resent::default());
+        assert_eq!(new.biome(0, -64, 0), 3);
+        assert_eq!(new.biome(4, -64, 0), 1);
+    }
+
+    #[test]
+    fn a_resent_section_switching_biome_resolution_takes_the_new_biomes() {
+        // The same biome everywhere, once per quart cell and once per block: the values agree,
+        // but the container the packet carries replaces the resident one, either way round.
+        let quart =
+            || horizon_core::paletted::PalettedContainer::new(crate::chunk::BIOME_STRATEGY, 1);
+        let block = || {
+            horizon_core::paletted::PalettedContainer::new(crate::chunk::BLOCK_BIOME_STRATEGY, 1)
+        };
+        for (from, to, kind) in [
+            (quart(), block(), horizon_core::paletted::Kind::BlockBiomes),
+            (block(), quart(), horizon_core::paletted::Kind::Biomes),
+        ] {
+            let mut old = Chunk::empty(2, -3);
+            old.set(1, 10, 1, 1);
+            Arc::make_mut(&mut old.sections[0]).biomes = from;
+            let mut new = old.clone();
+            Arc::make_mut(&mut new.sections[0]).biomes = to;
+            let mut changes = crate::light::LightChanges::default();
+            changes.keyed(crate::chunk::ColumnLayout::VANILLA);
+            let kept = keep_unchanged_sections(&old, &mut new, &mut changes);
+            assert_eq!(
+                kept,
+                Resent {
+                    biomes: vec![0],
+                    ..Resent::default()
+                }
+            );
+            assert_eq!(new.sections[0].biomes.strategy().kind, kind);
+            assert_eq!(new.biome(2, -64 + 5, 3), 1);
+        }
     }
 
     #[test]
@@ -8916,5 +9143,52 @@ mod reload_tests {
         assert_eq!(streaming.generation_scan.next, 0);
         assert!(streaming.foreign.capacity() < foreign_cap);
         assert!(streaming.failed.capacity() < failed_cap);
+    }
+
+    #[test]
+    fn decorated_mark_of_a_column_that_left_the_world_is_dropped_on_the_next_update() {
+        use horizon_world::registry::BlockStateId;
+        struct NoopGen;
+        impl ChunkGenerator for NoopGen {
+            type Worker = ();
+            fn worker(&self) {}
+            fn proto(&self, _: &mut (), x: i32, z: i32) -> Proto {
+                Box::new((x, z))
+            }
+            fn finish(&self, proto: Proto) -> Chunk {
+                let (x, z) = *proto.downcast::<(i32, i32)>().unwrap();
+                Chunk::empty(x, z)
+            }
+        }
+        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
+        let context = Arc::new(WorkerContext {
+            assets: Arc::new(assets),
+            render: Arc::new(render),
+            tables: Arc::new(tables),
+            biomes: Arc::new(biomes),
+            light: Arc::new(crate::light::tests::tables()),
+            hidden_states: Arc::from([]),
+            part_tables: Default::default(),
+        });
+        let mut streaming = Streaming::new(Arc::new(NoopGen), context, 1);
+        streaming.mesh = false;
+        streaming.radius = -1;
+        streaming.center = (0, 0);
+        streaming.extra = vec![((40, 40), 0)];
+        let mut world = World::new(BlockStateId(0), 0);
+        world
+            .chunks
+            .insert((40, 40), Arc::new(Chunk::empty(40, 40)));
+        streaming.decorated.insert((40, 40));
+        // Several quiet updates: the column is resident, so its mark stays.
+        for _ in 0..3 {
+            let _ = streaming.update(&mut world);
+            assert!(streaming.decorated.contains(&(40, 40)));
+        }
+        // The column leaves the world without the streamer being told.
+        streaming.extra.clear();
+        world.chunks.remove(&(40, 40));
+        let _ = streaming.update(&mut world);
+        assert!(!streaming.decorated.contains(&(40, 40)));
     }
 }
