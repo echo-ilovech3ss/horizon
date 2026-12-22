@@ -33,6 +33,8 @@ fn every_shape() -> Kept {
         shape,
         keep: Keep::View,
         option: None,
+        file: None,
+        data: None,
     });
     Kept {
         resources: resources.collect(),
@@ -51,7 +53,7 @@ fn sizes(store: &KeptStore) -> Vec<(u64, Option<[u32; 2]>)> {
     (store.held.iter())
         .map(|h| match h {
             Held::Inactive => (0, None),
-            Held::Buffer(b) => {
+            Held::Buffer(b, _) => {
                 assert_eq!(b.usage(), B::STORAGE | B::COPY_DST);
                 (b.size(), None)
             }
@@ -113,7 +115,7 @@ fn every_shape_allocates_and_binds_without_a_validation_error() {
             });
             let resource = match held {
                 Held::Inactive => panic!("unconditional resource must be allocated"),
-                Held::Buffer(b) => b.as_entire_binding(),
+                Held::Buffer(b, _) => b.as_entire_binding(),
                 Held::Pair([view, _]) => wgpu::BindingResource::TextureView(view),
             };
             let _group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -640,17 +642,19 @@ impl Screen {
         }
     }
 
-    /// Runs `post` at R `size`, with the frame's `surface` and `albedo`; the screen's first pixel.
+    /// Runs `post` at R `size`, with the frame's `surface`, `albedo` and `translucent` surface;
+    /// the screen's first pixel.
     fn show(
         &self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         post: &mut NativePost,
         surface: &wgpu::TextureView,
         albedo: &wgpu::TextureView,
+        translucent: &wgpu::TextureView,
         size: [u32; 2],
     ) -> [u8; 4] {
         let mut encoder = device.create_command_encoder(&Default::default());
-        let world = (&self.color, &self.depth, surface, albedo);
+        let world = (&self.color, &self.depth, surface, albedo, translucent);
         let view = self.screen.create_view(&Default::default());
         post.run(device, &mut encoder, world, &view, size, None, None);
         let buffer = crate::gfx::copy_frame(device, &mut encoder, &self.screen, [4, 4]);
@@ -765,7 +769,15 @@ impl Chain {
         queue.submit([encoder.finish()]);
         let surface = &self.frame.surface_view;
         let albedo = &self.frame.albedo_view;
-        (self.screen).show((device, queue), &mut self.post, surface, albedo, size)
+        let translucent = &self.frame.translucent_surface_view;
+        (self.screen).show(
+            (device, queue),
+            &mut self.post,
+            surface,
+            albedo,
+            translucent,
+            size,
+        )
     }
 }
 
@@ -1064,6 +1076,96 @@ fn a_compute_pass_writes_a_kept_texture_a_later_pass_shows() {
     computes(manifest, &files, &frames);
 }
 
+/// `[material] translucent_surface`: a post pass reads the translucent surface target through
+/// `translucent_surface_at` (binding 84), which has the layer where its depth is the world's and
+/// nothing where the depth is another's (something nearer was drawn since).
+#[test]
+fn a_post_pass_reads_the_translucent_surface_where_its_depth_is_the_worlds() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let manifest = "[material]\nfile = \"m.wgsl\"\ntranslucent_surface = true\n\
+                    [[post]]\nfile = \"p.wgsl\"\n";
+    let files = [
+        (
+            "m.wgsl",
+            "fn material(input: MaterialInput) -> Surface { return Surface(input.albedo); }\n",
+        ),
+        (
+            "p.wgsl",
+            "fn post(input: PostInput) -> vec4<f32> {\n    \
+             let s = translucent_surface_at(vec2<i32>(input.pixel));\n    \
+             return vec4<f32>(select(0.0, 1.0, s.present), s.smoothness, s.data * s.normal.y, 1.0);\n}\n",
+        ),
+    ];
+    let frame = Chain::frame(&device, &queue);
+    let mut post = Chain::post(&device, &frame, manifest, &files);
+    let screen = Screen::new(&device);
+    // The layer: facing up, smoothness 0.25, data 0.5, at depth 0.5, over every pixel.
+    let layer = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: crate::gfx::native_material::SURFACE_FORMAT,
+        usage: T::TEXTURE_BINDING | T::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let texel: [u32; 4] = [0, 0.25f32.to_bits(), 0.5f32.to_bits(), 0.5f32.to_bits()];
+    queue.write_texture(
+        layer.as_image_copy(),
+        bytemuck::cast_slice(&[texel; 16]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(64),
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+    let layer = layer.create_view(&Default::default());
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    // The world's depth is the layer's (frontmost), then something nearer's.
+    for (depth, want) in [(0.5, [1.0, 0.25, 0.5]), (0.7, [0.0, 0.0, 0.0])] {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &screen.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(depth),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        }));
+        queue.submit([encoder.finish()]);
+        let got = screen.show(
+            (&device, &queue),
+            &mut post,
+            &frame.surface_view,
+            &frame.albedo_view,
+            &layer,
+            [4, 4],
+        );
+        assert!(
+            shows(got, want),
+            "depth {depth}: {got:?}, {want:?} expected"
+        );
+    }
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "{error:?}");
+}
+
 /// A raster `[[post]]` pass whose `option` option is off is left out of the chain, and its
 /// `output` target stays zeroed; on, it writes it for the last pass to show.
 #[test]
@@ -1185,7 +1287,7 @@ fn a_resource_option_switches_its_shape_and_recreates_the_store() {
         match &post.kept.as_ref().unwrap().held[0] {
             Held::Inactive => None,
             Held::Pair(views) => Some([views[0].texture().width(), views[0].texture().height()]),
-            Held::Buffer(_) => panic!("hist is a texture"),
+            Held::Buffer(..) => panic!("hist is a texture"),
         }
     };
     assert_eq!(side(&[("use_hist".into(), 0.0)]), None);
@@ -1256,6 +1358,68 @@ fn a_compute_pass_accumulates_in_a_buffer_and_starts_over_on_a_reset() {
         ([2, 1], [4, 4], [0.25, 0.0, 0.0]),
     ];
     computes(manifest, &files, &frames);
+}
+
+/// #25550: `SUMMING`'s buffer with a `file` starts from it, not zeros (1 in `sum[0]`), and a
+/// reset starts it over from the file. Run with `WGPU_BACKEND=vulkan` and `WGPU_BACKEND=dx12`
+/// for each backend.
+#[test]
+fn a_buffer_with_a_file_starts_and_starts_over_from_it() {
+    let (manifest, [c, l]) = SUMMING;
+    let manifest = manifest.replace("keep = \"view\"\n", "keep = \"view\"\nfile = \"sum.bin\"\n");
+    let one = "\u{1}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    let frames = [
+        ([1, 1], [4, 4], [0.5, 0.0, 0.0]),
+        ([1, 1], [4, 4], [0.75, 0.0, 0.0]),
+        ([2, 1], [4, 4], [0.5, 0.0, 0.0]),
+        ([2, 1], [4, 4], [0.75, 0.0, 0.0]),
+    ];
+    computes(&manifest, &[c, l, ("sum.bin", one)], &frames);
+}
+
+/// #25550: a device that refuses a buffer to fill from its file (past its largest buffer, as a
+/// lost or full device refuses one) refuses the store with a reason, where wgpu's
+/// `create_buffer_init` panics on the render thread (#15464); the same file in a buffer that
+/// fits is made.
+#[test]
+fn a_file_buffer_the_device_refuses_is_reported_not_panicked_on() {
+    use horizon_shader_api::kept::{Data, Element, Keep, Resource};
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+        return;
+    };
+    let mut limits = adapter.limits();
+    limits.max_buffer_size = 1 << 20;
+    limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(1 << 20);
+    let desc = wgpu::DeviceDescriptor {
+        label: Some("Kept file test"),
+        required_limits: limits,
+        ..Default::default()
+    };
+    let Some((device, _)) = crate::gfx::test_gpu::request_device(&adapter, &desc) else {
+        return;
+    };
+    let store = |bytes: usize| {
+        let resource = Resource {
+            name: "table".into(),
+            shape: Shape::Buffer {
+                bytes: bytes as u64,
+                element: Element::U32,
+            },
+            keep: Keep::View,
+            option: None,
+            file: Some("table.bin".into()),
+            data: Some(Data::new(&vec![7; bytes])),
+        };
+        let kept = Kept {
+            resources: vec![resource],
+            ..Default::default()
+        };
+        KeptStore::declared(&kept, [1, 1]).allocate(&device, [1, 1])
+    };
+    let refused = store(2 << 20).unwrap_err();
+    assert!(refused.contains("don't fit in video memory"), "{refused}");
+    store(1 << 10).unwrap();
 }
 
 /// 65,536 invocations add to four elements of an `atomic<f32>` buffer, none of them lost, with the
@@ -1433,6 +1597,7 @@ fn through_pack_frames(
             post,
             &pack.frame.surface_view,
             &pack.frame.albedo_view,
+            &pack.frame.translucent_surface_view,
             [4, 4],
         );
         assert!(shows(got, [want, 0.0, 0.0]), "{got:?}, {want} expected");
@@ -1478,6 +1643,7 @@ fn through_pack_frames(
         &mut pack.post,
         &pack.frame.surface_view,
         &pack.frame.albedo_view,
+        &pack.frame.translucent_surface_view,
         [4, 4],
     );
     assert!(
@@ -2011,6 +2177,7 @@ fn a_timed_frame_times_each_compute_pass_under_its_name() {
             &screen.depth,
             &frame.surface_view,
             &frame.albedo_view,
+            &frame.translucent_surface_view,
         );
         let view = screen.screen.create_view(&Default::default());
         post.run(

@@ -1181,19 +1181,27 @@ impl Game<'_> {
         at: Vec3,
         nbt: impl FnOnce(&mut Self) -> Option<horizon_core::nbt::Tag>,
     ) -> EntityView {
-        // The tree decides whether any criterion tests `nbt`: load it first,
-        // or the first hit after joining finds it empty and skips the compound.
-        self.load_advancements();
-        let nbt = if self.adv.tree.tests_nbt() {
-            nbt(self)
-        } else {
-            None
-        };
+        let nbt = self.predicate_nbt(nbt);
         EntityView {
             kind: kind.into(),
             position: [at.x, at.y, at.z],
             nbt,
             ..Default::default()
+        }
+    }
+    /// `nbt`'s compound for an entity predicate, made only while a criterion
+    /// may test `nbt`.
+    pub(in crate::game) fn predicate_nbt(
+        &mut self,
+        nbt: impl FnOnce(&mut Self) -> Option<horizon_core::nbt::Tag>,
+    ) -> Option<horizon_core::nbt::Tag> {
+        // The tree decides whether any criterion tests `nbt`: load it first,
+        // or the first hit after joining finds it empty and skips the compound.
+        self.load_advancements();
+        if self.adv.tree.tests_nbt() {
+            nbt(self)
+        } else {
+            None
         }
     }
     pub(super) fn item_entity_view(&self, e: &horizon_client::entities::ItemEntity) -> EntityView {
@@ -1383,7 +1391,15 @@ impl Game<'_> {
                     .collect(),
             ),
             custom_data: self.custom_data_of(super::commands::Target::Mob(m.id)),
-            custom_name: m.custom_name_text.as_ref().map(Text::component),
+            custom_name: m
+                .custom_name_text
+                .as_ref()
+                .map(Text::component)
+                .or_else(|| {
+                    m.custom_name
+                        .as_ref()
+                        .map(|name| Text::literal(name.as_str()).component())
+                }),
             passengers,
             targeted_entity: m.ai.target,
             nbt,
@@ -3110,17 +3126,6 @@ impl Game<'_> {
         let me = self.player_entity_for("minecraft:bred_animals");
         let (parent, partner, child) = (parent.clone(), partner.clone(), child.cloned());
         self.trigger("minecraft:bred_animals", move |c, w| {
-            let ctx = |e: &EntityView| {
-                adv::Entities {
-                    this: Some(e),
-                    origin: me.position,
-                    tool: None,
-                    block_pos: None,
-                }
-                .this
-                .map(|_| ())
-            };
-            let _ = ctx;
             let test = |key: &str, e: Option<&EntityView>| {
                 c[key].is_null()
                     || e.is_some_and(|e| {
@@ -3846,6 +3851,13 @@ mod tests {
                 assert!(matches(&game, key, name.clone()), "{key}: {name}");
                 assert!(!matches(&game, key, unequal.clone()), "{key}: {unequal}");
             }
+        }
+        // A mod can set the plain name without storing a styled component.
+        game.mobs[0].custom_name = Some("Bob".to_owned());
+        game.mobs[0].custom_name_text = None;
+        for key in ["components", "minecraft:components"] {
+            assert!(matches(&game, key, serde_json::json!("Bob")));
+            assert!(!matches(&game, key, serde_json::json!("minecraft:Bob")));
         }
         game.mobs[0].custom_name = None;
         game.mobs[0].custom_name_text = None;

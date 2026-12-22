@@ -78,6 +78,7 @@ fn state_facts(name: &str, solid: bool, classes: &[&str]) -> crate::blocks::Stat
         waterlogged: false,
         random_offset: false,
         outline_offset: false,
+        spawn_terrain_particles: true,
         legacy_solid: solid,
         sturdy_full: if solid { 0x3f } else { 0 },
         classes: classes.iter().map(|c| Arc::from(*c)).collect(),
@@ -157,7 +158,8 @@ fn shared() -> &'static Shared {
                 state_facts("minecraft:composter", true, &[]),
                 state_facts("minecraft:farmland", true, &["FarmlandBlock"]),
                 state_facts("minecraft:wheat", false, &["CropBlock"]),
-            ],
+            ]
+            .into(),
             air: BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),

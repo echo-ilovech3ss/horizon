@@ -2756,8 +2756,7 @@ mod hub_tests {
 
     #[test]
     fn a_confirmation_is_refused_for_a_player_that_is_not_imported_and_changes_nothing() {
-        let (record, mut hub, seen, _mine) = held_in_a_second_hub();
-        let _ = record;
+        let (_record, mut hub, seen, _mine) = held_in_a_second_hub();
         for args in ["", "nonsense", &format!("{UUID} now")] {
             assert!(confirm(&mut hub, args)["error"].is_string(), "{args:?}");
         }
@@ -2979,19 +2978,13 @@ mod hub_tests {
         super::export_record(&mut source, i, true, Default::default()).unwrap()
     }
 
-    fn held_for(record: &serde_json::Value) -> (Hub, Receiver<Out>, Receiver<Out>) {
-        let (_, hub, seen, mine) = held_in_a_second_hub();
-        let _ = record;
-        (hub, seen, mine)
-    }
-
     /// A whole import carries the whole compound: the body's values and the keys Horizon does
     /// not model, which the next save writes again.
     #[test]
     fn a_whole_import_keeps_the_body_and_the_keys_horizon_does_not_model() {
         use crate::save::number;
         let record = record_with_a_body();
-        let (mut hub, _seen, _mine) = held_for(&record);
+        let (_, mut hub, _seen, _mine) = held_in_a_second_hub();
         import_player(&mut hub, UUID_N, &serde_json::json!({ "record": record })).unwrap();
         let g = &hub.guests[1];
         let body = g.loaded_body.unwrap();
@@ -3017,7 +3010,7 @@ mod hub_tests {
     #[test]
     fn the_body_values_follow_their_parts() {
         let record = record_with_a_body();
-        let (mut hub, _seen, _mine) = held_for(&record);
+        let (_, mut hub, _seen, _mine) = held_in_a_second_hub();
         let mine = crate::lan::guest::SavedBody {
             fire_ticks: -20,
             air: 300,

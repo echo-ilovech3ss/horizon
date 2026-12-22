@@ -322,7 +322,7 @@ pub enum MotionEvent {
         enabled: bool,
     },
     Health(crate::health::HealthEvent),
-    /// `LivingEntity.handleDamageEvent`: the hurt sound the player hears.
+    /// `LivingEntity.makeSound`'s hurt or death sound: the others hear it, not this player.
     HurtSound(&'static str),
     /// `Entity.lavaHurt`'s broadcast GENERIC_BURN after a landed lava hit.
     LavaBurn {
@@ -391,7 +391,8 @@ pub enum MotionEvent {
     /// wither rose; the server adds its Wither unless peaceful.
     InsideWitherRose,
     /// An `entity_inside` part's `EntityWrite::AddEffect`: the server adds the
-    /// effect, unless peaceful.
+    /// effect (`LivingEntity.addEffect`) on every difficulty, creative players
+    /// included (a spectator never sweeps blocks: `isAffectedByBlocks`).
     InsideEffect {
         id: &'static str,
         duration: i32,

@@ -78,10 +78,15 @@ pub fn parse_costs(costs: &Value) -> HashMap<String, SpawnCost> {
         .collect()
 }
 
+mod spawns;
+pub use spawns::{
+    BiomeSpawns, SPAWN_CATEGORY_COUNT, SPAWN_CATEGORY_NAMES, SpawnList, spawn_category_index,
+};
+
 #[derive(Clone, Debug)]
 pub struct BiomeInfo {
-    /// `natural_mob_spawns` by category (creature, monster, ...).
-    pub spawns: HashMap<String, Vec<SpawnEntry>>,
+    /// `natural_mob_spawns` indexed by `MobCategory` (monster, creature, ...).
+    pub spawns: BiomeSpawns,
     /// `natural_mob_spawns` spawn costs by entity type.
     pub spawn_costs: HashMap<String, SpawnCost>,
     /// The `gameplay/creature_world_gen_spawn_probability` attribute.
@@ -129,9 +134,9 @@ impl BiomeInfo {
             .collect()
     }
 
-    /// `Biome.getHeightAdjustedTemperature`: the frozen modifier, then cooler
-    /// with height above `sea_level + 17`.
-    pub fn temperature_at(&self, pos: BlockPos, sea_level: i32) -> f32 {
+    fn temperature_settings(
+        &self,
+    ) -> horizon_world::worldgen::biome_temperature::BiomeTemperatureSettings {
         use horizon_world::worldgen::biome_temperature::{
             BiomeTemperatureSettings, TemperatureModifier,
         };
@@ -145,7 +150,22 @@ impl BiomeInfo {
             has_precipitation: self.precipitation,
             downfall: self.downfall,
         }
-        .height_adjusted(pos, sea_level)
+    }
+
+    /// `Biome.getHeightAdjustedTemperature`: the frozen modifier, then cooler
+    /// with height above `sea_level + 17`.
+    pub fn temperature_at(&self, pos: BlockPos, sea_level: i32) -> f32 {
+        self.temperature_settings().height_adjusted(pos, sea_level)
+    }
+
+    /// `Biome.getPrecipitationAt(pos, seaLevel)`: `None` without precipitation,
+    /// `Rain` when the height-adjusted temperature is at least `0.15`, else `Snow`.
+    pub fn precipitation_at(
+        &self,
+        pos: BlockPos,
+        sea_level: i32,
+    ) -> horizon_world::worldgen::biome_temperature::Precipitation {
+        self.temperature_settings().precipitation_at(pos, sea_level)
     }
     /// `Biome.getPrecipitationAt` in the Overworld (sea level 63): None
     /// without precipitation, else whether it falls as snow
@@ -253,7 +273,7 @@ impl BiomeInfo {
             Some("swamp") => GrassModifier::Swamp,
             _ => GrassModifier::None,
         };
-        let mut spawns: HashMap<String, Vec<SpawnEntry>> = HashMap::new();
+        let mut spawns = BiomeSpawns::default();
         let natural = &attributes["minecraft:gameplay/natural_mob_spawns"];
         // A modifier object ({argument, modifier: overlay}) or the plain value;
         // the overlay over the dimension's empty default is the biome's value.
@@ -502,7 +522,7 @@ impl Biomes {
         if self.list.is_empty() {
             static DEFAULT: OnceLock<BiomeInfo> = OnceLock::new();
             return DEFAULT.get_or_init(|| BiomeInfo {
-                spawns: HashMap::new(),
+                spawns: BiomeSpawns::default(),
                 spawn_costs: HashMap::new(),
                 creature_probability: 0.0,
                 increased_fire_burnout: false,
@@ -599,8 +619,8 @@ impl Biomes {
             .spawns
             .iter()
             .map(|(category, entries)| mod_api::world::biome::BiomeSpawners {
-                category: category.clone(),
-                entries: entries.clone(),
+                category: category.to_owned(),
+                entries: entries.to_vec(),
             })
             .collect();
         categories.sort_by(|a, b| a.category.cmp(&b.category));
@@ -1260,6 +1280,25 @@ mod climate_tests {
         );
         assert_eq!(biomes.properties("minecraft:nowhere"), None);
         assert_eq!(biomes.properties(""), None);
+
+        use horizon_world::worldgen::biome_temperature::Precipitation;
+        let info = |name: &str| biomes.get(*biomes.index.get(name).unwrap());
+        let cool_hill = BlockPos::new(0, 200, 0);
+        let sea_pos = BlockPos::new(0, 64, 0);
+        assert_eq!(info("minecraft:plains").temperature_at(sea_pos, 63), 0.8);
+        assert!(info("minecraft:plains").temperature_at(cool_hill, 63) < 0.8);
+        assert_eq!(
+            info("minecraft:plains").precipitation_at(sea_pos, 63),
+            Precipitation::Rain
+        );
+        assert_eq!(
+            info("minecraft:desert").precipitation_at(sea_pos, 63),
+            Precipitation::None
+        );
+        assert_eq!(
+            info("minecraft:snowy_plains").precipitation_at(sea_pos, 63),
+            Precipitation::Snow
+        );
     }
 }
 

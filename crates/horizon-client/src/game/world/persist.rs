@@ -390,6 +390,17 @@ const UNLISTED_KINDS: &[&str] = &[
     "minecraft:painting",
 ];
 
+/// Lets go of a resident chunk's saved ticks once the scheduler holds them.
+/// The lists are replaced, not cleared: a chunk keeps its extras as long as it
+/// is loaded, and a cleared list keeps its storage.
+fn drop_saved_ticks(chunk: &mut horizon_client::chunk::Chunk) {
+    if let Some(saved) = chunk.saved.as_mut() {
+        let saved = Arc::make_mut(saved);
+        saved.block_ticks = Vec::new();
+        saved.fluid_ticks = Vec::new();
+    }
+}
+
 /// Queue `tag` with the chunk loads as a fresh add.
 pub(super) fn mark_fresh(tag: &mut Tag) {
     if let Tag::Compound(c) = tag {
@@ -441,12 +452,16 @@ fn anon_key(kind: &str, p: Vec3) -> (String, [u64; 3]) {
 pub(super) fn with_raw(mut modelled: Tag, raw: Option<&Tag>) -> Tag {
     if let (Some(Tag::Compound(raw)), Tag::Compound(fields)) = (raw, &modelled) {
         let mut out = raw.clone();
+        // `ExperienceOrb` burns down live, so its `Fire` is no default.
+        let models_fire =
+            entity_nbt::kind(&modelled).is_some_and(|id| id == "minecraft:experience_orb");
         for (key, value) in fields {
             // Defaults Horizon invents for fields it does not simulate give way to the save.
-            let invented = matches!(
-                key.to_string_lossy().as_str(),
-                "Fire" | "Air" | "Invulnerable" | "PortalCooldown" | "HasBeenShot"
-            );
+            let invented = match key.to_string_lossy().as_str() {
+                "Fire" => !models_fire,
+                "Air" | "Invulnerable" | "PortalCooldown" | "HasBeenShot" => true,
+                _ => false,
+            };
             if !(invented && out.contains_key(key)) {
                 out.insert(key.clone(), value.clone());
             }
@@ -461,6 +476,7 @@ pub(super) fn with_raw(mut modelled: Tag, raw: Option<&Tag>) -> Tag {
     // The overlay above restores the loaded compound's legacy keys; a 26.3
     // save carries only the current fields (see `strip_legacy_entity_keys`).
     entity_nbt::strip_legacy_entity_keys(&mut modelled);
+    entity_nbt::strip_raw_mob_flags(&mut modelled);
     modelled
 }
 
@@ -831,14 +847,9 @@ impl Game<'_> {
         }
         // The saved list is consumed: later saves take the scheduler's ticks.
         if loaded {
-            self.world.chunks.mutate_chunk(key, |c| {
-                let c = Arc::make_mut(c);
-                if let Some(s) = c.saved.as_mut() {
-                    let s = Arc::make_mut(s);
-                    s.block_ticks.clear();
-                    s.fluid_ticks.clear();
-                }
-            });
+            self.world
+                .chunks
+                .mutate_chunk(key, |c| drop_saved_ticks(Arc::make_mut(c)));
         }
         // PistonMovingBlockEntity.loadAdditional: blocks saved mid-move carry
         // on moving; later saves take them from the level (arismoko/horizon#3310).
@@ -887,14 +898,9 @@ impl Game<'_> {
                 ChunkTicks::from_saved(fluids),
             );
             if loaded {
-                self.world.chunks.mutate_chunk(key, |c| {
-                    let c = Arc::make_mut(c);
-                    if let Some(s) = c.saved.as_mut() {
-                        let s = Arc::make_mut(s);
-                        s.block_ticks.clear();
-                        s.fluid_ticks.clear();
-                    }
-                });
+                self.world
+                    .chunks
+                    .mutate_chunk(key, |c| drop_saved_ticks(Arc::make_mut(c)));
             }
         }
         if self.block_ticks.has_pending(pos) {
@@ -1398,8 +1404,14 @@ impl Game<'_> {
     /// `Entity.shouldBeSaved`: serialize the ordered object graph once per rider.
     /// Slots retain mixed-kind load order; mob mounts also retain off-level objects.
     pub(in crate::game) fn put_mob_passengers(&mut self, tag: &mut Tag, id: u32) {
+        let slots = self.ordered_passenger_slots(id);
+        self.put_passenger_slots(tag, slots);
+    }
+
+    /// The riders of `slots`, in that order, under `Passengers`.
+    pub(in crate::game) fn put_passenger_slots(&mut self, tag: &mut Tag, slots: Vec<PassengerSlot>) {
         let mut riders = Vec::new();
-        for slot in self.ordered_passenger_slots(id) {
+        for slot in slots {
             match slot {
                 PassengerSlot::Live(rider_id) => {
                     if let Some(object) = self.mob_object_slot(rider_id) {
@@ -1899,21 +1911,22 @@ impl Game<'_> {
             .get(&anon_key(kind, p))
             .map(|(_, raw)| raw)
     }
-    /// `Entity.applyEffectsFromBlocks` on a fire-immune entity that is not
-    /// burning (`EndCrystal.tick`): the loaded `Fire` is reset to
-    /// `-getFireImmuneTicks()`, which is 0. Only a crystal that ticked: one in
-    /// an entity-ticking chunk.
-    pub(super) fn clear_crystal_fire(&mut self) {
+    /// `EndCrystal.tick` calls `Entity.handlePortal`, which counts the loaded
+    /// `PortalCooldown` down. Only a crystal that ticked: one in an
+    /// entity-ticking chunk. Crystals at one position share the loaded
+    /// compound, which counts once a tick.
+    pub(super) fn count_down_crystal_portal_cooldowns(&mut self) {
         let ticking = self.entity_ticking_area();
+        let mut counted = HashSet::new();
         for c in &self.crystals {
             if !ticking(c.position.x.floor() as i32, c.position.z.floor() as i32) {
                 continue;
             }
             let key = anon_key("minecraft:end_crystal", c.position);
-            if let Some((_, Tag::Compound(raw))) = self.persist.anon.get_mut(&key)
-                && let Some(fire) = raw.get_mut(&"Fire".into())
+            if let Some((_, raw)) = self.persist.anon.get_mut(&key)
+                && counted.insert(key)
             {
-                *fire = Tag::Short(0);
+                entity_nbt::count_down_portal_cooldown(raw);
             }
         }
     }
@@ -3023,6 +3036,17 @@ impl Game<'_> {
             && let Tag::Compound(map) = &mut tag
         {
             map.remove(&"can_break".into());
+        }
+        // `remember_tags` keeps the live `TicksFrozen` by id: one the projectile
+        // has thawed must not come back from the compound it was loaded with.
+        if self
+            .persist
+            .raw
+            .get(&p.id)
+            .is_none_or(|kept| kept.get("TicksFrozen").is_none())
+            && let Tag::Compound(map) = &mut tag
+        {
+            map.remove(&"TicksFrozen".into());
         }
         self.save_projectile_portal_cooldown(p, &mut tag);
         Some((chunk_of(p.position), tag))

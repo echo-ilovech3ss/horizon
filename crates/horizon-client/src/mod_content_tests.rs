@@ -850,6 +850,149 @@ fn plain_block_properties_replace_template_facts_and_face_rule() {
 }
 
 #[test]
+fn redstone_conductor_property_overrides_behaviours_and_mob_data() {
+    let scratch = std::env::temp_dir().join(format!(
+        "horizon-mod-content-redstone-conductor-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let base = scratch.join("base");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(
+        base.join("facts.json"),
+        r#"{"states":[
+            ["minecraft:stone",false,false,"",{"id":"minecraft:stone","properties":{"axis":"x"}}],
+            ["minecraft:stone",false,false,"",{"id":"minecraft:stone","properties":{"axis":"y"}}],
+            ["minecraft:glass",false,false,"",{"id":"minecraft:glass"}]
+        ],"defaults":{"minecraft:stone":0,"minecraft:glass":2}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("gameplay-facts.json"),
+        r#"{"states":[
+            {"item":"minecraft:stone"},
+            {"item":"minecraft:stone"},
+            {"item":"minecraft:glass"}
+        ]}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("items.json"),
+        r#"{"minecraft:stone":{},"minecraft:glass":{}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("registries.json"),
+        r#"{"minecraft:item":{"entries":{"minecraft:stone":{"protocol_id":0},"minecraft:glass":{"protocol_id":1}}},
+            "minecraft:block":{"entries":{"minecraft:stone":{"protocol_id":0},"minecraft:glass":{"protocol_id":1}}}}"#,
+    )
+    .unwrap();
+    let mods = vec![folder_mod(
+        &scratch.join("mod0"),
+        &[
+            ("horizon-mod.toml", &manifest("testmod", "")),
+            (
+                "data/testmod/horizon/block/conducting_glass.json",
+                r#"{"template":"minecraft:glass","properties":{"redstone_conductor":true}}"#,
+            ),
+            (
+                "data/testmod/horizon/block/inherited_glass.json",
+                r#"{"template":"minecraft:glass"}"#,
+            ),
+            (
+                "data/testmod/horizon/block/inherited_stone.json",
+                r#"{"template":"minecraft:stone"}"#,
+            ),
+            (
+                "data/testmod/horizon/block/insulated_stone.json",
+                r#"{"template":"minecraft:stone","properties":{"redstone_conductor":false}}"#,
+            ),
+        ],
+    )];
+    let plan = Plan::new(&base, &mods).unwrap();
+
+    let mut gameplay: J = serde_json::from_str(
+        r#"{"states":[
+            {"id":0,"item":"minecraft:stone"},
+            {"id":1,"item":"minecraft:stone"},
+            {"id":2,"item":"minecraft:glass"}
+        ]}"#,
+    )
+    .unwrap();
+    plan.json("gameplay-facts.json", &mut gameplay).unwrap();
+    let gameplay = serde_json::to_value(gameplay).unwrap();
+    let ids_for = |name: &str| -> Vec<usize> {
+        gameplay["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["item"] == name)
+            .map(|row| row["id"].as_u64().unwrap() as usize)
+            .collect()
+    };
+
+    let conductor = u64::from(horizon_world::level::data::state_flags::CONDUCTOR);
+    let solid = u64::from(horizon_world::level::data::state_flags::SOLID);
+    let stone_b_flags = solid | conductor;
+    let glass_b_flags = solid;
+    let mut behaviours: J = serde_json::from_str(&format!(
+        r#"{{"states":[
+            [0,{stone_b_flags},0,0,false,0,0,0,"BASEDRUM"],
+            [0,{stone_b_flags},0,0,false,0,0,0,"BASEDRUM"],
+            [0,{glass_b_flags},0,0,false,0,0,0,"HAT"]
+        ],"blocks":[],"items":{{}}}}"#
+    ))
+    .unwrap();
+    plan.json("block-behaviours.json", &mut behaviours).unwrap();
+    let behaviours = serde_json::to_value(behaviours).unwrap();
+    let b_states = behaviours["states"].as_array().unwrap();
+
+    for id in ids_for("testmod:insulated_stone") {
+        assert_eq!(b_states[id][1].as_u64().unwrap(), solid);
+    }
+    for id in ids_for("testmod:conducting_glass") {
+        assert_eq!(b_states[id][1].as_u64().unwrap(), solid | conductor);
+    }
+    for id in ids_for("testmod:inherited_stone") {
+        assert_eq!(b_states[id][1].as_u64().unwrap(), stone_b_flags);
+    }
+    for id in ids_for("testmod:inherited_glass") {
+        assert_eq!(b_states[id][1].as_u64().unwrap(), glass_b_flags);
+    }
+
+    let mob_conductor = u64::from(crate::mobs::data::REDSTONE_CONDUCTOR);
+    let mob_other = 1u64;
+    let stone_m_flags = mob_other | mob_conductor;
+    let glass_m_flags = mob_other;
+    let mut mob_data: J = serde_json::from_str(&format!(
+        r#"{{"states":[
+            ["BLOCKED",{stone_m_flags},1.0],
+            ["BLOCKED",{stone_m_flags},1.0],
+            ["BLOCKED",{glass_m_flags},1.0]
+        ]}}"#
+    ))
+    .unwrap();
+    plan.json("mob-data.json", &mut mob_data).unwrap();
+    let mob_data = serde_json::to_value(mob_data).unwrap();
+    let m_states = mob_data["states"].as_array().unwrap();
+
+    for id in ids_for("testmod:insulated_stone") {
+        assert_eq!(m_states[id][1].as_u64().unwrap(), mob_other);
+    }
+    for id in ids_for("testmod:conducting_glass") {
+        assert_eq!(m_states[id][1].as_u64().unwrap(), mob_other | mob_conductor);
+    }
+    for id in ids_for("testmod:inherited_stone") {
+        assert_eq!(m_states[id][1].as_u64().unwrap(), stone_m_flags);
+    }
+    for id in ids_for("testmod:inherited_glass") {
+        assert_eq!(m_states[id][1].as_u64().unwrap(), glass_m_flags);
+    }
+
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
 fn renames_ids_keys_and_states() {
     let mut r = Rename::new("minecraft:iron_block", "ruby:ruby_block");
     r.states = 10..12;
@@ -2689,6 +2832,94 @@ fn content_root_registers_a_mod_menu_type() {
         identity(&base, &base_defaults).unwrap()
     );
     fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// A content mod adding only a data-driven registry entry (a wolf variant saved by id) still
+/// records its namespace, so a world saved with it is not treated as contentless when the mod
+/// is gone.
+#[test]
+fn a_content_mod_adding_only_a_variant_records_its_registry_namespace() {
+    let scratch = std::env::temp_dir().join(format!(
+        "horizon-mod-variant-registry-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let base = scratch.join("base");
+    small_base(&base);
+    // `build` reads the base's registry tables even for a plan with no
+    // blocks: a minimal facts pair satisfies it without the full export.
+    fs::write(
+        base.join("facts.json"),
+        r#"{"states": [["minecraft:stone"]], "defaults": {"minecraft:stone": 0}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("gameplay-facts.json"),
+        r#"{"states": [{"item": "minecraft:stone"}]}"#,
+    )
+    .unwrap();
+    let m = folder_mod(
+        &scratch.join("variant_mod"),
+        &[
+            ("horizon-mod.toml", &manifest("variant_mod", "")),
+            (
+                "data/variant_mod/wolf_variant/pale.json",
+                r#"{"assets":{"angry":"variant_mod:entity/wolf/pale_angry","tame":"variant_mod:entity/wolf/pale_tame","wild":"variant_mod:entity/wolf/pale"},"spawn_conditions":[{"priority":0}]}"#,
+            ),
+        ],
+    );
+    let root = scratch.join("root");
+    build_fixture(&base, Path::new(""), std::slice::from_ref(&m), &root).unwrap();
+    let resources = resolved_resources(
+        &base,
+        root,
+        Path::new(""),
+        std::slice::from_ref(&m),
+        scratch.join("cache"),
+    )
+    .unwrap();
+    let namespaces = crate::save::level_mods::registry_entry_namespaces(resources.data_changes());
+    assert_eq!(namespaces, ["variant_mod"]);
+    // A world saved with that mod and record counts the gone mod as registered content.
+    use horizon_core::nbt::Tag;
+    let saved = Tag::compound([(
+        "horizon",
+        Tag::compound([
+            (
+                "ContentModList",
+                Tag::List(vec![Tag::compound([
+                    ("ModId", Tag::String("variant_mod".into())),
+                    ("ModVersion", Tag::String("1.0".into())),
+                ])]),
+            ),
+            (
+                "RegistryNamespaces",
+                Tag::List(
+                    namespaces
+                        .into_iter()
+                        .map(|namespace| Tag::String(namespace.as_str().into()))
+                        .collect(),
+                ),
+            ),
+            (
+                "RegistryMods",
+                Tag::List(vec![Tag::String("variant_mod".into())]),
+            ),
+        ]),
+    )]);
+    assert_eq!(
+        crate::save::level_mods::missing(&saved, &crate::save::level_mods::Loaded::default()),
+        [crate::save::level_mods::MissingMod {
+            id: "variant_mod".into(),
+            saved_version: "1.0".into(),
+            current_version: None,
+            code: false,
+            content: true,
+            blocks: false,
+            registry: true,
+        }]
+    );
+    let _ = fs::remove_dir_all(&scratch);
 }
 
 /// A content mod folder from `(path, text)` pairs, read as the game reads it.

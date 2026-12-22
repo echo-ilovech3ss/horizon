@@ -755,6 +755,7 @@ pub mod tests {
             self.slots[slot] = split.remainder;
             split.taken
         }
+        fn notice_place_write(&mut self, _: &ItemPlace, _: &Transaction) {}
     }
     #[cfg(test)]
     impl BackendMut for Shelf {}
@@ -1204,6 +1205,37 @@ pub mod tests {
         assert_eq!(chest(&mut world, INTO).count("minecraft:stick"), 8);
         assert_eq!(moved(&mut world, 64), 0);
         assert_eq!(chest(&mut world, FROM).count("minecraft:stick"), 1);
+    }
+
+    #[test]
+    pub(crate) fn move_resources_with_host_lets_the_filter_consult_host_state() {
+        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
+        game_thread();
+        let sticks = |n| Some(stack("minecraft:stick", n, 0));
+        let apples = Some(stack("minecraft:apple", 3, 0));
+        let mut world = two_chests([sticks(5), apples, sticks(4)]);
+        chest(&mut world, INTO).slots[0] = sticks(1);
+        let host: &mut dyn ServerHost = &mut world;
+        let from = here().capability(host, &ITEMS, FROM, None).unwrap();
+        let to = here().capability(host, &ITEMS, INTO, None).unwrap();
+        let moved = host
+            .transaction(|host, tx| {
+                move_resources_with_host(
+                    host,
+                    &from,
+                    &to,
+                    |host, resource| {
+                        (0..to.size(host)).any(|slot| to.resource(host, slot).as_ref() == Some(resource))
+                    },
+                    7,
+                    tx,
+                )
+            })
+            .unwrap();
+        assert_eq!(moved, 7);
+        assert_eq!(chest(&mut world, FROM).count("minecraft:stick"), 2);
+        assert_eq!(chest(&mut world, INTO).count("minecraft:stick"), 8);
+        assert_eq!(chest(&mut world, FROM).count("minecraft:apple"), 3);
     }
 
     #[test]
@@ -1867,6 +1899,7 @@ pub mod tests {
         fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
             (*place == HAND).then(|| self.0.clone())
         }
+        fn notice_place_write(&mut self, _: &ItemPlace, _: &Transaction) {}
     }
     #[cfg(test)]
     impl BackendMut for HeldItem {}

@@ -24,7 +24,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZFACTS\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const FILE_NAME: &str = "block-facts-v2.bin";
 const LABEL: &str = "horizon block facts 2";
 
@@ -69,7 +69,7 @@ struct State {
 }
 
 /// The booleans a state keeps, in bit order (fluid ones excluded).
-const BOOLS: usize = 14;
+const BOOLS: usize = 15;
 fn bools(state: &StateFacts) -> [bool; BOOLS] {
     [
         state.dynamic_light,
@@ -86,6 +86,7 @@ fn bools(state: &StateFacts) -> [bool; BOOLS] {
         state.random_offset,
         state.outline_offset,
         state.legacy_solid,
+        state.spawn_terrain_particles,
     ]
 }
 
@@ -227,7 +228,7 @@ impl Snapshot {
                 .cloned()
                 .ok_or_else(|| invalid("bad shape in block facts snapshot"))
         };
-        let mut states = Vec::with_capacity(self.states.len());
+        let mut states = super::StateTableBuilder::with_capacity(self.states.len());
         for (index, s) in self.states.into_iter().enumerate() {
             let state = registry
                 .state(BlockStateId(index as u32))
@@ -281,6 +282,7 @@ impl Snapshot {
                 random_offset: bit(11),
                 outline_offset: bit(12),
                 legacy_solid: bit(13),
+                spawn_terrain_particles: bit(14),
                 sturdy_full: s.sturdy_full,
                 classes: chains
                     .get(s.classes as usize)
@@ -304,7 +306,7 @@ impl Snapshot {
         // Fresh `Arc`s, as the source loader makes them.
         let fresh = |id: u32| string(id).map(|text| Arc::<str>::from(&*text));
         Ok(BlockFacts {
-            states,
+            states: states.finish(),
             contacts: Default::default(),
             air: BlockStateId(self.air),
             woods: self

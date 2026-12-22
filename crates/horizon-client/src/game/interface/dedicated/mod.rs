@@ -2893,6 +2893,7 @@ impl Game<'_> {
             compression_threshold: props.network_compression_threshold,
             rate_limit: props.rate_limit,
             enable_status: props.enable_status,
+            allowed_connection_ids: props.allowed_connection_id_list(),
             hide_online_players: props.hide_online_players,
             favicon,
             secure_chat: Some(secure_chat),
@@ -3063,7 +3064,11 @@ impl Game<'_> {
                 .get(ADMIN_FEEDBACK_PROPERTY)
                 .is_none_or(|v| v.trim() != "false");
         }
-        if self.provenance_on() {
+        if self.provenance_on()
+            || self
+                .lan
+                .as_ref()
+                .is_some_and(|h| h.hub.anticheat_command_level().is_some()) {
             self.refresh_provenance_commands();
         }
         log(

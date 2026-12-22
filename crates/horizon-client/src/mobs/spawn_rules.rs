@@ -976,6 +976,7 @@ mod mod_spawn_rule_tests {
             block_entity: false,
             render_shape: RenderShape::Model,
             destroy_overlay: true,
+            spawn_terrain_particles: true,
             full_collision: full,
             friction: 0.6,
             explosion_resistance: 1.0,
@@ -1028,7 +1029,8 @@ mod mod_spawn_rule_tests {
                     state("minecraft:grass_block", true),
                     state("minecraft:stone", true),
                     state("minecraft:redstone_torch", false),
-                ],
+                ]
+                .into(),
                 contacts: Default::default(),
                 air: AIR,
                 woods: Default::default(),

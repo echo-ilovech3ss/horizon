@@ -180,6 +180,25 @@ stores block light, sky light and a presence marker. The material stage gets `se
 stages get `AlbedoData`, `albedo_at` and `scene_albedo` at binding 12. Traced post and compute LabPBR maps use bindings
 82 and 83. Terrain is single sampled while this feature is enabled because 4 times MSAA is not guaranteed for `Rg32Uint`.
 
+## `[material] translucent_surface`
+
+`translucent_surface = true` gives the frontmost translucent terrain (water, stained glass, ice) a surface layer of its
+own, in a second target the size of the world with the layout of `scene_surface` (and `surface_material`'s packed one
+under that key). Each translucent fragment the material stage draws stores what `set_surface` set there, or the
+normal its face points along and 0, 0 where it set none, and its own depth, as solid terrain does. Where translucent
+terrain overlaps, the frontmost fragment is the one stored, whatever order it is drawn in; a fragment that `discard`s
+stores nothing and hides nothing. Post and compute stages get `scene_translucent_surface` at binding 84 and
+`fn translucent_surface_at(texel: vec2<i32>) -> SurfaceData`, which decodes it exactly as `surface_at` does.
+
+Its `present` is true where translucent terrain is the frontmost thing in `scene_depth`: anything drawn nearer after
+it, an entity or a particle, hides it, and `surface_at` is not `present` there either. The layer has no depth of its
+own: where it is `present`, `scene_depth` holds its depth, and with `post_opaque = true` `opaque_depth` holds what
+lies behind it. Improved Transparency does not run while a pack runs, so translucent terrain is always drawn the
+classic way and the layer holds its nearest fragment. A device without independent blending (wgpu's
+`INDEPENDENT_BLEND`: the colour target blends and the surface target does not) refuses a pack that sets the key.
+Without the key (the default) nothing changes: no new name, no world-sized texture, and the translucent terrain
+draws into the world's colour alone.
+
 ## Stages
 
 | Stage | In `horizon-shaders.toml` | Your function |
@@ -555,7 +574,8 @@ In the material stage only `material` traces: `displacement` and the vertex stag
 its module, run in vertex shaders, and the check refuses a pack where either reaches a trace function.
 A ray in `material` is paid for every terrain fragment drawn, overdraw included; a ray in a post pass once a
 pixel. But a post pass knows only the solid terrain's surface (`surface_at` isn't `present` behind water or
-glass, nor on entities without `[entity] surface = true`) and has no albedo, so direct light that must be
+glass, nor on entities without `[entity] surface = true`; `[material] translucent_surface` adds the frontmost
+water or glass as `translucent_surface_at`) and has no albedo, so direct light that must be
 right there is traced in `material`. With
 `[material] reads`, a pack can also trace in a compute or `[[before_world]]` pass and apply the result in
 `material`.
@@ -604,7 +624,10 @@ These bindings are Horizon's, as their `horizon_` names say, and change with the
   (`rgba16float`, `r32float`, `rgba32float`, `rgba32uint`, `r32uint`) with `size = [w, h]` texels or `scale` (1, 0.5 or 0.25 of the render size); `keep`, `"view"`
   (screen history) or `"world"` (a cache, fixed `size` only, which needs `[kept] reach`: a teleport further, in
   blocks, clears it). A texture has this frame's version, `<name>`, and last frame's, `<name>_previous`; a buffer
-  has one. Both names are free WGSL names, as an `output`'s, and no word WGSL reserves.
+  has one. Both names are free WGSL names, as an `output`'s, and no word WGSL reserves. A buffer's `file`, a
+  `.bin` path in the pack holding exactly `buffer` bytes (raw, little-endian as WGSL reads them), is what it
+  holds when it is made and again whenever `keep` clears it, in place of zeros: a noise volume, a star catalogue
+  or a lookup table shipped with the pack.
 - `[[before_world]]`: a compute pass once a frame, before the world draws: `file`, `dispatch` (`[x, y, z]`
   cells, or `"pixels"`, one per texel of the render size), `workgroup = [x, y, z]`, `reads` and `writes`.
 - `[[post]]` with `compute = true` and the same keys: a dispatch in the chain where it stands. It has no `output`
@@ -640,7 +663,8 @@ frame's, and a buffer as it is. A texture only `[[post]]` passes write is writte
 the check refuses its `x` there: read `x_previous`. Its declarations are in the material's module at the same
 bindings, for `material`'s fragments only: the check refuses `displacement` reaching one, and the `[vertex]`
 file naming one, as both also draw the shadow map, which gets no kept resources. On a frame that clears a
-resource the terrain reads zeros, or what a `[[before_world]]` pass wrote since.
+resource the terrain reads zeros (a buffer's `file`, for one with a `file`), or what a `[[before_world]]` pass
+wrote since.
 
 `[entity] reads` and `[sky] reads` follow the same rules: the entities and the sky draw after `[[before_world]]`
 and before `[[post]]`, as the terrain does, and read the same versions. Their declarations are in the stage's
@@ -684,7 +708,9 @@ change the element. The sum is the same but for the order of the adds, which flo
 | 9 | `var shadow_map_translucent: texture_depth_2d` | `shadow_map` with the translucent terrain (water, stained glass, ice) the light passes through drawn in too, read with `shadow_sampler` the same way: a point lit in `shadow_map` but not here lies under such a surface, which `shadow_color` gives the colour of. |
 | 10 | `var shadow_color: texture_2d<f32>` | The texture colour times the vertex colour (rgb: the tint, the face's directional shade and ambient occlusion) of the nearest translucent surface the light passes through at each texel of `shadow_map_translucent`, white where there is none; alpha is 1 on a fluid (water) and the texture's alpha, at most 0.99, on anything else. Read it with `textureLoad` at `shadow_position`'s xy times `textureDimensions(shadow_color)`. |
 
-A kept resource starts as zeros and is zeros again when cleared: a `keep = "view"` one when
+A kept resource starts as zeros and is zeros again when cleared (a buffer with a `file` starts as the
+file and is the file again; it takes its size twice in video memory, the second for the copy it is
+cleared from): a `keep = "view"` one when
 `frame.view_epoch` changes, every one when `frame.world_epoch` does (never 0, so a cleared value never
 matches). Both change before the frame that sees them draws, and `frame.reset_reasons` has a bit for each
 reason, a `const` of the prelude (`frame.reset_reasons & REASON_TELEPORT`); only a pack with `[[resource]]`
@@ -1026,7 +1052,7 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 
 ## Limits
 
-- 40 post passes, 128 options, `budget.gpu_ms` up to 16.
+- 40 post passes, 1024 options, `budget.gpu_ms` up to 16.
 - Post targets: 16 `output`s, and 6 render-size `rgba16float` textures of memory with the
   R-relative kept textures: an `output` takes its `scale`² (1, 0.25 or 0.0625), an R-relative kept texture its two
   versions at their size, `2 × scale² × bytes a texel / 8` (`rgba16float` at scale 0.5 takes 0.5, `r32uint` at
@@ -1034,7 +1060,7 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 - The device: each pass binds the earlier `output`s beside the frame's textures, so a device's sampled textures a
   stage can refuse a chain the check passes (sixteen `output`s and the final pass take 23 where a device may give
   16); the game then refuses the pack with the device's error.
-- 256 KiB per WGSL file, 8 MiB per pack.
+- 256 KiB per WGSL file, 8 MiB per pack, besides 64 MiB of `[[resource]]` files.
 - Per stage: 24000 naga expressions over all its functions, 64 texture reads (samples,
   gathers and loads, the prelude's included).
 

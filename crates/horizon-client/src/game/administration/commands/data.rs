@@ -135,6 +135,8 @@ impl Game<'_> {
                     | Target::Cart(_)
                     | Target::Tnt(_)
                     | Target::General(_)
+                    | Target::Projectile(_)
+                    | Target::Trident(_)
             ) && let Some(id) = crate::game::native_entities::target_id(t)
             {
                 g.put_mob_passengers(&mut body, id);
@@ -184,7 +186,8 @@ impl Game<'_> {
     }
     /// `Entity.saveWithoutId` of the projectile `p`, which may be out of the
     /// list while it lands its hit: what `/data get entity` reads, and an
-    /// entity predicate's `nbt` (`NbtPredicate.getEntityTagToCompare`).
+    /// entity predicate's `nbt` (`NbtPredicate.getEntityTagToCompare`),
+    /// its riders under `Passengers`.
     pub(in crate::game) fn projectile_nbt(
         &mut self,
         p: &horizon_client::projectiles::Projectile,
@@ -219,11 +222,22 @@ impl Game<'_> {
             .or_else(|| entity_nbt::throwable_to_nbt(p, uuid, owner, raw))
             .or_else(|| entity_nbt::spit_or_bullet_to_nbt(p, uuid, owner, target, raw))?;
         self.save_projectile_portal_cooldown(p, &mut tag);
+        self.put_landed_projectile_passengers(&mut tag, p.id);
         Some(tag)
     }
-    /// `Entity.saveWithoutId` of the trident `t` under its `uuid`; `t` may be
-    /// out of the list while it lands its hit.
+    /// `Entity.saveWithoutId` of the trident `t` under its `uuid`, its riders
+    /// under `Passengers`; `t` may be out of the list while it lands its hit.
     pub(in crate::game) fn trident_nbt(
+        &mut self,
+        t: &horizon_gameplay::trident::ThrownTrident,
+        uuid: [i32; 4],
+    ) -> Tag {
+        let mut tag = self.trident_body_nbt(t, uuid);
+        self.put_landed_projectile_passengers(&mut tag, t.id);
+        tag
+    }
+    /// [`Self::trident_nbt`] without the riders.
+    fn trident_body_nbt(
         &self,
         t: &horizon_gameplay::trident::ThrownTrident,
         uuid: [i32; 4],
@@ -428,7 +442,9 @@ impl Game<'_> {
             Target::Trident(id) => {
                 let uuid = self.uuid_for(id);
                 let t = self.tridents.iter().find(|t| t.id == id)?;
-                self.trident_nbt(t, uuid)
+                let mut tag = self.trident_body_nbt(t, uuid);
+                self.put_mob_passengers(&mut tag, id);
+                tag
             }
             Target::Spawner(id) => {
                 let s = self.ominous_spawners.iter().find(|s| s.id == id)?;
@@ -940,6 +956,7 @@ impl Game<'_> {
                 }
                 orb.count = new.count;
                 orb.health = new.health;
+                orb.fire_ticks = new.fire_ticks;
                 orb.no_gravity = new.no_gravity;
                 orb.fall_distance = new.fall_distance;
                 self.reload_portal_cooldown(id, &tag);
@@ -2311,42 +2328,18 @@ mod orb_uuid_tests;
 #[cfg(test)]
 mod wolf_live_anger_tests {
     use super::Target;
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_core::nbt::Tag;
 
     #[test]
     #[ignore = "daily"]
     fn live_wolf_anger_writes_use_the_level_clock_and_keep_bee_state() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.to_path_buf(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.world.game_time = 12_345;
         // Bee's independently modeled end is the first control, before the Wolf regression.
@@ -2587,7 +2580,7 @@ mod boat_passenger_tree_tests {
 
 #[cfg(test)]
 mod loot_table_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
+    use crate::game::Game;
     use horizon_client::{
         chunk::Chunk,
         containers::BlockEntity,
@@ -2631,35 +2624,12 @@ mod loot_table_tests {
     #[ignore = "daily"]
     fn data_commands_on_an_unopened_loaded_chest_survive_a_save_and_reload() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.to_path_buf(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.set_allow_commands(true);
 
@@ -2748,42 +2718,18 @@ mod residency_tests;
 #[cfg(test)]
 mod arrow_owner_tests {
     use super::Target;
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_core::nbt::Tag;
 
     #[test]
     #[ignore = "daily"]
     fn loaded_arrow_getter_uses_registered_owner_reference_without_raw() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
 
         let position = Tag::List(vec![
@@ -2861,41 +2807,17 @@ mod arrow_owner_tests {
 mod modern_literal_tests {
     use super::*;
     use crate::game::commands::execute::ExecState;
-    use crate::game::{Audio, Options, Progress, Settings, load_resources};
 
     #[test]
     #[ignore = "daily"]
     fn admitted_modern_literals_reach_actual_storage_as_typed_tags() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.set_allow_commands(true);
         let run = |g: &mut Game<'_>, line: &str| {

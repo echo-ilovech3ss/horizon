@@ -29,6 +29,8 @@ use std::{
 
 const CELLS: usize = 16;
 const MAX_SAVED: usize = 1024;
+/// What `MAX_SAVED` shrinks to when the machine is short of memory (`horizon_threads::memory_budget`).
+const MIN_SAVED: usize = 128;
 /// How many resident chunks may wait for the worker's summary at once
 /// (`Lod::observing`).
 pub const OBSERVE_AHEAD: usize = 8;
@@ -65,11 +67,25 @@ const MAX_REFRESHED: usize = 64;
 /// from starving its mesher, and `meshing_threads` keeps the frame and the
 /// ticks a core either way.
 fn sampling_threads(cores: usize) -> usize {
-    if cores >= 8 {
+    let threads = if cores >= 8 {
         (cores * 2 / 3).min(8)
     } else {
         (cores / 4).clamp(1, 3)
+    };
+    capped(threads, far_cap())
+}
+/// [`horizon_threads::far_thread_cap`], left out of this crate's unit tests so
+/// the sizing they expect does not change with the platform or the environment.
+fn far_cap() -> Option<usize> {
+    if cfg!(test) {
+        None
+    } else {
+        horizon_threads::far_thread_cap()
     }
+}
+/// A pool's threads under a far thread cap.
+fn capped(threads: usize, cap: Option<usize>) -> usize {
+    cap.map_or(threads, |cap| threads.min(cap.max(1)))
 }
 /// The sampling threads a source gets: what it asks for
 /// (`LodSource::waiting_samplers`), else [`sampling_threads`] of the cores.
@@ -86,9 +102,10 @@ fn queued_samples(cores: usize, waiting: Option<usize>) -> usize {
 /// Tile meshing used to be one worker with a whole selection batch at a time.
 /// It now has its own pool, sized so ticks and the frame keep a core.
 fn meshing_threads(cores: usize) -> usize {
-    cores
+    let threads = cores
         .saturating_sub(sampling_threads(cores) + 1)
-        .clamp(1, 16)
+        .clamp(1, 16);
+    capped(threads, far_cap())
 }
 /// While the near terrain loads on a machine with four threads or fewer, far
 /// terrain starts one sample job at most this often and no detail: it would
@@ -3591,6 +3608,41 @@ impl Lod {
     pub fn stats(&self) -> (usize, usize) {
         (self.active.len(), self.ready.len())
     }
+    /// How many entries each of the far terrain's collections holds, for `horizon-ctl memory`:
+    /// a collection that grows with the distance travelled, not with the view, shows here.
+    pub fn collections(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("pending", self.pending.len()),
+            ("detail_masks", self.detail_masks.len()),
+            ("retry", self.retry.len()),
+            ("ready", self.ready.len()),
+            ("complete", self.complete.len()),
+            ("stale", self.stale.len()),
+            ("active", self.active.len()),
+            ("dirty", self.dirty.len()),
+            ("mesh_version", self.mesh_version.len()),
+            ("shown_version", self.shown_version.len()),
+            ("mesh_cancel", self.mesh_cancel.len()),
+            ("meshed", self.meshed.len()),
+            ("unmeshed", self.unmeshed.len()),
+            ("removed_pending", self.removed_pending.len()),
+            ("covered", self.covered.len()),
+            ("full", self.full.len()),
+            ("retiring", self.retiring.len()),
+            ("summary_asks", self.summary_asks.len()),
+            ("summarizing", self.summarizing.len()),
+            ("wanted", self.wanted.len()),
+            ("saved", self.saved.len()),
+            ("reduced", self.reduced.len()),
+            ("saved_order", self.saved_order.len()),
+            ("detail_backlog", self.detail_backlog.len()),
+            ("observed", self.shared.observed.lock().unwrap().len()),
+            ("jobs", self.shared.jobs.lock().unwrap().len()),
+            ("mesh_jobs", self.shared.mesh_jobs.lock().unwrap().len()),
+            ("outstanding_meshes", self.outstanding_meshes),
+            ("plan_nodes", self.plan.nodes.len()),
+        ]
+    }
     /// The tiles kept for a return, and about how many bytes they hold.
     pub fn kept(&self) -> (usize, usize) {
         (self.kept.len(), self.kept.bytes())
@@ -4114,12 +4166,8 @@ impl Lod {
             return;
         }
         if !self.saved.contains_key(&key) {
-            while self.saved.len() >= MAX_SAVED {
-                if let Some(old) = self.saved_order.pop_front() {
-                    self.saved.remove(&old);
-                    self.reduced.remove(&old);
-                }
-            }
+            let max_saved = horizon_threads::memory_budget::scaled(MAX_SAVED, MIN_SAVED);
+            self.trim_saved(max_saved.saturating_sub(1));
             self.saved_order.push_back(key);
         }
         self.saved.insert(key, columns.columns.clone());
@@ -4127,6 +4175,16 @@ impl Lod {
             self.resample_over(key);
         }
         self.finish_detail(key, columns);
+    }
+    /// Drops the oldest saved summaries until at most `keep` are left.
+    fn trim_saved(&mut self, keep: usize) {
+        while self.saved.len() > keep {
+            let Some(old) = self.saved_order.pop_front() else {
+                break;
+            };
+            self.saved.remove(&old);
+            self.reduced.remove(&old);
+        }
     }
     /// The source keeps the chunk now: the tiles over it whose samples lack
     /// it are sampled again (`stale`), their old samples drawn meanwhile.
@@ -4436,6 +4494,13 @@ impl Lod {
         self.pending.len() + self.outstanding_meshes
     }
     fn request_detail(&mut self, camera: [i32; 2]) {
+        if horizon_threads::memory_budget::pressure()
+            == horizon_threads::memory_budget::Pressure::Critical
+        {
+            // Out of memory: no new far detail is generated until the pressure eases; what the
+            // masks say is missing is asked for again then.
+            return;
+        }
         if self.held()
             || self.limited()
             || self.detail_request_pending
@@ -4547,6 +4612,9 @@ impl Lod {
             self.reduced_detail,
             aim,
         );
+        self.kept
+            .set_scale(horizon_threads::memory_budget::pressure().scale());
+        self.trim_saved(horizon_threads::memory_budget::scaled(MAX_SAVED, MIN_SAVED));
         if self.area != Some(area) {
             crate::spans::time("lod_plan", || {
                 self.area = Some(area);
@@ -5236,6 +5304,9 @@ impl Lod {
             } else {
                 self.sample_jobs
             };
+            // Short of memory the queue shortens, to one job at the least: far tiles come in
+            // slower, the near chunks and the frame keep the memory.
+            let slots = horizon_threads::memory_budget::scaled(slots, 1);
             slots.saturating_sub(self.pending.len())
         };
         if free == 0 {
@@ -5832,7 +5903,7 @@ mod tests {
     }
     fn no_block_facts() -> BlockFacts {
         BlockFacts {
-            states: Vec::new(),
+            states: Default::default(),
             contacts: Default::default(),
             air: BlockStateId(0),
             woods: Default::default(),
@@ -7978,6 +8049,14 @@ mod tests {
         }
         // A machine's own sampling keeps its queue.
         assert_eq!(queued_samples(12, None), 8 * QUEUED_PER_SAMPLER);
+    }
+
+    #[test]
+    fn a_far_thread_cap_bounds_a_pool_and_leaves_it_a_thread() {
+        assert_eq!(
+            [None, Some(2), Some(16), Some(0)].map(|c| capped(8, c)),
+            [8, 2, 8, 1]
+        );
     }
 
     #[test]

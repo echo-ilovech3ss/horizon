@@ -794,6 +794,10 @@ struct WorldRest {
     recipes: Arc<Recipes>,
     transformers: horizon_client::block_transform::Transformers,
     mob_types: HashMap<String, Arc<MobType>>,
+    spawn_mob_types: horizon_client::fast_hash::FxHashMap<
+        String,
+        horizon_client::mobs::spawn_selection::MobType,
+    >,
     mob_data: horizon_client::mobs::MobData,
     providers: Providers,
     block_entity_render: BlockEntityRenderer,
@@ -855,7 +859,7 @@ struct WorldTables {
     reload_sources: Option<Arc<horizon_client::crafting::ResolvedSources>>,
     /// The values of the data map types native mods registered (`native_data_map_types`).
     data_maps: native_data_maps::DataMaps,
-    /// The entity type, biome, structure and damage type tags (`TagLoader.loadTagsForExistingRegistries`).
+    /// The entity type, biome, structure, damage type and villager type tags (`TagLoader.loadTagsForExistingRegistries`).
     pack_tags: HashMap<&'static str, HashMap<String, HashSet<String>>>,
     painting_variants: paintings::PaintingVariants,
     /// The mob variant registries with the packs' entries over the game's own
@@ -874,11 +878,13 @@ use condition_reload_state::PreparedWorldReload;
 
 impl WorldTables {
     /// The registries [`WorldTables::pack_tags`] holds.
-    const PACK_TAG_REGISTRIES: [&'static str; 4] = [
+    const PACK_TAG_REGISTRIES: [&'static str; 5] = [
         "entity_type",
         "worldgen/biome",
         "worldgen/structure",
         "damage_type",
+        // What a `minecraft:villager/variant` predicate's holder set names.
+        "villager_type",
     ];
 }
 
@@ -2065,7 +2071,7 @@ struct Game<'a> {
     trial_spawner_tick_positions: Vec<horizon_client::block_entities::Pos>,
     /// The `[[native.loop]]` slots' state, per published loop (`published_loops.rs`).
     loop_states: published_loops::LoopStates,
-    creative_screen: Creative,
+    creative_screen: resource_loader::GameCreative,
     creative_features: Arc<[String]>,
     /// `CreativeModeInventoryScreen.ignoreTextInput`: the chat key opened the
     /// search tab, so the letter it carries is not typed into the box.
@@ -2304,6 +2310,8 @@ struct Game<'a> {
     saved_for_exit: bool,
     /// A mod's read-only screen hook can queue the primary client's quit.
     client_quit: std::cell::Cell<ClientQuit>,
+    /// Where a mod's screen hook moves the pointer next (`set_pointer`), in GUI pixels.
+    pointer_request: std::cell::Cell<Option<(f32, f32)>>,
     pending_save: Option<saving::ClosingSave>,
     /// File paths dropped onto the window during the current event-loop pass,
     /// flushed once in `idle` (`about_to_wait`) to `screen_files_dropped`.
@@ -2551,6 +2559,10 @@ struct Game<'a> {
     fangs: fangs::FangState,
     /// The local player as a model (third person, the inventory).
     player_model: Option<Mob>,
+    /// Whether a player model may still carry a pose a mod set (`set_player_pose`) in an earlier
+    /// frame: set while a mod listens, so the frame after the last listener left clears them once.
+    /// Each window's own, since splitscreen windows share the thread.
+    players_posed: bool,
     block_entity_tick_key: Option<block_entity_tick_items::Key>,
     block_entity_tick_items: Option<Box<block_entity_tick_items::Scope>>,
     /// Shapes a block entity published from inside its own tick (`block_entity_tick_shapes`).
@@ -2590,16 +2602,14 @@ fn ray_box(eye: [f64; 3], dir: [f64; 3], reach: f64, b: Aabb) -> Option<f64> {
     }
     (t0 <= t1).then_some(t0)
 }
-/// `Entity.calculateViewVector`, which `Minecraft.pick` aims with: float radians through `Mth.sin` and
-/// `Mth.cos`, vanilla's 65536-entry table. A placement's cursor and an interaction's point come from this ray, and
-/// the exact trigonometry below moved them by up to ~1e-4 of a block.
+/// `Entity.calculateViewVector`: float radians through `Mth.sin` and `Mth.cos`,
+/// vanilla's 65536-entry table.
 fn pick_view_vector(yaw: f32, pitch: f32) -> [f64; 3] {
-    let v = horizon_world::view_direction::view_vector(pitch, yaw);
-    [v.x, v.y, v.z]
+    view_vector(yaw, pitch)
 }
 fn view_vector(yaw: f32, pitch: f32) -> [f64; 3] {
-    let (y, p) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
-    [-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos()]
+    let v = horizon_world::view_direction::view_vector(pitch, yaw);
+    [v.x, v.y, v.z]
 }
 /// `Level.canHaveWeather`: sky light, no ceiling, and not the End (the one
 /// level the rule names by id).
@@ -3956,6 +3966,18 @@ impl Game<'_> {
         self.lan_record_events(&events);
         dispense_fixture::record_events(&events);
         for event in events {
+            // Only the client plays an event: the integrated server's `Game` raises the same ones and
+            // sends them on, so a mod would hear each twice in single player.
+            if let LevelEvent::LevelEvent { id, pos, data, .. } = &event
+                && self.options.execution_role.is_client()
+                && mod_api::__private::listened(mod_api::HookId::ClientLevelEvent)
+            {
+                self.native_client_level_event(mod_api::__private::ClientLevelEventCall {
+                    event: *id,
+                    pos: *pos,
+                    data: *data,
+                });
+            }
             // `ServerLevel.levelEvent` only sends the event: each client plays
             // its sound from `LevelEventHandler.levelEvent`, and every event
             // reached the guests above (`lan_record_events`). What the handler
@@ -5418,6 +5440,7 @@ impl Game<'_> {
         }
         // ChunkMap still ticks while /tick freeze holds block/entity ticks.
         if !running {
+            self.answer_region_claims();
             span("save_chunks_eagerly", || self.save_chunks_eagerly());
         }
         self.begin_ordered_ticks();
@@ -6563,6 +6586,7 @@ impl Game<'_> {
             self.read_raids();
         }
         self.announce_data_bound(mod_api::TagsUpdateCause::ServerDataLoad { reload: false });
+        self.announce_loot_tables_all_loaded(false);
         self.resolve_enchantment_answers();
         self.resolve_enchant_particles();
         self.announce_data_maps_updated(mod_api::DataMapsUpdateCause::ServerReload);
@@ -6769,6 +6793,7 @@ impl Game<'_> {
             self.world_icon = None;
             return self.leave_server(None);
         }
+        self.close_udp_sockets();
         // The save screen has finished every write before releasing storage.
         self.ui.dispatcher = Default::default();
         self.server_loot.set(None);
@@ -7803,24 +7828,6 @@ impl Game<'_> {
         log::info!("Horizon: graphics device recovered; rebuilding world meshes");
         Ok(())
     }
-    /// A translated message for the player the game acts for: `overlay` is
-    /// `sendOverlayMessage` (the action bar), else `sendSystemMessage` (chat).
-    /// A guest gets a packet, so its own client translates it.
-    fn tell_sleeper(&mut self, key: &str, fallback: &str, overlay: bool) {
-        if self.lan_acting.is_some() {
-            self.guest_packets
-                .push(horizon_protocol::packets::play::Clientbound::SystemChat(
-                    horizon_protocol::packets::play::SystemChat {
-                        content: horizon_protocol::text::translatable(key, &[]),
-                        overlay,
-                    },
-                ));
-        } else if overlay {
-            self.message = Some((self.translate_with_fallback(key, fallback), Instant::now()));
-        } else {
-            self.system_message(horizon_client::text::Text::translate(key, &[]));
-        }
-    }
     /// ServerPlayer.startSleepInBed: in reach, not obstructed, night or thunder,
     /// and (outside creative) no monsters within 8 blocks of the head; the bed
     /// becomes the respawn point either way.
@@ -8092,90 +8099,6 @@ impl Game<'_> {
                 self.previous_position = at;
                 self.snap_player_model_rotation();
             }
-        }
-    }
-    fn tick_sleep(&mut self) {
-        self.sleep_timer = tick_sleep_timer(self.sleep_timer, self.sleeping.is_some());
-        if let Some(head) = self.sleeping {
-            // LivingEntity.tick's checkBedExists: a sleeper whose bed is
-            // gone gets up.
-            let bed = self.world.block(head[0], head[1], head[2]);
-            let bed_gone = !self.res.facts().get(bed).name.ends_with("_bed");
-            // Vanilla has no Shift wake-up: the chat screen's capitals must
-            // not get the sleeper up.
-            let wake_immediately = bed_gone
-                || self
-                    .player
-                    .as_ref()
-                    .is_none_or(|p| p.health.dead_or_dying());
-            // `Player.tick` (server side): a bed still standing whose bed
-            // rule no longer lets the sleeper sleep stops the sleep without
-            // the immediate fade, ahead of the living-entity continuation
-            // check. A missing bed stays the immediate wake above.
-            let bed_rule_refuses = !bed_gone && !self.bed_can_sleep_now(head);
-            if wake_immediately
-                || bed_rule_refuses
-                || (self.screen != Screen::Chat && self.keys.held(Mapping::Sneak))
-            {
-                self.wake_up(wake_immediately, true);
-                return;
-            }
-            // setPosToBed: the bed's top (`getSleepHeight`) and 0.125 above
-            // it. A sleeper whose bed no longer gives a shape to lie on stays
-            // where it is: vanilla only ever places a sleeper when it starts.
-            let at = self.sleeping_position(head);
-            if let (Some(p), Some(at)) = (self.player.as_mut(), at) {
-                p.position = at;
-                p.velocity = Vec3::ZERO;
-                p.pitch = 0.0;
-            }
-            // LivingEntity.tick: a sleeper's xRot is 0.
-            self.pitch = 0.0;
-            self.snap_player_model_rotation();
-        }
-        // ServerLevel.tick: once enough of the players have slept 100 ticks,
-        // skip to morning if `advance_time` is on, wake everyone, and
-        // resetWeatherCycle if `advance_weather` is on and it is raining.
-        if self.enough_slept() {
-            if self
-                .ui
-                .rules
-                .bool_at(horizon_client::gamerules::vanilla::ADVANCE_TIME)
-            {
-                // SleepFinishedTimeEvent on the level's own clock (game/world/wake_time.rs): None
-                // when a mod canceled, so `native_time_skip` is not asked, or no time fits.
-                if let Some((clock, t, target)) = self.sleep_finished_move() {
-                    let mut cancel = false;
-                    self.native_time_skip(self.dim.id(), t, target, "sleep", &mut cancel);
-                    if !cancel {
-                        self.set_command_clock_time(&clock, target);
-                    }
-                }
-            }
-            // Level.isRaining: the rain level is above 0.2.
-            if self
-                .ui
-                .rules
-                .bool_at(horizon_client::gamerules::vanilla::ADVANCE_WEATHER)
-                && self.weather_levels(1.0).0 > 0.2
-            {
-                self.world.weather.raining = false;
-                self.world.weather.thundering = false;
-                self.world.weather.rain_time = 0;
-                self.world.weather.thunder_time = 0;
-            }
-            if self.sleeping.is_some() {
-                self.wake_up(false, false);
-            }
-            self.wake_guests();
-            // The resident regions wake their players on their next tick.
-            if let Some(h) = self.lan.as_mut() {
-                let dim = self.dim.id();
-                h.hub.request_wake(dim);
-                h.hub.set_away_sleep(dim, (0, 0, 0));
-            }
-            // SleepStatus.removeAllSleepers: waking everyone is not announced.
-            self.sleep_seen.1 = 0;
         }
     }
     /// Copy the live player and world state into the `Level` that gets saved.
@@ -9308,6 +9231,10 @@ impl Game<'_> {
         if !title {
             self.extract_arm_poses();
             self.apply_local_player_skin_override();
+            // The mods' `set_player_pose`: each player model's body for this frame, before any
+            // is drawn, the inventory's preview of the player in the HUD as much as the entity
+            // pass.
+            self.pose_players(alpha as f32);
         }
         // GUI hooks project against this frame's camera, including its bob/spin and FOV.
         let mut hud = self.prepare_frame_hud(size, reload_frame);
@@ -9949,6 +9876,9 @@ impl Game<'_> {
             self.physical_buttons.clear();
             self.raw_physical_buttons.clear();
             self.drag_button = None;
+            if let Some(title) = &mut self.title {
+                title.release();
+            }
         }
         if let WindowEvent::ModifiersChanged(m) = &event {
             self.update_modifiers(m.state());
@@ -10086,8 +10016,11 @@ impl Game<'_> {
         if !self.pad_synthetic_input() && window_handler::should_reassert_pointer_capture(&event) {
             self.reassert_pointer_capture();
         }
-        // The real mouse takes the pointer back from the keyboard's focus.
-        self.key_focus_mouse(event_loop, &event);
+        // The real mouse takes the pointer back from the keyboard's focus. A pointer event that
+        // moved nothing isn't the mouse, and goes no further.
+        if self.key_focus_mouse(event_loop, &event) {
+            return;
+        }
         // The screen's narration hears of the input before the screen takes
         // it; the pointer events the keyboard's focus sends aren't the mouse.
         if !self.key_focus_quiet() {
@@ -11262,7 +11195,9 @@ impl Game<'_> {
                             ) if code != KeyCode::Space
                                 || self.title.as_mut().is_some_and(|t| {
                                     !t.has_caret_field()
-                                        && (t.list_focused() || t.focused_button.is_some())
+                                        && (t.list_focused()
+                                            || t.focused_button.is_some()
+                                            || t.player_action_focused())
                                 }) =>
                             {
                                 let (action, sound) = self
@@ -11769,14 +11704,18 @@ impl<'a> Game<'a> {
             horizon_client::save::LevelShape::OVERWORLD,
         ));
         let prepared = prepared.map(Ok).unwrap_or_else(|| {
-            GameCpuResources::load_for_side(
+            GameCpuResources::load_for_game(
                 &horizon_assets::resource_source::ResourceRoot::new(
                     root.clone(),
                     packs::cache_dir(),
                     pack.source.clone(),
                 ),
                 None,
-                options.execution_role.is_logical_server(),
+                if options.execution_role.is_logical_server() {
+                    resource_loader::CatalogLoad::DeferredServer
+                } else {
+                    resource_loader::CatalogLoad::Client
+                },
             )
         })?;
         let world = Game::world_for_mods(res.facts().air, 0);
@@ -11979,7 +11918,8 @@ impl<'a> Game<'a> {
             text_patches: Default::default(),
             prepared_model_draws: Default::default(),
             particle_quads: Default::default(),
-            world_geometry: Some(Default::default()),
+            // Only a client draws a view. Region games never submit world geometry.
+            world_geometry: (!role.is_logical_server()).then(Default::default),
             debug_renderers: Vec::new(),
             debug_renderers_version: None,
             debug_hitboxes: Vec::new(),
@@ -12413,6 +12353,7 @@ impl<'a> Game<'a> {
             text_selection: Default::default(),
             saved_for_exit: false,
             client_quit: std::cell::Cell::new(ClientQuit::Running),
+            pointer_request: std::cell::Cell::new(None),
             pending_save: None,
             pending_dropped_files: Vec::new(),
             server_tick_deadline: None,
@@ -12526,6 +12467,7 @@ impl<'a> Game<'a> {
             requested_camera_type: Default::default(),
             fangs: Default::default(),
             player_model: None,
+            players_posed: false,
         };
         game.reset_entity_residency();
         Ok(game)

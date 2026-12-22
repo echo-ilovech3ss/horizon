@@ -657,8 +657,10 @@ impl Game<'_> {
             if !ticking(o.position.x.floor() as i32, o.position.z.floor() as i32) {
                 return true;
             }
-            // Entity.baseTick: a burning eye's loaded Fire counts down.
+            // Entity.baseTick: the loaded PortalCooldown and a burning eye's
+            // loaded Fire count down.
             if let Some(raw) = self.persist.raw.get_mut(&o.id) {
+                horizon_client::entity_nbt::count_down_portal_cooldown(raw);
                 horizon_client::entity_nbt::count_down_fire(raw);
             }
             let m = eye.motion;
@@ -714,7 +716,7 @@ impl EyeOfEnder {
     fn update_delta(old: glam::DVec3, position: glam::DVec3, target: glam::DVec3) -> glam::DVec3 {
         let horizontal = glam::DVec3::new(target.x - position.x, 0.0, target.z - position.z);
         let length = horizontal.length();
-        let old_horizontal = old.x.hypot(old.z);
+        let old_horizontal = (old.x * old.x + old.z * old.z).sqrt();
         let mut wanted_speed = old_horizontal + 0.0025 * (length - old_horizontal);
         let mut y = old.y;
         if length < 1.0 {
@@ -1032,7 +1034,7 @@ impl Game<'_> {
         // a mod that cancels one keeps its fire out too.
         self.native_joins_flush(false, 0);
         self.tick_crystals();
-        self.clear_crystal_fire();
+        self.count_down_crystal_portal_cooldowns();
         self.tick_eyes();
         self.tick_pending_gateways()?;
         if self.dimension_type().has_ender_dragon_fight {
@@ -1816,7 +1818,7 @@ impl Game<'_> {
         );
         // EyeOfEnder.signalTo.
         let delta = target - start;
-        let horizontal = delta.x.hypot(delta.z);
+        let horizontal = (delta.x * delta.x + delta.z * delta.z).sqrt();
         let target = if horizontal > 12.0 {
             start
                 + glam::DVec3::new(

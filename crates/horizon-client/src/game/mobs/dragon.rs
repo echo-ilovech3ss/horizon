@@ -171,6 +171,17 @@ pub(super) struct Fight {
     /// `player_killed_entity` trigger's `killing_blow`): its damage type and
     /// whether a player was behind it.
     last_blow: Option<(DamageKind, bool)>,
+    /// The saved compound of the projectile that dealt `last_blow`
+    /// ([`horizon_client::health::Attack::direct_nbt`]).
+    last_blow_nbt: Option<std::sync::Arc<horizon_core::nbt::Tag>>,
+    /// The direct entity's type `/damage ... by` named for `last_blow`
+    /// (`DamageSource.getDirectEntity`; `Some(None)`: an explicit source with
+    /// none), which the damage type cannot name. `None`: derive it from the
+    /// damage kind, as for a natural hit.
+    last_blow_direct: Option<(Option<String>, Option<[f64; 3]>)>,
+    /// The same, with the command's source position, while a `/damage`
+    /// command is hurting the dragon.
+    pub(super) command_direct: Option<(Option<String>, Option<[f64; 3]>)>,
     pub(super) dirty: bool,
     /// With regions on (game/runtime/region_level_data.rs): another game of the server holds the End's fight (the
     /// region that owns the island, or the server's), so this one neither reads, ticks nor writes one.
@@ -1419,7 +1430,6 @@ impl Dragon {
     /// `EnderDragonPhaseManager.setPhase`: nothing when it is the phase it
     /// holds (a strafing dragon too), else the new phase begins fresh. No mod is asked:
     /// the game goes through `Game::change_dragon_phase_to`; the tests set up with this.
-    #[allow(dead_code)]
     pub(super) fn set_native_phase(&mut self, phase: DragonPhase) {
         if phase != self.native_phase() {
             self.set_phase(Phase::from_id(phase.id()));
@@ -1701,6 +1711,16 @@ impl Game<'_> {
     }
     /// The players in the level the dragon sees (`level.players()`): the
     /// window's own, then every guest in the level.
+    /// The window's own player, as a combat recording names them; nothing on a dedicated server.
+    fn recorded_host(&self) -> (Option<u128>, Option<i32>) {
+        let uuid = self
+            .level
+            .player_uuid
+            .map(horizon_client::lan::playerdata::ints_uuid);
+        let entity = uuid.and(self.player.as_ref()).map(|p| p.entity_id);
+        (uuid, entity)
+    }
+
     pub(super) fn fight_players(&self) -> Vec<FightPlayer> {
         let mut out = Vec::new();
         if let Some(p) = self.player.as_ref() {
@@ -1918,6 +1938,75 @@ impl Game<'_> {
             return;
         }
         let c = self.crystals.remove(index);
+        if self.lan.as_ref().is_some_and(|h| h.hub.recorder_active()) {
+            let cpos = [c.position.x, c.position.y, c.position.z];
+            let focus = [
+                cpos[0].floor() as i32,
+                cpos[1].floor() as i32,
+                cpos[2].floor() as i32,
+            ];
+            let actor_conn = match by {
+                Some(FightWho::Guest(conn)) => Some(conn),
+                _ => None,
+            };
+            let (host_uuid, host_entity) = self.recorded_host();
+            if let Some(host) = self.lan.as_mut() {
+                let (actor_uuid, actor_entity, actor_part) = actor_conn
+                    .and_then(|conn| host.hub.guest(conn))
+                    .map(|g| {
+                        (
+                            Some(g.uuid),
+                            Some(g.entity_id),
+                            Some(horizon_client::lan::prediction::window::Participant {
+                                uuid: g.uuid,
+                                name: g.name.clone(),
+                                entity_id: g.entity_id,
+                            }),
+                        )
+                    })
+                    .unwrap_or((None, None, None));
+                let (actor_uuid, actor_entity) = if by == Some(FightWho::Host) {
+                    (host_uuid, host_entity)
+                } else {
+                    (actor_uuid, actor_entity)
+                };
+                let dim = host.hub.config.dimension.clone();
+                let targets: Vec<u32> = host
+                    .hub
+                    .guests
+                    .iter()
+                    .filter(|g| {
+                        Some(g.conn) == actor_conn
+                            || (g.placed && !g.spectator() && g.dimension == dim && {
+                                let dx = g.position[0] - cpos[0];
+                                let dy = g.position[1] - cpos[1];
+                                let dz = g.position[2] - cpos[2];
+                                dx * dx + dy * dy + dz * dz <= 24.0 * 24.0
+                            })
+                    })
+                    .map(|g| g.conn)
+                    .collect();
+                for conn in targets {
+                    let other = if Some(conn) == actor_conn {
+                        None
+                    } else {
+                        actor_part.clone()
+                    };
+                    host.hub.record_combat_event(
+                        conn,
+                        horizon_client::lan::prediction::window::CombatEventKind::CrystalDetonate {
+                            crystal_id: c.id,
+                            pos: cpos,
+                            direct_blast: damage == CrystalDamage::Direct,
+                            actor_uuid,
+                            actor_entity,
+                        },
+                        Some(focus),
+                        other,
+                    );
+                }
+            }
+        }
         let has_fight = self.dimension_type().has_ender_dragon_fight;
         // Read before the blast, which can take other respawn crystals.
         let respawn_crystal =
@@ -2488,6 +2577,8 @@ impl Game<'_> {
             return;
         }
         self.fight.last_blow = Some((kind, by.is_some()));
+        self.fight.last_blow_nbt = self.combat.attack().direct_nbt.clone();
+        self.fight.last_blow_direct = self.fight.command_direct.clone();
         self.credit_dragon_kill();
         if let Some(d) = self.dragon.as_mut() {
             d.handle_killing_blow();
@@ -2515,17 +2606,19 @@ impl Game<'_> {
         };
         let id = d.id;
         let blow = self.fight.last_blow.take();
+        let nbt = self.fight.last_blow_nbt.take();
+        let direct = self.fight.last_blow_direct.take();
         let guest = match who {
             // Another guest than the one acting: their state, as for a mob's kill.
             FightWho::Guest(conn) if self.lan_acting != Some(conn) => Some(conn),
             _ => None,
         };
         let credited = guest.is_some_and(|conn| {
-            self.as_guest(conn, |g| g.award_dragon_kill(id, &view, blow))
+            self.as_guest(conn, |g| g.award_dragon_kill(id, &view, blow, nbt.clone(), direct.clone()))
                 .is_some()
         });
         if !credited {
-            self.award_dragon_kill(id, &view, blow);
+            self.award_dragon_kill(id, &view, blow, nbt, direct);
         }
     }
     /// `ServerPlayer.awardKillScore` for the dragon, on the killer's state.
@@ -2534,6 +2627,8 @@ impl Game<'_> {
         id: u32,
         view: &horizon_client::advancements::EntityView,
         blow: Option<(DamageKind, bool)>,
+        nbt: Option<std::sync::Arc<horizon_core::nbt::Tag>>,
+        direct: Option<(Option<String>, Option<[f64; 3]>)>,
     ) {
         self.award_stat("killed", "minecraft:ender_dragon", 1);
         self.award_custom_stat("mob_kills", 1);
@@ -2555,6 +2650,35 @@ impl Game<'_> {
                     ..Default::default()
                 });
                 view.is_direct = false;
+            }
+            if let Some(explicit) = &direct {
+                // `/damage ... by`: the source names the actual direct entity; it is
+                // the causing one only when their types agree (`DamageSource.isDirect`).
+                match &explicit.0 {
+                    Some(ty) => {
+                        let same = view.source.as_ref().is_some_and(|s| s.kind == *ty);
+                        view.direct = if same {
+                            view.source.clone()
+                        } else {
+                            Some(horizon_client::advancements::EntityView {
+                                kind: ty.clone(),
+                                position: explicit.1.unwrap_or_default(),
+                                nbt: nbt.as_deref().cloned(),
+                                ..Default::default()
+                            })
+                        };
+                        view.is_direct = same;
+                    }
+                    None => {
+                        view.direct = None;
+                        view.is_direct = view.source.is_none();
+                    }
+                }
+            } else if super::creatures::projectile_entity(kind).is_some()
+                // The projectile that dealt the blow, as it hit.
+                && let Some(direct) = view.direct.as_mut()
+            {
+                direct.nbt = nbt.as_deref().cloned();
             }
             view
         });
@@ -3809,8 +3933,10 @@ impl Game<'_> {
             if !due(c) || !ticking(c.at[0].floor() as i32, c.at[2].floor() as i32) {
                 return true;
             }
-            // `Entity.baseTick`: fire-immune even when `/data` set Fire.
+            // `Entity.baseTick`: fire-immune even when `/data` set Fire, and the
+            // loaded `PortalCooldown` counts down.
             if let Some(raw) = self.persist.raw.get_mut(&c.id) {
+                horizon_client::entity_nbt::count_down_portal_cooldown(raw);
                 horizon_client::entity_nbt::clear_positive_fire(raw);
             }
             c.age += 1;
@@ -4785,10 +4911,11 @@ impl Game<'_> {
         // EndCrystal's constructor takes an id from the entity counter, so
         // the crystal is an entity a command can name (`@e[type=end_crystal]`).
         self.next_entity += 1;
+        let crystal_id = self.next_entity;
         self.crystals.push(Crystal {
             attachment_lifetime: Default::default(),
             join: Default::default(),
-            id: self.next_entity,
+            id: crystal_id,
             position: at,
             show_bottom: false,
             time,
@@ -4799,6 +4926,67 @@ impl Game<'_> {
             motion: Vec3::ZERO,
             rotation: [0.0, 0.0],
         });
+        if self.lan.as_ref().is_some_and(|h| h.hub.recorder_active()) {
+            let cpos = [at.x, at.y, at.z];
+            let placer_conn = self.lan_acting;
+            let (host_uuid, host_entity) = self.recorded_host();
+            if let Some(host) = self.lan.as_mut() {
+                let (placer_uuid, placer_entity, placer_part) = placer_conn
+                    .and_then(|conn| host.hub.guest(conn))
+                    .map(|g| {
+                        (
+                            Some(g.uuid),
+                            Some(g.entity_id),
+                            Some(horizon_client::lan::prediction::window::Participant {
+                                uuid: g.uuid,
+                                name: g.name.clone(),
+                                entity_id: g.entity_id,
+                            }),
+                        )
+                    })
+                    .unwrap_or((None, None, None));
+                let (placer_uuid, placer_entity) = if placer_conn.is_none() {
+                    (host_uuid, host_entity)
+                } else {
+                    (placer_uuid, placer_entity)
+                };
+                let dim = host.hub.config.dimension.clone();
+                let targets: Vec<u32> = host
+                    .hub
+                    .guests
+                    .iter()
+                    .filter(|g| {
+                        Some(g.conn) == placer_conn
+                            || (g.placed && !g.spectator() && g.dimension == dim && {
+                                let dx = g.position[0] - cpos[0];
+                                let dy = g.position[1] - cpos[1];
+                                let dz = g.position[2] - cpos[2];
+                                dx * dx + dy * dy + dz * dz <= 24.0 * 24.0
+                            })
+                    })
+                    .map(|g| g.conn)
+                    .collect();
+                for conn in targets {
+                    let other = if Some(conn) == placer_conn {
+                        None
+                    } else {
+                        placer_part.clone()
+                    };
+                    host.hub.record_combat_event(
+                        conn,
+                        horizon_client::lan::prediction::window::CombatEventKind::CrystalPlace {
+                            crystal_id,
+                            pos: cpos,
+                            support: hit.pos,
+                            placer_uuid,
+                            placer_entity,
+                        },
+                        Some(hit.pos),
+                        other,
+                    );
+                }
+            }
+        }
         // EndCrystalItem.useOn: ENTITY_PLACE at the block above, by the player.
         self.post_block_game_event("minecraft:entity_place", above, self.sculk_actor(), None);
         self.world.mark_dirty((above[0] >> 4, above[2] >> 4));

@@ -9,7 +9,7 @@ use horizon_anticheat::{Check, CircuitBreaker, Config, FlagContext, GraceReason,
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_core::nbt::{JavaString, Tag};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     io::Write,
     path::Path,
     sync::{
@@ -31,8 +31,31 @@ const MSPT_WINDOW: usize = 20;
 /// Bounded capacity for the async flag-log channel.
 const LOG_CHANNEL_CAP: usize = 4096;
 
+/// Whether a flag may issue a teleport setback to the player.
+enum Setback {
+    /// Normal flag: send the player back to `back` (or their current position when `None`).
+    Allow(Option<([f64; 3], Option<super::prediction::MoveBoundary>)>),
+    /// Never issue a teleport setback (e.g. overdue unanswered pings into a stalled downlink).
+    Skip,
+}
+
+/// Flags kept this long for `/anticheat top`.
+const RECENT_KEEP: Duration = Duration::from_secs(60 * 60);
+/// At most this many flags are kept; the oldest go first.
+const RECENT_CAP: usize = 4096;
+
+/// What `/anticheat` reads and sets, shared with the anticheats of the resident regions.
+#[derive(Default)]
+struct FlagBook {
+    /// Moderators who turned their chat alerts off (`/anticheat alerts off`) until the server stops.
+    muted: HashSet<u128>,
+    /// Every logged flag, oldest first: when, the player, the check and its level.
+    recent: VecDeque<(Instant, String, &'static str, f32)>,
+}
+
 pub struct Anticheat {
     pub config: Config,
+    book: Arc<Mutex<FlagBook>>,
     /// The thread writing `log`, started at the first flag: the tick only hands it the lines.
     /// Shared with the anticheats of the server's resident regions ([`Anticheat::for_region`]).
     log: Arc<Mutex<Option<LogWriter>>>,
@@ -42,6 +65,8 @@ pub struct Anticheat {
     lag_credits: Arc<Mutex<HashMap<u128, (LagCredit, u64)>>>,
     /// When the previous server tick started, for the timer's balance and wall-clock VL decay.
     pub(super) last_tick: Option<Instant>,
+    #[cfg(any(test, feature = "test-anticheat-clock"))]
+    pub(super) test_now_ms: Option<f64>,
     /// Monotonic wall-clock time in milliseconds since this hub's anticheat started.
     clock_ms: f64,
     /// Most recently recorded server tick execution duration in milliseconds.
@@ -111,10 +136,13 @@ impl Anticheat {
         Self {
             recorder,
             config,
+            book: Arc::default(),
             log: Arc::default(),
             dropped_logs: Arc::default(),
             lag_credits: Arc::default(),
             last_tick: None,
+            #[cfg(any(test, feature = "test-anticheat-clock"))]
+            test_now_ms: None,
             clock_ms: 0.0,
             last_tick_ms: 0.0,
             ticks: 0,
@@ -135,11 +163,14 @@ impl Anticheat {
     pub fn for_region(&self) -> Self {
         Self {
             config: self.config.clone(),
+            book: Arc::clone(&self.book),
             log: Arc::clone(&self.log),
             dropped_logs: Arc::clone(&self.dropped_logs),
             tick_rate: self.tick_rate,
             lag_credits: Arc::clone(&self.lag_credits),
             last_tick: None,
+            #[cfg(any(test, feature = "test-anticheat-clock"))]
+            test_now_ms: self.test_now_ms,
             clock_ms: self.clock_ms,
             last_tick_ms: 0.0,
             ticks: 0,
@@ -156,14 +187,90 @@ impl Anticheat {
         }
     }
 
+    fn book(&self) -> std::sync::MutexGuard<'_, FlagBook> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn record_flag(&self, name: &str, check: &'static str, vl: f32) {
+        let now = Instant::now();
+        let mut book = self.book();
+        while book.recent.len() >= RECENT_CAP
+            || book
+                .recent
+                .front()
+                .is_some_and(|f| now.duration_since(f.0) > RECENT_KEEP)
+        {
+            book.recent.pop_front();
+        }
+        book.recent.push_back((now, name.to_owned(), check, vl));
+    }
+
+    /// Whether `uuid` gets the chat alerts (every moderator does until they turn them off).
+    pub fn alerts_on_for(&self, uuid: u128) -> bool {
+        !self.book().muted.contains(&uuid)
+    }
+
+    pub fn set_alerts_for(&self, uuid: u128, on: bool) {
+        let mut book = self.book();
+        if on {
+            book.muted.remove(&uuid);
+        } else {
+            book.muted.insert(uuid);
+        }
+    }
+
+    /// The players with the most flags in the last `window`, most first: one line each, with the
+    /// checks they failed and their highest level.
+    pub fn top_flags(&self, window: Duration, limit: usize) -> Vec<String> {
+        let now = Instant::now();
+        let book = self.book();
+        // (flags, highest level, flags per check in order of first failure)
+        let mut by_player: HashMap<&str, (u32, f32, Vec<(&str, u32)>)> = HashMap::new();
+        for (at, name, check, vl) in &book.recent {
+            if now.duration_since(*at) > window {
+                continue;
+            }
+            let entry = by_player.entry(name).or_default();
+            entry.0 += 1;
+            entry.1 = entry.1.max(*vl);
+            match entry.2.iter_mut().find(|(c, _)| c == check) {
+                Some((_, n)) => *n += 1,
+                None => entry.2.push((check, 1)),
+            }
+        }
+        let mut ranked: Vec<_> = by_player.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|(name, (flags, vl, checks))| {
+                let checks: Vec<String> = checks.iter().map(|(c, n)| format!("{c} x{n}")).collect();
+                format!(
+                    "{name}: {flags} flags, max VL {vl:.1} ({})",
+                    checks.join(", ")
+                )
+            })
+            .collect()
+    }
+
     /// Monotonic wall-clock time (ms) for VL decay and restriction expiration.
     /// Falls back to `ticks * 50.0` in tests that call `flag()` without `anticheat_tick()`.
     pub(super) fn now_ms(&self, hub_ticks: u64) -> f64 {
+        #[cfg(any(test, feature = "test-anticheat-clock"))]
+        if let Some(now) = self.test_now_ms {
+            return now;
+        }
         if self.clock_ms > 0.0 {
             self.clock_ms
         } else {
             hub_ticks as f64 * 50.0
         }
+    }
+
+    /// Supply the elapsed time used by flags and violation-level reads in a test fixture.
+    #[cfg(any(test, feature = "test-anticheat-clock"))]
+    pub fn set_test_clock_ms(&mut self, now: f64) {
+        self.test_now_ms = Some(now);
     }
 
     /// Records the execution duration of a completed server or region tick.
@@ -365,9 +472,31 @@ fn alert_component(name: &str, check: &str, vl: f32, outcome: &str, hover: &str)
 }
 
 impl Hub {
+    /// The permission level that may use `/anticheat`, when the anticheat is on.
+    pub fn anticheat_command_level(&self) -> Option<u8> {
+        self.anticheat
+            .as_ref()
+            .map(|ac| ac.config.alert_level.max(1))
+    }
+
     /// Turn the anticheat on with these settings, or off (`config.enabled` false).
     pub fn set_anticheat(&mut self, config: Config) {
+        // Guest state outlives a settings reload: the elapsed clock it was stamped on carries over.
+        let clock = self.anticheat.as_ref().map(|ac| {
+            (
+                ac.clock_ms,
+                #[cfg(any(test, feature = "test-anticheat-clock"))]
+                ac.test_now_ms,
+            )
+        });
         self.anticheat = config.enabled.then(|| Box::new(Anticheat::new(config)));
+        if let (Some(ac), Some(clock)) = (self.anticheat.as_mut(), clock) {
+            ac.clock_ms = clock.0;
+            #[cfg(any(test, feature = "test-anticheat-clock"))]
+            {
+                ac.test_now_ms = clock.1;
+            }
+        }
     }
 
     /// The start of a server tick (or of a resident region's): updates wall-clock time and
@@ -497,8 +626,22 @@ impl Hub {
             });
             if runs_pred && let Some(pings) = overdue {
                 let detail = format!("left the server's last {pings} pings unanswered");
+                // Never issue a teleport setback into an already-stalled downlink:
+                // Record::tick_end already bounds unseen history at UNANSWERED ticks,
+                // so logging/alerting without a setback avoids trapping lagging players
+                // in `awaiting_teleport`.
                 if !ac.config.prediction.log_only_unanswered {
-                    self.flag(i, Check::Prediction, 5.0, &detail, events);
+                    self.flag_with_obs(
+                        i,
+                        Check::Prediction,
+                        5.0,
+                        &detail,
+                        pings as f64,
+                        super::prediction::record::UNANSWERED as f64,
+                        None,
+                        events,
+                        Setback::Skip,
+                    );
                 } else if let Some(ac) = self.anticheat.as_deref_mut() {
                     let guest = &self.guests[i];
                     ac.write_log(&format!(
@@ -540,7 +683,7 @@ impl Hub {
                 eff_tol,
                 Some(horizon_anticheat::SignalKind::TimerPace),
                 events,
-                None,
+                Setback::Allow(None),
             );
         }
     }
@@ -599,7 +742,7 @@ impl Hub {
                         foul.allowed,
                         Some(horizon_anticheat::SignalKind::ReachDistance),
                         events,
-                        None,
+                        Setback::Allow(None),
                     ) {
                         return true;
                     }
@@ -668,7 +811,7 @@ impl Hub {
             exp,
             Some(sig),
             events,
-            None,
+            Setback::Allow(None),
         )
     }
 
@@ -895,7 +1038,7 @@ impl Hub {
             exp,
             None,
             events,
-            None,
+            Setback::Allow(None),
         );
     }
 
@@ -1082,7 +1225,7 @@ impl Hub {
             0.0,
             sig,
             events,
-            None,
+            Setback::Allow(None),
         )
     }
 
@@ -1130,7 +1273,7 @@ impl Hub {
                     .map_or(0.25, |ac| ac.config.blatant.speed),
                 Some(horizon_anticheat::SignalKind::BlatantSpeed),
                 &mut events,
-                Some((over.gross_from.unwrap_or(agreed), blatant_boundary)),
+                Setback::Allow(Some((over.gross_from.unwrap_or(agreed), blatant_boundary))),
             );
             self.blatant_shadow(i, over.gross, over.gross_weight);
         }
@@ -1156,7 +1299,7 @@ impl Hub {
                 exp,
                 Some(horizon_anticheat::SignalKind::MovementReplay),
                 &mut events,
-                Some((agreed, None)),
+                Setback::Allow(Some((agreed, None))),
             );
         }
         events
@@ -1164,16 +1307,17 @@ impl Hub {
 
     /// Blatant's shadow score ([`horizon_anticheat::shadow`]).
     pub(super) fn blatant_shadow(&mut self, i: usize, ticks: u32, weight: f32) {
-        let now = self.ticks;
+        let ticks_now = self.ticks;
         let Some(ac) = self.anticheat.as_deref_mut() else {
             return;
         };
         if !self.guests[i].left_reason.is_empty() {
             return;
         }
+        let now = ac.now_ms(ticks_now);
         let config = &ac.config.blatant;
         let Some((would, name)) = self.guests.update(i, |g| {
-            let would = g.anticheat.shadow.add(config, ticks, weight, now);
+            let would = g.anticheat.shadow.add_at(config, ticks, weight, now);
             would.map(|would| (would, g.name.clone()))
         }) else {
             return;
@@ -1202,8 +1346,12 @@ impl Hub {
         expected: f64,
         signal: Option<horizon_anticheat::SignalKind>,
         events: &mut Vec<HostEvent>,
-        back: Option<([f64; 3], Option<super::prediction::MoveBoundary>)>,
+        setback: Setback,
     ) -> bool {
+        let (allow_setback, back) = match setback {
+            Setback::Allow(back) => (true, back),
+            Setback::Skip => (false, None),
+        };
         let ticks = self.ticks;
         let Some(ac) = self.anticheat.as_deref_mut() else {
             return false;
@@ -1262,12 +1410,15 @@ impl Hub {
             events.push(HostEvent::Warn(format!("[Anticheat] {msg}")));
         }
         let is_lagging = ac.is_lagging();
-        let lag_suppressed = v.restrict && is_lagging;
+        let lag_suppressed = v.restrict && allow_setback && is_lagging;
         let kick_lag_suppressed = v.kick && is_lagging;
         // A packet foul is log-only: it never restricts or sets the player back.
-        let restricted = v.restrict && !lag_suppressed && check != Check::Packets;
+        let restricted = v.restrict && allow_setback && !lag_suppressed && check != Check::Packets;
         let kicked = v.kick && !kick_lag_suppressed;
         let kick_reason = kicked.then(|| ac.config.punishment.kick_reason.clone());
+        let sends_setback = restricted
+            && !matches!(check, Check::Combat | Check::Ground)
+            && self.guests[i].awaiting_teleport.is_none();
         if let Some(recorder) = ac.recorder.as_deref_mut() {
             let conn = self.guests[i].conn;
             recorder.flag(
@@ -1301,7 +1452,7 @@ impl Hub {
             ", attacks restricted"
         } else if restricted && check == Check::Ground {
             ", claim dropped"
-        } else if restricted {
+        } else if sends_setback {
             ", sent back"
         } else {
             ""
@@ -1313,9 +1464,11 @@ impl Hub {
         };
         let log_line = format!("{name} failed {} ({ctx}): {detail}{action}", check.name());
         ac.write_log(&format!("{log_line} {}", client_context(&self.guests[i])));
+        ac.record_flag(&name, check.name(), v.vl);
 
         let send_alerts = ac.config.alerts;
         let alert_level = ac.config.alert_level;
+        let muted = ac.book().muted.clone();
         if v.alert {
             let mod_summary = format!(
                 "{name} failed {} (VL {:.1}, {}, conf {:.0}%, ping {}ms): {detail}{action}",
@@ -1338,15 +1491,20 @@ impl Hub {
                 let content = alert_component(&name, check.name(), v.vl, outcome, &hover);
                 self.system_message_to_guests(
                     content,
-                    |o| o.participates_online() && o.permission >= alert_level,
-                    |e| e.permission >= alert_level && e.chat_visibility != 2,
+                    |o| {
+                        o.participates_online()
+                            && o.permission >= alert_level
+                            && !muted.contains(&o.uuid)
+                    },
+                    |e| {
+                        e.permission >= alert_level
+                            && e.chat_visibility != 2
+                            && !muted.contains(&e.uuid)
+                    },
                 );
             }
         }
-        if restricted
-            && !matches!(check, Check::Combat | Check::Ground | Check::Packets)
-            && self.guests[i].awaiting_teleport.is_none()
-        {
+        if sends_setback {
             if check == Check::Blatant
                 && let Some((back, boundary)) = back
             {
@@ -1595,6 +1753,28 @@ mod tests {
                 if msg.contains("[Anticheat]") && msg.contains("conf") && msg.contains("ping")
         )));
         drop(op_rx);
+    }
+
+    #[test]
+    fn top_flags_counts_each_players_flags_and_alerts_can_be_muted() {
+        let ac = Anticheat::new(Config::default());
+        ac.record_flag("Steve", "timer", 3.0);
+        ac.record_flag("Steve", "timer", 5.5);
+        ac.record_flag("Alex", "combat", 9.0);
+        ac.record_flag("Steve", "ground", 1.0);
+        assert_eq!(
+            ac.top_flags(Duration::from_secs(900), 10),
+            [
+                "Steve: 3 flags, max VL 5.5 (timer x2, ground x1)",
+                "Alex: 1 flags, max VL 9.0 (combat x1)",
+            ]
+        );
+        assert_eq!(ac.top_flags(Duration::from_secs(900), 1).len(), 1);
+        assert!(ac.alerts_on_for(7));
+        ac.set_alerts_for(7, false);
+        assert!(!ac.alerts_on_for(7));
+        ac.set_alerts_for(7, true);
+        assert!(ac.alerts_on_for(7));
     }
 
     #[test]

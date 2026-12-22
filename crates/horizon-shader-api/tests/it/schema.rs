@@ -1135,6 +1135,33 @@ fn the_entity_surface_key_is_read() {
     assert!(surface("surface = true\n"));
 }
 
+/// `[material] translucent_surface`: off unless the material stage sets it, and a key of
+/// [material] alone, as `surface_material` and `surface_albedo` are.
+#[test]
+fn the_translucent_surface_key_is_read_in_material_only() {
+    let surface = |keys: &str| {
+        let text = format!("{SMALLEST}[material]\nfile = \"m.wgsl\"\n{keys}");
+        Manifest::parse(&text).unwrap().translucent_surface
+    };
+    assert!(!Manifest::parse(SMALLEST).unwrap().translucent_surface);
+    assert!(!surface(""));
+    assert!(!surface("translucent_surface = false\n"));
+    assert!(surface("translucent_surface = true\n"));
+    for stage in [
+        "[entity]\nfile = \"e.wgsl\"\n",
+        "[tonemap]\nfile = \"t.wgsl\"\n",
+        "[[post]]\nfile = \"b.wgsl\"\n",
+        "[sky]\nfile = \"s.wgsl\"\n",
+    ] {
+        let text = format!("{SMALLEST}{stage}translucent_surface = true\n");
+        let error = Manifest::parse(&text).unwrap_err().to_string();
+        assert!(
+            error.contains("are keys of [material] only"),
+            "{stage}: {error}"
+        );
+    }
+}
+
 /// `[entity] hand`: overlay unless the entity stage sets scene; refused elsewhere or unknown.
 #[test]
 fn the_entity_hand_key_is_read_and_checked() {
@@ -1461,19 +1488,19 @@ file = \"s.wgsl\"
     assert!(why.contains("a [material] or an [entity]"), "{why}");
 }
 
-/// A pack may declare 128 options: a ray-traced pack with pages for its water, clouds, sky,
-/// lights and materials declares about 80. The sample declares 5.
+/// A pack may declare 1024 options: a port of a full Iris ray-traced pack offers about 810. The
+/// sample declares 5.
 #[test]
-fn a_pack_declares_up_to_128_options() {
+fn a_pack_declares_up_to_1024_options() {
     let with = |extra: usize| {
         let options: String = (0..extra)
             .map(|i| format!("[[options]]\nid = \"o{i}\"\nname = \"O{i}\"\ntype = \"bool\"\ndefault = false\n"))
             .collect();
         format!("{}{options}", sample_text())
     };
-    let m = Manifest::parse(&with(123)).unwrap();
-    assert_eq!(m.options.len(), 128);
-    assert!(refused(&with(124)).contains("129 options; a pack may declare 128"));
+    let m = Manifest::parse(&with(1019)).unwrap();
+    assert_eq!(m.options.len(), 1024);
+    assert!(refused(&with(1020)).contains("1025 options; a pack may declare 1024"));
 }
 
 /// A `w`×`h` RGBA PNG, texel i being `[i, 0, 0, 255]`.

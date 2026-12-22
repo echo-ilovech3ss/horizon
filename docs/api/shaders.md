@@ -176,8 +176,9 @@ so a parallax effect fades out where the geometry took over.
 
 An option's `override` has the type of its kind: `bool`, `f32`, `i32`, or `u32` for a choice (the index of the
 value). The pack holds only the manifest, the `.wgsl` files it names (each used, UTF-8, 256 KiB at most),
-`README.md`, `LICENSE` (`.md`, `.txt`) and `icon.png`, under plain paths, 8 MiB in all. A `.hshader` is built
-the same way every time (files in path order, fixed dates), so a pack's SHA-256 depends only on its files.
+`README.md`, `LICENSE` (`.md`, `.txt`) and `icon.png`, under plain paths, 8 MiB in all, and the `.bin` files its
+`[[resource]]` entries name, 64 MiB more. A `.hshader` is built the same way every time (files in path order,
+fixed dates), so a pack's SHA-256 depends only on its files.
 
 Native selections are saved as `horizon:<id>`; option values live in
 `shaderpacks/.horizon-options/<id>.txt`. Updates and file renames keep both. Existing filename
@@ -273,6 +274,7 @@ coverage = "engine"        # optional: engine (default) or pack, when the materi
 translucent_coverage = "engine"  # optional: engine or pack, for translucent terrain only; the default is coverage's value
 surface_material = true    # optional, default false: `set_surface` packs smoothness, reflectance, porosity, emission, data and the id into the surface target, and the stage gets `set_surface_material`
 surface_albedo = true      # optional, default false: terrain (and, under `[entity] surface`, entities) writes the albedo/light/ao target the post's `albedo_at` reads; terrain draws single-sampled
+translucent_surface = true # optional, default false: the frontmost translucent terrain (water, glass, ice) also writes a surface layer, which post and compute passes read through `translucent_surface_at`
 
 [entity]                   # optional: the colour of entities, block entities, items and particles
 file = "entity.wgsl"
@@ -342,6 +344,22 @@ An overlay showing what each pass draws (F3 already shows what each costs).
 ## Changelog
 
 - 2026-12-21: API 0.2 (addition, experimental): `[material] translucent_coverage`.
+- 2026-12-21: API 0.2 (addition, experimental): `[material] translucent_surface = true` (off by default) adds a
+  surface layer for the frontmost translucent terrain (water, stained glass, ice): the material's translucent
+  fragments also store their `set_surface` values and depth, laid out as the solid terrain's are. Post and compute
+  passes read it through `translucent_surface_at(texel)` (`scene_translucent_surface`, binding 84), `present` where
+  translucent terrain is the frontmost thing in `scene_depth`, which then holds its depth. So a post pass can light
+  and denoise water and glass once, where the material pays for every overlapping layer. A device without
+  independent blending refuses a pack that sets the key; a pack without it is built as before (#25549).
+- 2026-12-20: API 0.2 (change, experimental; an older 0.2 build refuses a pack past 128 options): a pack may declare
+  1024 options (was 128), room for a port of a full Iris ray-traced pack, whose camera and lens presets, colour
+  grading and cloud styles take about 810 (#25547). Every pack that passed still passes, unchanged; the 32 option
+  pages of up to 64 items each still bound what the menu lists.
+- 2026-12-20: API 0.2 (addition, experimental; an older 0.2 build refuses the key): a `[[resource]]` buffer may name
+  a `file`, a `.bin` path in the pack of exactly `buffer` bytes, raw and little-endian as WGSL reads them. The buffer
+  holds it when it is made and again whenever its `keep` clears it, in place of zeros, so a pack ships a noise volume,
+  a star catalogue or a lookup table instead of generating it. A pack's `.bin` files may take 64 MiB together,
+  besides the 8 MiB of the rest (#25550).
 - 2026-12-20: API 0.2 (addition, experimental; an older 0.2 build refuses a pack that uses it): a kept buffer's
   `element` may be `"atomic<f32>"`, for light splatted by many invocations at once (#25315). A compute pass that writes
   such a buffer `x` gets `x_add(i, value)`, `x_load(i)` and `x_store(i, value)` in place of the array, and a stage that

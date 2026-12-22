@@ -152,6 +152,8 @@ impl Game<'_> {
                     r.attachments.clear();
                     r.general_entities.clear();
                     r.viewed.clear();
+                    r.inventory_extra_slots.clear();
+                    r.inventory_extra_geometry_rev = r.inventory_extra_geometry_rev.wrapping_add(1);
                     // A new ClientPacketListener owns a fresh clock manager.
                     r.clocks.clear();
                     r.clock_game_time = 0;
@@ -1281,9 +1283,10 @@ impl Game<'_> {
             // jolts the walk animation and restarts the hurt flash, and the
             // hurt player's own client plays its hurt sound (`Player.getHurtSound`:
             // the damage type's effects) at `getSoundVolume` and
-            // `Player.getVoicePitch`, which is 1.0 for every player. The
-            // server's sound packet reaches every other player around, never
-            // this one (arismoko/horizon#4149), and that copy is played at 1.0.
+            // `(random.nextFloat() - random.nextFloat()) * 0.2F + 1.0F` from
+            // the entity's own random, not `getVoicePitch`. The server's sound
+            // packet reaches every other player around, never this one (#4149),
+            // and that copy is played at `getVoicePitch`, 1.0.
             // This player's own hurt tilt and flash come from the server too
             // (sent to the player itself): its own moves never hurt it.
             C::DamageEvent(p) => {
@@ -1309,8 +1312,9 @@ impl Game<'_> {
                         .note_hit(cause.unwrap_or_else(|| "unknown".into()), by);
                     if let Some(pl) = self.player.as_mut() {
                         pl.health.animate_hurt();
+                        // handleDamageEvent's own random: the player's, not the level's.
+                        let pitch = horizon_client::health::sound_pitch(&mut pl.random);
                         let sound = self.remote_hurt_sound(p.source_type);
-                        let pitch = player_voice_pitch();
                         self.play_client_player_sound(sound, 1.0, pitch);
                     }
                 } else if let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32) {
@@ -1478,14 +1482,16 @@ impl Game<'_> {
                     m.health = 0.0;
                 }
                 // LivingEntity.handleEntityEvent 3 on this player: its death
-                // sound, which Player.playSound plays for this client alone
-                // (the server's goes to everyone else).
+                // sound at `(nextFloat() - nextFloat()) * 0.2F + 1.0F` from
+                // the entity's own random, on this client alone (the server's
+                // `makeSound` copy goes to everyone else).
                 if p.event == 3
                     && self.remote.as_ref().is_some_and(|r| r.entity_id == p.id)
-                    && self.player.is_some()
+                    && let Some(pl) = self.player.as_mut()
                 {
                     let sound = "minecraft:entity.player.death";
-                    let pitch = player_voice_pitch();
+                    // handleEntityEvent 3's own random: the player's, not the level's.
+                    let pitch = horizon_client::health::sound_pitch(&mut pl.random);
                     self.play_client_player_sound(sound, 1.0, pitch);
                 }
                 // The events that start a mob's animation (the warden's).
@@ -1957,16 +1963,17 @@ impl Game<'_> {
                 if !p.overlay && self.hides_matched_name(&text) {
                     return Ok(());
                 }
-                if !self.chat_received(true, p.overlay, 0, None, None, &mut text) {
+                let Some(narration) = self.chat_received(true, p.overlay, 0, None, None, &mut text)
+                else {
                     return Ok(());
-                }
+                };
                 if p.overlay {
-                    self.say_system_queued(&text);
+                    self.say_system_queued(&narration);
                     self.titles.set_overlay(text, false);
                 } else if self.add_chat_line(text.clone(), horizon_client::chat::ChatSource::Server)
                 {
                     // handleSystemMessage: said once the chat takes it.
-                    self.say_system_chat_queued(&text);
+                    self.say_system_chat_queued(&narration);
                 }
             }
             C::PlayerChat(p) => {
@@ -2070,7 +2077,8 @@ impl Game<'_> {
                     }
                     return Ok(());
                 };
-                let listened = mod_api::__private::listened(mod_api::HookId::ClientChatReceived);
+                let listened = mod_api::__private::listened(mod_api::HookId::ClientChatReceived)
+                    || mod_api::__private::listened(mod_api::HookId::ClientChatReceiveGame);
                 let player =
                     listened.then(|| chat_received::player_chat_info(&p, signature.is_some()));
                 self.handle_player_chat(QueuedChat {
@@ -2286,20 +2294,12 @@ impl Game<'_> {
                     r.simulation_distance = p.distance;
                 }
             }
-            C::SetChunkCacheRadius(p) => {
-                self.streaming.radius = self.streaming_render_distance(Some(p.distance));
-                if let Some(r) = self.remote.as_mut() {
-                    r.view_distance = p.distance;
-                    let center = r.chunk_center;
-                    // ClientChunkCache.updateViewRadius: a new storage of that size.
-                    self.drop_remote_chunks_out_of_range(center, p.distance);
-                }
-            }
+            C::SetChunkCacheRadius(p) => self.set_remote_chunk_cache_radius_body(p.distance),
             C::SetChunkCacheCenter(p) => {
                 if let Some(r) = self.remote.as_mut() {
+                    // ClientChunkCache.updateViewCenter: moving the view centre only
+                    // shifts Storage's range window without dropping cached columns.
                     r.chunk_center = (p.x, p.z);
-                    let distance = r.view_distance;
-                    self.drop_remote_chunks_out_of_range((p.x, p.z), distance);
                 }
             }
             C::BlockEntityData(p) => self.remote_block_entity_packet(p),

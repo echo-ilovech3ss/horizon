@@ -571,6 +571,10 @@ impl Game<'_> {
                         Some((old_off, old_main)) => (old_off.as_ref(), old_main.as_ref()),
                         None => (main.as_ref(), offhand.as_ref()),
                     };
+                    host.hub.record_guest_equip(
+                        conn,
+                        horizon_client::lan::prediction::window::EquipSwapCause::SwapOffhand,
+                    );
                     self.as_guest(conn, |g| {
                         g.player_on_equip("offhand", old_off, offhand.as_ref());
                         g.player_on_equip("mainhand", old_main, main.as_ref());
@@ -856,6 +860,12 @@ impl Game<'_> {
                     _ => None,
                 };
                 if let Some(equipment) = equipment {
+                    if let Some(host) = self.lan.as_mut() {
+                        host.hub.record_guest_equip(
+                            conn,
+                            horizon_client::lan::prediction::window::EquipSwapCause::CreativeSlot,
+                        );
+                    }
                     self.as_guest(conn, |g| {
                         g.player_on_equip(equipment, old.as_ref(), item.as_ref());
                     });
@@ -983,6 +993,12 @@ impl Game<'_> {
                     || self.lan_lectern_click(conn, &p)
                     || self.lan_mount_click(conn, &p)
                 {
+                    if let Some(host) = self.lan.as_mut() {
+                        host.hub.record_guest_equip(
+                            conn,
+                            horizon_client::lan::prediction::window::EquipSwapCause::ContainerClick,
+                        );
+                    }
                     return;
                 }
                 let Some(host) = self.lan.as_mut() else {
@@ -1019,6 +1035,12 @@ impl Game<'_> {
                     }
                 } else {
                     self.drop_guest_items_reporting(gi, drops, true, |_, _| {});
+                }
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.record_guest_equip(
+                        conn,
+                        horizon_client::lan::prediction::window::EquipSwapCause::ContainerClick,
+                    );
                 }
             }
             S::ContainerClose(p) => {
@@ -1058,6 +1080,9 @@ impl Game<'_> {
                 }
             }
             S::ChatCommand(c) => self.guest_chat_command(conn, &c.command),
+            S::CustomPayload(p) if p.channel == horizon_protocol::menu_extra::CHANNEL => {
+                self.inventory_extra_slot_pickup(conn, &p.data);
+            }
             S::CustomPayload(p) if p.channel == horizon_protocol::quiet::CHANNEL => {
                 self.guest_quiet_commands(conn, &p.data)
             }

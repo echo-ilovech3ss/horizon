@@ -223,9 +223,9 @@ impl Primaries {
 /// copy), which takes about 32. Nothing bounds what they cost: `budget.gpu_ms` is metadata a
 /// pack declares, only its range is checked; the post target memory bounds their outputs.
 pub const MAX_POST_PASSES: usize = 40;
-/// Options a pack may declare: a ray-traced pack with pages for water, clouds, sky, lights and
-/// materials declares about 80.
-pub const MAX_OPTIONS: usize = 128;
+/// Options a pack may declare: a port of a full Iris ray-traced pack (camera and lens presets,
+/// colour grading, cloud styles) offers about 810; the pages still bound what one screen lists.
+pub const MAX_OPTIONS: usize = 1024;
 /// Settings pages a pack may declare, and the items one page may hold.
 pub const MAX_PAGES: usize = 32;
 pub const MAX_PAGE_ITEMS: usize = 64;
@@ -307,6 +307,10 @@ pub struct Manifest {
     /// 0.2, `[material] surface_albedo`: solid terrain, and under `[entity] surface` the entity
     /// stage, writes the albedo target the post and compute passes read through `albedo_at`.
     pub surface_albedo: bool,
+    /// 0.2, `[material] translucent_surface`: the material stage's translucent terrain also
+    /// writes a surface target, which the post and compute passes read through
+    /// `translucent_surface_at` where it is the frontmost thing.
+    pub translucent_surface: bool,
     /// `[frame] fog`.
     pub fog: Fog,
     /// `[frame] jitter`.
@@ -723,6 +727,11 @@ pub struct Stage {
     /// `albedo_at` (false when absent), `Manifest::surface_albedo`.
     #[serde(default)]
     pub surface_albedo: Option<bool>,
+    /// 0.2, the material stage only: whether its translucent terrain (water, glass, ice) also
+    /// writes a surface target, which post and compute passes read through
+    /// `translucent_surface_at` (false when absent), `Manifest::translucent_surface`.
+    #[serde(default)]
+    pub translucent_surface: Option<bool>,
     /// The sky stage only: whether Minecraft's clouds still draw (true when absent); false for
     /// a pack whose sky draws its own, an option id while it is not 0, or `{ option, values }`
     /// when the option's value is in `values`.
@@ -969,6 +978,7 @@ pub(crate) fn taken(
     motion: bool,
     surface_material: bool,
     surface_albedo: bool,
+    translucent_surface: bool,
     hand_mask: bool,
 ) -> bool {
     // The post prelude's functions `[ray_tracing]` brings.
@@ -1013,6 +1023,8 @@ pub(crate) fn taken(
                 "scene_albedo",
             ]
             .contains(&name))
+        || (translucent_surface
+            && ["translucent_surface_at", "scene_translucent_surface"].contains(&name))
         || (hand_mask && name == "hand_mask")
         || naga::keywords::wgsl::RESERVED.contains(&name)
 }
@@ -1040,6 +1052,7 @@ fn check_post_targets(
     motion: bool,
     surface_material: bool,
     surface_albedo: bool,
+    translucent_surface: bool,
     hand_mask: bool,
     kept: &[crate::kept::Resource],
 ) -> Result<(), String> {
@@ -1082,6 +1095,7 @@ fn check_post_targets(
                 motion,
                 surface_material,
                 surface_albedo,
+                translucent_surface,
                 hand_mask,
             )
         {
@@ -1324,14 +1338,22 @@ impl Manifest {
             .chain(&raw.tonemap)
             .chain(&raw.entity)
             .chain(&raw.before_world)
-            .any(|s| s.surface_material.is_some() || s.surface_albedo.is_some())
+            .any(|s| {
+                s.surface_material.is_some()
+                    || s.surface_albedo.is_some()
+                    || s.translucent_surface.is_some()
+            })
         {
             return Err(err(
-                "`surface_material` and `surface_albedo` are keys of [material] only".into(),
+                "`surface_material`, `surface_albedo` and `translucent_surface` are keys of \
+                 [material] only"
+                    .into(),
             ));
         }
         let surface_material = raw.material.as_ref().and_then(|s| s.surface_material) == Some(true);
         let surface_albedo = raw.material.as_ref().and_then(|s| s.surface_albedo) == Some(true);
+        let translucent_surface =
+            raw.material.as_ref().and_then(|s| s.translucent_surface) == Some(true);
         if raw
             .material
             .iter()
@@ -1406,6 +1428,7 @@ impl Manifest {
             moving,
             surface_material,
             surface_albedo,
+            translucent_surface,
             hand_mask,
             resets,
         )
@@ -1421,6 +1444,7 @@ impl Manifest {
             moving,
             surface_material,
             surface_albedo,
+            translucent_surface,
             hand_mask,
             &kept.resources,
         )
@@ -1643,6 +1667,7 @@ impl Manifest {
                 raw.motion.is_some(),
                 surface_material,
                 surface_albedo,
+                translucent_surface,
                 hand_mask,
             );
             if !pack_identifier(&t.id)
@@ -2044,6 +2069,7 @@ impl Manifest {
             entity_maps,
             surface_material,
             surface_albedo,
+            translucent_surface,
             fog,
             jitter,
             options,

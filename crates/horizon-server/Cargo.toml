@@ -7,13 +7,13 @@ rust-version.workspace = true
 description = "Host a Horizon server: server.toml, the CLI and the supervisor that runs the game headless (docs/server.md)"
 
 [dependencies]
+horizon-chunk-codec = { path = "../horizon-chunk-codec", default-features = false }
+horizon-chunk-store = { path = "../horizon-chunk-store" }
 horizon-platform = { path = "../horizon-platform", features = ["server-files", "world", "mod-runtime-process", "protocol"] }
 # Shared server configuration and launch command used by the native-mod launcher.
 horizon-server-launch = { path = "../horizon-server-launch" }
 # `horizon-server mcp`: the Model Context Protocol, shared with horizon-ctl and the launcher.
 horizon-mcp = { path = "../horizon-mcp" }
-# server.toml's [anticheat], which the game reads: checked here before every start.
-horizon-anticheat = { path = "../horizon-anticheat" }
 # The log's local times, as the game prints them.
 chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
 # The control API's token and the panel's login codes and sessions: the OS's random generator (already in the
@@ -48,6 +48,9 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 
 [lints]
 workspace = true

@@ -74,8 +74,20 @@ alerts or temporary restrictions. Every flag records bounded structured context 
 `expected`, `temp_restriction_applied`). Temporary restrictions are suppressed during server lag
 (`MSPT > 40 ms` or post-stall grace).
 
+When one check flags many players at once, it is probably the check that is wrong. The circuit breaker
+(`[anticheat.circuit_breaker]`) then sets it to `log_only` for everyone for `cooldown_ms` (5 minutes) and warns the
+console: at `max_distinct_players` (5) flagged players within `window_ms` (30 seconds), or at `max_flags_in_window` (30)
+flags from three or more players, where each player counts for at most a third of those flags. One or two players
+flooding a check with flags never switch it off.
+
 In chat an alert is one short line, `[AC] Steve failed prediction (VL 12.4), sent back`; hover it for the severity,
 confidence, ping and what it saw.
+
+A moderator who finds the chat lines too many turns their own off with `/anticheat alerts off` (and back on with
+`/anticheat alerts on`; it lasts until the server stops, the flags still go to the log and the console). To see
+who flagged lately instead, `/anticheat top [minutes]` lists the players with the most flags in the last 15
+minutes (up to 60), each with their checks and highest level. Both need `alert_level` (at least 1); `alerts = false` in
+`server.toml` stops the chat lines for everyone.
 
 Every flag goes to `log`, with the time, the player, the check, its level, what it saw and what was done:
 
@@ -148,8 +160,15 @@ max_seconds = 120           # ...to at most this long
 sample_rate = 0.01          # share of player-minutes of clean play written too
 min_free_gb = 5             # no window written with less disk free
 max_mb_per_day = 500        # nor once the day's windows reach this
+max_total_mb = 0            # cap on all windows together; 0 (default) is none
 retention_days = 14         # older windows are deleted
+record_pvp_deaths = true    # also persist involved participants' windows on PvP deaths
 ```
+
+A `max_total_mb` above 0 deletes the oldest windows to stay under it, ones written before it was set
+included. It does so when the next window is written, so nothing goes while none is (too little
+disk free, say). With `alerts_only`, a PvP death opens no window; a window an alert opened still
+holds it.
 
 While it runs, each player's last turns of the replay are kept in memory (at most 8 MB a player, places and flags
 included; the flags at most 1 MB of it, and any over that are counted as "flags not kept"), with a

@@ -1011,7 +1011,7 @@ impl Mob {
     }
     /// `LivingEntity.getBlockSpeedFactor`: `Entity.getBlockSpeedFactor` at the mob's
     /// feet, lerped toward 1 by its `movement_efficiency` (Soul Speed's modifier).
-    fn block_speed_factor(&self, w: &MobWorld) -> f32 {
+    pub(crate) fn block_speed_factor(&self, w: &MobWorld) -> f32 {
         let factor = crate::motion::block_speed_factor_at(
             w.world,
             w.movement,
@@ -2378,10 +2378,14 @@ impl Mob {
     }
     /// `LivingEntity.getJumpPower(float multiplier)`
     pub fn jump_power_with(&self, w: &MobWorld, multiplier: f32) -> f32 {
-        let mut power = self.attrs.jump_strength as f32 * multiplier * self.block_jump_factor(w)
-            + self.jump_boost_power();
+        let mut power = self.jump_power_with_factor(multiplier, self.block_jump_factor(w));
         crate::motion::native_living_jump_power(w.loop_context, self.id, &self.kind.id, &mut power);
         power
+    }
+    /// `getJumpPower(multiplier)` with `Entity.getBlockJumpFactor` already read:
+    /// a caller that has no world around the mob reads 1.0, the factor of air.
+    pub fn jump_power_with_factor(&self, multiplier: f32, block_jump_factor: f32) -> f32 {
+        self.attrs.jump_strength as f32 * multiplier * block_jump_factor + self.jump_boost_power()
     }
     /// `LivingEntity.getJumpBoostPower`: amplifier + 1 times 0.1, or 0.0 without the effect.
     pub fn jump_boost_power(&self) -> f32 {
@@ -2858,6 +2862,7 @@ pub fn random_teleport(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::world::TestResources;
     /// `AgeableMob.isBaby` is `canBeABaby() && getAge() < 0`, and `Age` alone
     /// says nothing: the six ageable classes that override `canBeABaby` to
     /// false — `Frog`, `Parrot`, `ZombieNautilus`, `CamelHusk`, `Slime` and
@@ -3004,36 +3009,11 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
-        if !root.join("entity-types.json").exists()
-            || !root.join("movement-properties.nbt").exists()
-        {
+        let Some(resources) = TestResources::load(&root) else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let registry = assets.registry;
-        let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
-        let motion = crate::motion::MotionResources::load(&root, &assets).unwrap();
-        let data = super::super::MobData::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-            &facts,
-        );
-        let types = super::super::MobTypes::load(&root).unwrap();
-        let biomes = crate::biome::Biomes::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-        )
-        .unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let items = crate::items::Items::load(
-            &root,
-            registry,
-            &facts,
-            &horizon_world::loot::PackOverlay::NONE,
-            &defaults,
-        )
-        .unwrap();
-        let collision = std::sync::Arc::new(crate::collisions::load(&root, registry).unwrap());
-        let suffocation =
-            crate::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation).unwrap();
+        };
+        let registry = resources.assets.registry;
+        let types = &resources.types;
         let lid_openers = std::collections::HashMap::new();
         for (ground, bounces, health) in [
             ("minecraft:slime_block", true, 10.0),
@@ -3055,76 +3035,7 @@ mod tests {
                     world.set(x, 0, z, floor).unwrap();
                 }
             }
-            let w = MobWorld {
-                mob_maps: horizon_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
-                goal_host: None,
-                live_mobs: None,
-                teams: Default::default(),
-                professions: crate::mobs::villager::profession_table(),
-                loop_context: crate::test_resources::server_loop_context(),
-                behaviours: None,
-                block_registries: None,
-                enabled_features: None,
-                api_level: None,
-                world: &world,
-                registry,
-                facts: &facts,
-                fluid_tables: &motion.fluids,
-                attributes: &motion.attributes,
-                movement: &motion.blocks,
-                climbing: &motion.climbing,
-                collision: &collision,
-                suffocation: &suffocation,
-                data: &data,
-                player: None,
-                player_identity: None,
-                player_selection: None,
-                controlling_player_movement: None,
-                nearest_player: None,
-                others: &[],
-                dragon: None,
-                armor_stands: &[],
-                leash_boats: &[],
-                who_lookup: None,
-                foreign: None,
-                others_grid: None,
-                others_index: None,
-                passenger_objects: &[],
-                others_villagers: None,
-                village: None,
-                species_slots: None,
-                others_solid: None,
-                daylight: true,
-                monsters_burn: false,
-                entity_tags: None,
-                game_time: 1000,
-                day_time: 18000,
-                raining: false,
-                thundering: false,
-                level: horizon_core::LevelKey::OVERWORLD,
-                block_tags: &items.block_tags,
-                landing: &motion.landing,
-                biomes: &biomes,
-                universal_anger: false,
-                pvp: false,
-                mob_griefing: true,
-                mob_drops: true,
-                max_entity_cramming: 24,
-                difficulty: super::super::spawning::LocalDifficulty::new(2, 18000, 0, 0.0),
-                dimension_type: horizon_world::dimension_type::DimensionFacts::overworld(),
-                world_seed: 0,
-                sea_level: 63,
-                items: Some(&items),
-                lid_openers: &lid_openers,
-                mod_effects: None,
-                mob_hooks: None,
-                asks_animal_tame: false,
-                asks_living_destroy_block: false,
-                asks_baby_spawn: false,
-                asks_is_ladder: false,
-                border: None,
-                section_writer: None,
-            };
+            let w = resources.world(&world, &[], &lid_openers);
             let kind = std::sync::Arc::new(types.types["minecraft:pig"].clone());
             let mut m = Mob::new(1, kind, Vec3::new(0.5, 1.0, 0.5), 0.0);
             // Falling faster than gravity, so the landing is hard enough.
@@ -3160,31 +3071,9 @@ mod tests {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources"),
         );
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let registry = assets.registry;
-        let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
-        let motion = crate::motion::MotionResources::load(&root, &assets).unwrap();
-        let data = super::super::MobData::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-            &facts,
-        );
-        let types = super::super::MobTypes::load(&root).unwrap();
-        let biomes = crate::biome::Biomes::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-        )
-        .unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let items = crate::items::Items::load(
-            &root,
-            registry,
-            &facts,
-            &horizon_world::loot::PackOverlay::NONE,
-            &defaults,
-        )
-        .unwrap();
-        let collision = std::sync::Arc::new(crate::collisions::load(&root, registry).unwrap());
-        let suffocation =
-            crate::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation).unwrap();
+        let resources = TestResources::load(&root).expect("prepared resources");
+        let registry = resources.assets.registry;
+        let types = &resources.types;
         let lid_openers = std::collections::HashMap::new();
         for (ground, expected) in [("minecraft:slime_block", 1.0), ("minecraft:stone", 0.0)] {
             let air = registry.default_state("minecraft:air").unwrap();
@@ -3198,76 +3087,7 @@ mod tests {
             world
                 .set(1, 0, 0, registry.default_state("minecraft:stone").unwrap())
                 .unwrap();
-            let w = MobWorld {
-                mob_maps: horizon_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
-                goal_host: None,
-                live_mobs: None,
-                teams: Default::default(),
-                professions: crate::mobs::villager::profession_table(),
-                loop_context: crate::test_resources::server_loop_context(),
-                behaviours: None,
-                block_registries: None,
-                enabled_features: None,
-                api_level: None,
-                world: &world,
-                registry,
-                facts: &facts,
-                fluid_tables: &motion.fluids,
-                attributes: &motion.attributes,
-                movement: &motion.blocks,
-                climbing: &motion.climbing,
-                collision: &collision,
-                suffocation: &suffocation,
-                data: &data,
-                player: None,
-                player_identity: None,
-                player_selection: None,
-                controlling_player_movement: None,
-                nearest_player: None,
-                others: &[],
-                dragon: None,
-                armor_stands: &[],
-                leash_boats: &[],
-                who_lookup: None,
-                foreign: None,
-                others_grid: None,
-                others_index: None,
-                passenger_objects: &[],
-                others_villagers: None,
-                village: None,
-                species_slots: None,
-                others_solid: None,
-                daylight: true,
-                monsters_burn: false,
-                entity_tags: None,
-                game_time: 1000,
-                day_time: 18000,
-                raining: false,
-                thundering: false,
-                level: horizon_core::LevelKey::OVERWORLD,
-                block_tags: &items.block_tags,
-                landing: &motion.landing,
-                biomes: &biomes,
-                universal_anger: false,
-                pvp: false,
-                mob_griefing: true,
-                mob_drops: true,
-                max_entity_cramming: 24,
-                difficulty: super::super::spawning::LocalDifficulty::new(2, 18000, 0, 0.0),
-                dimension_type: horizon_world::dimension_type::DimensionFacts::overworld(),
-                world_seed: 0,
-                sea_level: 63,
-                items: Some(&items),
-                lid_openers: &lid_openers,
-                mod_effects: None,
-                mob_hooks: None,
-                asks_animal_tame: false,
-                asks_living_destroy_block: false,
-                asks_baby_spawn: false,
-                asks_is_ladder: false,
-                border: None,
-                section_writer: None,
-            };
+            let w = resources.world(&world, &[], &lid_openers);
             let kind = std::sync::Arc::new(types.types["minecraft:pig"].clone());
             let mut m = Mob::new(1, kind, Vec3::new(0.5, 1.0, 0.5), 0.0);
             m.position = Vec3::new(1.1, 1.0, 0.5);
@@ -3297,36 +3117,11 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
-        if !root.join("entity-types.json").exists()
-            || !root.join("movement-properties.nbt").exists()
-        {
+        let Some(resources) = TestResources::load(&root) else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let registry = assets.registry;
-        let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
-        let motion = crate::motion::MotionResources::load(&root, &assets).unwrap();
-        let data = super::super::MobData::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-            &facts,
-        );
-        let types = super::super::MobTypes::load(&root).unwrap();
-        let biomes = crate::biome::Biomes::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-        )
-        .unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let items = crate::items::Items::load(
-            &root,
-            registry,
-            &facts,
-            &horizon_world::loot::PackOverlay::NONE,
-            &defaults,
-        )
-        .unwrap();
-        let collision = std::sync::Arc::new(crate::collisions::load(&root, registry).unwrap());
-        let suffocation =
-            crate::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation).unwrap();
+        };
+        let registry = resources.assets.registry;
+        let types = &resources.types;
         let lid_openers = std::collections::HashMap::new();
         let air = registry.default_state("minecraft:air").unwrap();
         let water = registry.default_state("minecraft:water").unwrap();
@@ -3342,76 +3137,7 @@ mod tests {
                 }
             }
         }
-        let w = MobWorld {
-            mob_maps: horizon_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
-            goal_host: None,
-            live_mobs: None,
-            teams: Default::default(),
-            professions: crate::mobs::villager::profession_table(),
-            loop_context: crate::test_resources::server_loop_context(),
-            behaviours: None,
-            block_registries: None,
-            enabled_features: None,
-            api_level: None,
-            world: &world,
-            registry,
-            facts: &facts,
-            fluid_tables: &motion.fluids,
-            attributes: &motion.attributes,
-            movement: &motion.blocks,
-            climbing: &motion.climbing,
-            collision: &collision,
-            suffocation: &suffocation,
-            data: &data,
-            player: None,
-            player_identity: None,
-            player_selection: None,
-            controlling_player_movement: None,
-            nearest_player: None,
-            others: &[],
-            dragon: None,
-            armor_stands: &[],
-            leash_boats: &[],
-            who_lookup: None,
-            foreign: None,
-            others_grid: None,
-            others_index: None,
-            passenger_objects: &[],
-            others_villagers: None,
-            village: None,
-            species_slots: None,
-            others_solid: None,
-            daylight: true,
-            monsters_burn: false,
-            entity_tags: None,
-            game_time: 1000,
-            day_time: 18000,
-            raining: false,
-            thundering: false,
-            level: horizon_core::LevelKey::OVERWORLD,
-            block_tags: &items.block_tags,
-            landing: &motion.landing,
-            biomes: &biomes,
-            universal_anger: false,
-            pvp: false,
-            mob_griefing: true,
-            mob_drops: true,
-            max_entity_cramming: 24,
-            difficulty: super::super::spawning::LocalDifficulty::new(2, 18000, 0, 0.0),
-            dimension_type: horizon_world::dimension_type::DimensionFacts::overworld(),
-            world_seed: 0,
-            sea_level: 63,
-            items: Some(&items),
-            lid_openers: &lid_openers,
-            mod_effects: None,
-            mob_hooks: None,
-            asks_animal_tame: false,
-            asks_living_destroy_block: false,
-            asks_baby_spawn: false,
-            asks_is_ladder: false,
-            border: None,
-            section_writer: None,
-        };
+        let w = resources.world(&world, &[], &lid_openers);
         let kind = std::sync::Arc::new(types.types["minecraft:horse"].clone());
         let mut sank = 0.0;
         let mut floated = 0.0;
@@ -3446,36 +3172,11 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
-        if !root.join("entity-types.json").exists()
-            || !root.join("movement-properties.nbt").exists()
-        {
+        let Some(resources) = TestResources::load(&root) else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let registry = assets.registry;
-        let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
-        let motion = crate::motion::MotionResources::load(&root, &assets).unwrap();
-        let data = super::super::MobData::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            &facts,
-        );
-        let types = super::super::MobTypes::load(&root).unwrap();
-        let biomes = crate::biome::Biomes::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        )
-        .unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let items = crate::items::Items::load(
-            &root,
-            registry,
-            &facts,
-            &horizon_world::loot::PackOverlay::NONE,
-            &defaults,
-        )
-        .unwrap();
-        let collision = std::sync::Arc::new(crate::collisions::load(&root, registry).unwrap());
-        let suffocation =
-            crate::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation).unwrap();
+        };
+        let registry = resources.assets.registry;
+        let types = &resources.types;
         let lid_openers = std::collections::HashMap::new();
         let air = registry.default_state("minecraft:air").unwrap();
         let mut world = crate::world::World::new(air, 0);
@@ -3492,74 +3193,9 @@ mod tests {
         let mut landing = |below: &Mob| -> f64 {
             let others = [below.seen(None, &crate::items::Items::empty())];
             let w = MobWorld {
-                mob_maps: horizon_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
-                professions: crate::mobs::villager::profession_table(),
-                loop_context: crate::test_resources::server_loop_context(),
-                behaviours: None,
-                block_registries: None,
-                enabled_features: None,
-                api_level: None,
-                attributes: &motion.attributes,
-                player_identity: None,
-                player_selection: None,
-                mob_hooks: None,
-                goal_host: None,
-                live_mobs: None,
-                asks_animal_tame: false,
-                asks_living_destroy_block: false,
-                asks_baby_spawn: false,
-                asks_is_ladder: false,
-                teams: Default::default(),
-                world: &world,
-                registry,
-                facts: &facts,
-                fluid_tables: &motion.fluids,
-                movement: &motion.blocks,
-                climbing: &motion.climbing,
-                collision: &collision,
-                suffocation: &suffocation,
-                data: &data,
-                player: None,
-                controlling_player_movement: None,
-                nearest_player: None,
-                others: &others,
-                who_lookup: None,
-                foreign: None,
-                dragon: None,
-                armor_stands: &[],
-                leash_boats: &[],
-                others_grid: None,
-                others_index: None,
-                passenger_objects: &[],
-                others_villagers: None,
-                village: None,
-                species_slots: None,
-                others_solid: None,
-                daylight: true,
-                monsters_burn: false,
-                entity_tags: None,
-                game_time: 1000,
                 day_time: 6000,
-                raining: false,
-                thundering: false,
-                level: horizon_core::LevelKey::OVERWORLD,
-                block_tags: &items.block_tags,
-                landing: &motion.landing,
-                biomes: &biomes,
-                universal_anger: false,
-                pvp: false,
-                mob_griefing: true,
-                mob_drops: true,
-                max_entity_cramming: 24,
                 difficulty: super::super::spawning::LocalDifficulty::new(2, 6000, 0, 0.0),
-                dimension_type: horizon_world::dimension_type::DimensionFacts::overworld(),
-                world_seed: 0,
-                sea_level: 63,
-                items: Some(&items),
-                lid_openers: &lid_openers,
-                mod_effects: None,
-                border: None,
-                section_writer: None,
+                ..resources.world(&world, &others, &lid_openers)
             };
             let top = below.bounds().max_position().y;
             let mut zombie = mob(1, "minecraft:zombie", Vec3::new(8.5, top + 3.0, 8.5));
@@ -3571,7 +3207,7 @@ mod tests {
                         &world,
                         registry,
                         &mut lent,
-                        Some(&items),
+                        w.items,
                         None,
                         &crate::health::DamageHooks::NONE,
                     ),

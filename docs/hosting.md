@@ -83,6 +83,29 @@ Keep these three programs together. If you unpacked a source archive without Git
 set `HORIZON_GAME_BUILD_ID` to the full commit hash of that archive before building.
 You still need the prepared game files in step 2.
 
+**On a board with 8 GB or less** (a Raspberry Pi, for example), the second command can run out of memory. The release
+profile builds `horizon-client-lib` and `horizon-client` with thin LTO and one codegen unit, and one `rustc` for them
+took up to about 7 GB. With several jobs and the default 2 GB of swap, the kernel kills it (`signal: 9`,
+`Out of memory: Killed process ... (rustc)` in `dmesg`). Build the engine with one job and a temporary swap file:
+
+```sh
+swap=$(sudo mktemp /var/tmp/build.XXXXXX.swap)
+export RUSTFLAGS="-C target-cpu=cortex-a76"   # the Pi 5's cores; replaces .cargo/config.toml's -Zthreads=8
+sudo fallocate -l 8G "$swap" && sudo mkswap "$swap" && sudo swapon "$swap" &&
+  cargo build --release --locked -j3 -p horizon-server -p horizon-prepare &&
+  cargo build --release --locked -j1 -p horizon-game --no-default-features --bin horizon-client &&
+  mkdir -p server-bin &&
+  cp target/release/horizon-server target/release/horizon-prepare server-bin/ &&
+  cp target/release/horizon-client server-bin/horizon-engine
+sudo swapoff "$swap"; sudo rm "$swap"   # run this even if a step above failed
+```
+
+The copy only happens if both builds succeed; then run the two `./server-bin` checks above.
+
+Setting `RUSTFLAGS` replaces the repository's `-Zthreads=8`, whose eight front-end threads also cost memory; use
+`-C target-cpu=native` or leave it empty on other boards. On a Raspberry Pi 5 (8 GB, Raspberry Pi OS 64-bit, Debian
+13) at commit `4c15bb324a`, the first command took 10 minutes and the engine about 66 minutes.
+
 On Nix and NixOS, the repository's flake builds `horizon-server` from source and has a
 `services.horizon-server` module: [nix.md](nix.md).
 
@@ -255,9 +278,12 @@ bind = "127.0.0.1:8130"      # this computer only, or a tailnet address (100.x);
 allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
 
 [api]
-bind = ""                    # the control API: a free port on 127.0.0.1, or a fixed one like 127.0.0.1:8131
+bind = ""                    # the control API: a free port on 127.0.0.1, or a fixed one like 127.0.0.1:8131 (any address with tls = true)
 token = ""                   # 16 characters or more; "" a new random one at every start
-allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
+tls = false                  # true: serve HTTPS (PKCS12 keystore below, or a self-signed certificate in .horizon/)
+tls_keystore = ""            # PKCS12 keystore file, relative to the server folder; "" generates a self-signed one
+tls_keystore_password = ""   # its password (HORIZON_API_TLS_KEYSTORE_PASSWORD overrides it)
+allow_public = false         # legacy, ignored (plain HTTP keeps bind on loopback/tailnet)
 ```
 
 The defaults are vanilla 26.4.1's. Unknown keys and values vanilla would refuse are errors, so a typo stops the
@@ -689,16 +715,44 @@ or keeps its settings, fix both in `server.toml`:
 ```toml
 [api]
 bind = "127.0.0.1:8131"      # or your tailnet address, 100.x.y.z:8131
-token = "b0t-0nly-2f9c41a7d8e35b60"   # 16 characters or more, no spaces
+token = "<generate-a-unique-random-token>"   # 16 characters or more, no spaces; keep it secret
 ```
 
-The same rules as the panel's hold: only a tailnet or loopback address — the token travels over plain
-HTTP, so no setting (`allow_public` is legacy and ignored) opens the API to a LAN or the internet; use
-Tailscale, SSH forwarding, or a TLS reverse proxy in front of a loopback/tailnet bind. A proxy there
-must likewise forward the backend `Host` as the listener's address and port (`127.0.0.1:8131` here), or
-the API answers `403 wrong Host` even with a valid token; validate the public hostname at the proxy
-and rewrite `Host` to the upstream's. The API can't change `[engine]`, `[panel]`, `[api]` or
-`[discord]`, nor turn on RCON or another remote console.
+The same rules as the panel's hold when TLS is off: only a tailnet or loopback address, because the token
+would otherwise travel over plain HTTP (`allow_public` is legacy and ignored); use Tailscale, SSH
+forwarding, or a TLS reverse proxy in front of a loopback/tailnet bind. A proxy there must likewise forward
+the backend `Host` as the listener's address and port (`127.0.0.1:8131` here), or the API answers
+`403 wrong Host` even with a valid token; validate the public hostname at the proxy and rewrite `Host` to
+the upstream's.
+
+To let a container host or panel backend reach the API without a reverse proxy, turn on TLS:
+
+```toml
+[api]
+bind = "0.0.0.0:8131"
+# Generate a unique random secret before exposing the listener.
+token = "<generate-a-unique-random-token>"
+tls = true
+# Optional PKCS12 keystore (relative to the server folder). Leave empty to generate
+# and reuse a self-signed certificate in .horizon/api-keystore.p12.
+tls_keystore = ""
+tls_keystore_password = ""   # HORIZON_API_TLS_KEYSTORE_PASSWORD overrides this
+```
+
+With `tls = true`, `api.bind` accepts any address (`0.0.0.0` included), the SHA-256 certificate fingerprint
+is logged and written to `.horizon/api.json` beside `address` and `token` (with `"tls": true`) so clients
+can pin it, and plain HTTP requests receive no HTTP reply. When calling the API with TLS enabled, use
+`https://` instead of `http://` and verify the server certificate against your CA or pin the SHA-256
+`fingerprint` from `.horizon/api.json` (`horizon-server` CLI commands do this automatically). `api.bind`
+takes an IP address and port, not a hostname. A wildcard bind such as `0.0.0.0:8131` is not a certificate
+name: locally, dial `127.0.0.1:8131` instead; for a remote call, bind the reachable IP so the generated
+certificate includes it and use that IP in the URL. The certificate is generated once on the first start:
+changing `api.bind` later keeps the old certificate, so delete `.horizon/api-keystore.p12` and
+`.horizon/api-keystore-password` to regenerate it, or configure `api.tls_keystore`. The
+token and `Host` rules stay the same, except that a token of your own must be 32 characters or more on an address
+that isn't loopback or tailnet, and after 10 wrong tokens in a minute further wrong ones get `429`; a
+`0.0.0.0` bind already accepts any `IP:port` `Host` matching the bind's port. The API can't change
+`[engine]`, `[panel]`, `[api]` or `[discord]`, nor turn on RCON or another remote console.
 
 ### Chat in a Discord channel
 

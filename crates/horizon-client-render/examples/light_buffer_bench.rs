@@ -142,6 +142,7 @@ fn state_facts(
         waterlogged: false,
         random_offset: false,
         outline_offset: false,
+        spawn_terrain_particles: true,
         legacy_solid: false,
         sturdy_full: 0,
         classes: shared.2.clone(),
@@ -183,7 +184,7 @@ fn build_facts(n_states: usize) -> BlockFacts {
         states.push(state_facts(emission, dampening, &shared));
     }
     BlockFacts {
-        states,
+        states: states.into(),
         air: BlockStateId(0),
         woods: HashMap::new(),
         sign_texts: HashMap::new(),

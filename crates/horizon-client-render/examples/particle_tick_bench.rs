@@ -88,6 +88,7 @@ fn state_facts(name: &str, full_collision: bool) -> StateFacts {
         waterlogged: false,
         random_offset: false,
         outline_offset: false,
+        spawn_terrain_particles: true,
         legacy_solid: false,
         sturdy_full: 0,
         classes: [Arc::from("Block")].into_iter().collect(),
@@ -235,7 +236,8 @@ fn with_terrain_level<R>(f: impl FnOnce(&ParticleLevel) -> R) -> R {
         states: vec![
             state_facts("minecraft:air", false),
             state_facts("minecraft:stone", true),
-        ],
+        ]
+        .into(),
         air: BlockStateId(0),
         woods: HashMap::new(),
         sign_texts: HashMap::new(),

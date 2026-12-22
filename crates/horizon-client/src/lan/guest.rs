@@ -284,6 +284,9 @@ pub struct Guest {
     pub chain: horizon_protocol::secure_chat::Chain,
     pub last_seen: horizon_protocol::secure_chat::LastSeenValidator,
     pub signatures: horizon_protocol::secure_chat::SignatureCache,
+    /// The message command (`/say`, `/me`, `/msg`) this player's packet left
+    /// for the hub to send (`super::hub::chat::PendingChat`).
+    pub chat: Option<super::hub::chat::PendingChat>,
     /// The hub tick the player was placed on: chunks go out from the tick
     /// after next, behind the first doTick's packets, as vanilla's do.
     pub placed_at: u64,
@@ -420,6 +423,11 @@ pub struct Guest {
     /// Pending ClientboundPlayerPositionPacket id; movement is ignored until
     /// the client accepts it (ServerGamePacketListenerImpl.awaitingPositionFromClient).
     pub awaiting_teleport: Option<(i32, [f64; 3])>,
+    /// The first tick-end `Ping` sent strictly *after* the currently awaited
+    /// `Clientbound::PlayerPosition` packet. Over FIFO TCP, clients process `Ping` in
+    /// order after `PlayerPosition`; until `record.seen() >= Some(barrier)`, the teleport
+    /// has not round-tripped yet and resending with a rotated id would livelock it.
+    pub teleport_barrier_ping: Option<u64>,
     /// Whether a teleport was awaited when each `UseItemOn` still in the game's queue was read: the acceptance behind
     /// it in the same batch clears `awaiting_teleport` before the game handles the use, which vanilla judges in
     /// packet order (`handleUseItemOn`).
@@ -560,12 +568,22 @@ pub struct Guest {
     /// column cannot starve the columns behind it.
     pub far_retry_deferred: bool,
     /// PlayerChunkSender: batches sent but not yet acknowledged, how many
-    /// may be (1 until the client's first acknowledgement, then 10), the
+    /// may be (1 until the client's first acknowledgement, then up to 10), the
     /// rate the client asks for and the chunks the next batch may hold.
     pub unacknowledged: u32,
     pub max_unacknowledged: u32,
     pub chunks_per_tick: f32,
     pub batch_quota: f32,
+    /// Batches still unacknowledged from before the last view jump: their
+    /// acknowledgements grow neither the rate nor the window.
+    pub stale_batches: u32,
+    /// Whether at least one chunk batch has been sent to this guest since login.
+    pub first_batch_sent: bool,
+    /// Observed baseline unanswered-ping floor for this connection (distinguishes
+    /// naturally high RTT from queue buildup caused by chunk bursts).
+    pub chunk_baseline_pings: Option<u64>,
+    /// Hub tick when `chunk_baseline_pings` last relaxed upward.
+    pub chunk_baseline_tick: u64,
     /// A mod's boxes of its level in which the level's blocks don't stop it (arismoko/horizon#3717): its moves
     /// are checked through them, and its body takes them at each turn. Not saved.
     pub collision_exclusions: horizon_world::collision_exclusions::CollisionExclusions,
@@ -1051,6 +1069,7 @@ impl Guest {
             chain: Default::default(),
             last_seen: Default::default(),
             signatures: Default::default(),
+            chat: None,
             placed_at: 0,
             level_entered: 0,
             last_reported: (position, [0.0, 0.0]),
@@ -1116,6 +1135,7 @@ impl Guest {
             spawn: None,
             respawn_elsewhere: None,
             awaiting_teleport: None,
+            teleport_barrier_ping: None,
             use_on_waits: VecDeque::new(),
             use_on_waiting: None,
             awaiting_keeps_motion: false,
@@ -1173,6 +1193,10 @@ impl Guest {
             max_unacknowledged: 1,
             chunks_per_tick: 9.0,
             batch_quota: 0.0,
+            stale_batches: 0,
+            first_batch_sent: false,
+            chunk_baseline_pings: None,
+            chunk_baseline_tick: 0,
             collision_exclusions: Default::default(),
             tracker: Tracker::default(),
             motion: None,

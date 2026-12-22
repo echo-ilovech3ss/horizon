@@ -1266,11 +1266,36 @@ impl Game<'_> {
         // LivingEntity.checkTotemDeathProtection's entity event, to every
         // client tracking the guest and its own; this window draws it too.
         if let Some(body) = totem {
-            let id = host.hub.guests[i].entity_id;
+            let g = &host.hub.guests[i];
+            let id = g.entity_id;
+            let pos = g.position;
+            let client_tick = g.record.as_ref().map_or(0, |r| r.ended());
+            let hand = body.hand;
             host.hub.entity_event(id, crate::game::totem::TOTEM_EVENT);
+            host.hub.record_combat_event(
+                conn,
+                horizon_client::lan::prediction::window::CombatEventKind::TotemPop {
+                    pos,
+                    hand,
+                    client_tick,
+                },
+                Some([
+                    pos[0].floor() as i32,
+                    pos[1].floor() as i32,
+                    pos[2].floor() as i32,
+                ]),
+                None,
+            );
+            host.hub.record_guest_equip(
+                conn,
+                horizon_client::lan::prediction::window::EquipSwapCause::TotemConsume,
+            );
             if self.player.is_some() {
                 self.totem_event(horizon_client::particles::TrackingTarget::Entity(id), body);
             }
+        }
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.record_guest_vitals(conn);
         }
         let Some(host) = self.lan.as_mut() else {
             unreachable!("LanHost dropped inside a guest turn; closes are deferred");
@@ -1385,11 +1410,12 @@ impl Game<'_> {
         host.hub.damage_event(id, kind, None, None, at);
     }
 
-    /// `LivingEntity.playHurtSound` for a guest: the server's `Entity.playSound`
-    /// reaches every player around but the hurt one, whose own client plays it
-    /// from `handleDamageEvent` (arismoko/horizon#4149).
+    /// `Player.playSound` excludes the guest; its client plays its own sound.
+    /// The copy the others hear is `LivingEntity.makeSound`'s, at
+    /// `getSoundVolume` and `getVoicePitch`.
     pub(super) fn guest_hurt_sound(&mut self, conn: u32, sound: &str) {
-        self.own_sound(conn, sound, 1.0, 1.0);
+        let pitch = crate::game::remote::player_voice_pitch();
+        self.own_sound(conn, sound, 1.0, pitch);
     }
 
     /// `Entity.lavaHurt`'s GENERIC_BURN for a guest whose lava hit landed:

@@ -324,6 +324,10 @@ pub(super) enum After {
     ),
     ProvenanceMint(Box<horizon_core::provenance::Minted>),
     ProvenanceModWrite(u128),
+    ModPlaceWrite {
+        provider: &'static str,
+        key: u64,
+    },
     PlayerEquip(u128, String, Option<ItemStack>),
     /// An item split off an item entity, dropped where it is (`Block.popResource`'s delay).
     Spawn([f64; 3], ItemStack),
@@ -1287,7 +1291,11 @@ impl Game<'_> {
             After::FluidEffects(effects) => self.commit_fluid_effects(*effects),
             After::CauldronData(pos) => self.mark_block_entity_updated(pos),
             After::Changed(pos) => self.container_changed(pos),
-            After::Capabilities(pos) => self.world.capability_generations.invalidate(pos),
+            After::Capabilities(pos) => {
+                self.world.capability_generations.invalidate(pos);
+                // A sleeping hopper below looks the provider up again.
+                self.world.block_entities.wake_below(&pos);
+            }
             After::BreakProgress(breaker, pos, progress) => {
                 self.server_destroy_block_progress(breaker, pos, progress);
             }
@@ -1341,6 +1349,9 @@ impl Game<'_> {
                 if let Some(host) = self.lan.as_mut() {
                     host.hub.mark_provenance_mod_write(uuid);
                 }
+            }
+            After::ModPlaceWrite { provider, key } => {
+                self.notice_menu_place_write(&mod_api::ItemPlace::Mod { provider, key });
             }
             After::ProvenanceMint(event) => {
                 if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {

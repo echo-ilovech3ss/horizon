@@ -2288,8 +2288,10 @@ impl Game<'_> {
         first_mob: Option<JoinSeq>,
     ) -> bool {
         // `Entity.baseTick`: an `AreaEffectCloud` is fire-immune, so a positive
-        // loaded `Fire` is cleared on its first tick (a load keeps it as given).
+        // loaded `Fire` is cleared on its first tick (a load keeps it as given),
+        // and the loaded `PortalCooldown` counts down.
         if let Some(raw) = self.persist.raw.get_mut(&c.id) {
+            horizon_client::entity_nbt::count_down_portal_cooldown(raw);
             horizon_client::entity_nbt::clear_positive_fire(raw);
         }
         self.tick_potion_cloud_fluids(c);
@@ -4874,12 +4876,11 @@ mod mob_health_boost_tests {
             for (_, n, h, _) in cases {
                 assert_eq!(health(game, n), h, "UUID {n}: no heal on the add");
             }
-            for (name, n, _, _) in cases {
+            for (name, ..) in cases {
                 let level = if name == "heal" { 0 } else { 1 };
                 assert!(game.run_command(&format!(
                     "effect give @e[tag=h205_{name},limit=1] minecraft:instant_health 1 {level}"
                 )));
-                let _ = n;
             }
             game.tick_world(true).unwrap();
             // The one tick: the boosts counted down once.

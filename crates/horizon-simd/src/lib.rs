@@ -30,6 +30,9 @@
 //! - **FFTW3-style CPU wisdom (`select_best_isa`):** Interleaved alternating-order micro-probes
 //!   across verified runtime ISAs with minimum-sample noise immunity and 5% demotion hysteresis
 //!   favoring wider ISAs.
+//! - **Light nibble & SWAR primitives ([`nibble`], [`swar`]):** Outer-dispatched SIMD kernels for
+//!   4-bit light nibble packing/unpacking, single-pass strided section classification, and
+//!   `DataLayer` merging, backed by zero-cost safe `Swar4x16`/`Swar8x8` shift/mask/OR helpers.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -43,10 +46,13 @@ mod x86;
 
 pub mod closest;
 pub mod light;
+pub mod nibble;
+pub mod swar;
 pub mod unpack;
 
 use core::ops::{
-    Add, AddAssign, BitAnd, BitOr, Div, DivAssign, Mul, MulAssign, Neg, Not, Sub, SubAssign,
+    Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, Div, DivAssign, Mul, MulAssign, Neg,
+    Not, Sub, SubAssign,
 };
 use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -215,6 +221,9 @@ pub trait Simd: private::Sealed + Copy + Sized {
     const HAS_FAST_LUT16: bool;
 
     type F32: Copy;
+    /// Per-lane `u32` vector matching `F32_LANES` (used for in-register LUT indexing and lane-wise
+    /// comparison counting without scalar memory round-trips).
+    type U32: Copy;
     /// Per-lane comparison mask matching `F32_LANES` (hardware opmask `k` on AVX-512F, vector
     /// mask on AVX2/SSE/NEON/WASM128, `bool` on Scalar).
     type Mask32: Copy;
@@ -224,6 +233,16 @@ pub trait Simd: private::Sealed + Copy + Sized {
 
     /// Broadcasts `value` to all `F32_LANES` lanes.
     fn splat_f32(self, value: f32) -> Self::F32;
+
+    /// Broadcasts `value` to all `F32_LANES` `u32` lanes.
+    fn splat_u32(self, value: u32) -> Self::U32;
+
+    /// Lane-wise wrapping `u32` addition.
+    fn add_u32(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// Adds `1` to each lane of `acc` where `mask` is true, and `0` where `mask` is false
+    /// (wrapping `u32` arithmetic).
+    fn add_mask_u32(self, acc: Self::U32, mask: Self::Mask32) -> Self::U32;
 
     /// Unaligned load of `F32_LANES` floats from `slice`.
     ///
@@ -294,6 +313,10 @@ pub trait Simd: private::Sealed + Copy + Sized {
     /// # Panics
     /// Panics if `idx.len() < Self::F32_LANES`.
     fn lookup_lut16_u8(self, lut: &Self::Lut16F32, idx: &[u8]) -> Self::F32;
+
+    /// Looks up `table[idx[lane] & 15]` directly from an in-register `U32` index vector without
+    /// any stack store-forwarding round-trip on AVX-512F, AVX2, and ARM64 NEON.
+    fn lookup_lut16_u32(self, lut: &Self::Lut16F32, idx: Self::U32) -> Self::F32;
 
     /// Strict IEEE-754 linear interpolation `a + t * (b - a)` (exact order matching vanilla).
     #[inline(always)]
@@ -378,6 +401,14 @@ impl<S: Simd> F32<S> {
         }
     }
 
+    #[inline(always)]
+    pub fn lookup_lut16_u32(simd: S, lut: &S::Lut16F32, idx: U32<S>) -> Self {
+        Self {
+            raw: simd.lookup_lut16_u32(lut, idx.raw),
+            simd,
+        }
+    }
+
     /// Strict IEEE-754 linear interpolation `a + self * (b - a)`.
     #[inline(always)]
     pub fn lerp(self, a: Self, b: Self) -> Self {
@@ -433,6 +464,68 @@ impl<S: Simd> F32<S> {
             raw: self.simd.cmp_eq_f32(self.raw, rhs.raw),
             simd: self.simd,
         }
+    }
+}
+
+/// Zero-overhead `u32` vector wrapper pairing a backend integer register with its ISA proof token.
+pub struct U32<S: Simd> {
+    raw: S::U32,
+    simd: S,
+}
+
+impl<S: Simd> Copy for U32<S> {}
+
+impl<S: Simd> Clone for U32<S> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: Simd> U32<S> {
+    #[inline(always)]
+    pub fn from_raw(simd: S, raw: S::U32) -> Self {
+        Self { raw, simd }
+    }
+
+    #[inline(always)]
+    pub fn raw(self) -> S::U32 {
+        self.raw
+    }
+
+    #[inline(always)]
+    pub fn splat(simd: S, value: u32) -> Self {
+        Self {
+            raw: simd.splat_u32(value),
+            simd,
+        }
+    }
+
+    /// Adds `1` to each lane where `mask` is true, and `0` where `mask` is false.
+    #[inline(always)]
+    pub fn add_mask(self, mask: Mask32<S>) -> Self {
+        Self {
+            raw: self.simd.add_mask_u32(self.raw, mask.raw),
+            simd: self.simd,
+        }
+    }
+}
+
+impl<S: Simd> Add for U32<S> {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            raw: self.simd.add_u32(self.raw, rhs.raw),
+            simd: self.simd,
+        }
+    }
+}
+
+impl<S: Simd> AddAssign for U32<S> {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        self.raw = self.simd.add_u32(self.raw, rhs.raw);
     }
 }
 
@@ -507,6 +600,20 @@ impl<S: Simd> BitOr for Mask32<S> {
             raw: self.simd.mask_or(self.raw, rhs.raw),
             simd: self.simd,
         }
+    }
+}
+
+impl<S: Simd> BitAndAssign for Mask32<S> {
+    #[inline(always)]
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.raw = self.simd.mask_and(self.raw, rhs.raw);
+    }
+}
+
+impl<S: Simd> BitOrAssign for Mask32<S> {
+    #[inline(always)]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.raw = self.simd.mask_or(self.raw, rhs.raw);
     }
 }
 
@@ -820,6 +927,38 @@ pub mod testing {
                     g.to_bits(),
                     e.to_bits(),
                     "{label}: bit mismatch on {isa:?} at index {i} (got={g:?}, expected={e:?})"
+                );
+            }
+        }
+    }
+
+    /// Evaluates `eval` on every runtime-supported ISA and asserts exact equality against
+    /// `expected` (or against [`Isa::Scalar`] when `expected` is `None`). Useful for bitmask,
+    /// `bool`, and integer-output SIMD kernels.
+    pub fn assert_all_isas_eq<T, F>(label: &str, expected: Option<&[T]>, mut eval: F)
+    where
+        T: PartialEq + core::fmt::Debug,
+        F: FnMut(Isa) -> Vec<T>,
+    {
+        let owned_ref;
+        let reference: &[T] = match expected {
+            Some(exp) => exp,
+            None => {
+                owned_ref = eval(Isa::Scalar);
+                &owned_ref
+            }
+        };
+        for isa in Isa::supported_list() {
+            let got = eval(isa);
+            assert_eq!(
+                got.len(),
+                reference.len(),
+                "{label}: length mismatch on {isa:?}"
+            );
+            for (i, (e, g)) in reference.iter().zip(&got).enumerate() {
+                assert_eq!(
+                    g, e,
+                    "{label}: value mismatch on {isa:?} at index {i} (got={g:?}, expected={e:?})"
                 );
             }
         }
@@ -1175,7 +1314,9 @@ mod tests {
                     let m_gt = va.gt(vb);
                     let m_ge = va.ge(vb);
                     let m_eq = va.eq(vb);
-                    let combined = (m_lt | m_eq) & !m_gt;
+                    let mut combined = m_lt;
+                    combined |= m_eq;
+                    combined &= !m_gt;
                     let chosen = combined.select(div, abs_neg);
                     let final_v = (m_le & m_ge).select(vb, chosen);
                     final_v.store(&mut out[i..i + n]);
@@ -1285,6 +1426,12 @@ mod tests {
                 }
             }
         }
+        testing::assert_all_isas_eq("edge_ops_bitmasks", Some(&scalar_bm), |isa| {
+            let mut out = vec![0.0_f32; 32];
+            let mut bm = vec![0u32; 32];
+            edge_ops(isa, &a, &b, &mut out, &mut bm);
+            bm
+        });
     }
 
     #[test]
@@ -1364,5 +1511,115 @@ mod tests {
             expand_repeat8(isa, &src, &mut out);
             out
         });
+    }
+
+    #[test]
+    fn u32_add_mask_and_lut16_u32_are_bit_exact_across_all_isas() {
+        kernel! {
+            fn count_and_lookup<'a, S: Simd>(
+                s: S,
+                inputs: &'a [f32],
+                knots: &'a [f32; 16],
+                table: &'a [f32; 16],
+                base_offset: u32,
+                out_left: &'a mut [f32],
+                out_right: &'a mut [f32],
+            ) {
+                let lut = s.prepare_lut16_f32(table);
+                let one = U32::splat(s, 1);
+                let n = S::F32_LANES;
+                let mut i = 0;
+                while i + n <= inputs.len() {
+                    let vx = F32::load(s, &inputs[i..i + n]);
+                    let mut idx = U32::splat(s, base_offset);
+                    for &k in knots {
+                        idx = idx.add_mask(vx.ge(F32::splat(s, k)));
+                    }
+                    let next = idx + one;
+                    F32::lookup_lut16_u32(s, &lut, idx).store(&mut out_left[i..i + n]);
+                    F32::lookup_lut16_u32(s, &lut, next).store(&mut out_right[i..i + n]);
+                    i += n;
+                }
+            }
+        }
+
+        let knots: [f32; 16] = [
+            -2.0, -1.5, -1.0, -0.5, -0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 10.0,
+        ];
+        let table: [f32; 16] = [
+            -0.0,
+            1.25,
+            -2.5,
+            3.75,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            7.5,
+            -8.25,
+            9.5,
+            10.75,
+            -11.125,
+            12.5,
+            13.25,
+            14.5,
+            f32::MIN_POSITIVE,
+        ];
+        let inputs: [f32; 32] = [
+            f32::NEG_INFINITY,
+            -3.0,
+            -2.0,
+            -1.75,
+            -1.5,
+            -1.0,
+            -0.5,
+            -0.25,
+            -0.0,
+            0.0,
+            0.125,
+            0.25,
+            0.5,
+            0.75,
+            1.0,
+            1.25,
+            1.5,
+            2.0,
+            2.5,
+            3.0,
+            3.5,
+            4.0,
+            5.0,
+            9.5,
+            10.0,
+            20.0,
+            f32::INFINITY,
+            f32::NAN,
+            -f32::NAN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.0,
+        ];
+
+        // Exercise normal indices (0..16), indices >= 16, and u32::MAX wraparound.
+        for base_offset in [0_u32, 16_u32, u32::MAX - 5] {
+            testing::assert_all_isas_bit_exact(
+                &format!("u32_lut16_base_{base_offset}"),
+                None,
+                |isa| {
+                    let mut left = vec![0.0_f32; 32];
+                    let mut right = vec![0.0_f32; 32];
+                    count_and_lookup(
+                        isa,
+                        &inputs,
+                        &knots,
+                        &table,
+                        base_offset,
+                        &mut left,
+                        &mut right,
+                    );
+                    left.extend_from_slice(&right);
+                    left
+                },
+            );
+        }
     }
 }
